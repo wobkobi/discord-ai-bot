@@ -255,8 +255,15 @@ async function labelIncidents(
       reasoning_effort: "low",
       max_completion_tokens: 4000,
     });
-    const parsed = JSON.parse(res.choices[0]?.message.content ?? "{}") as { labels?: unknown[] };
-    const got = parsed.labels ?? [];
+    let got: unknown[] = [];
+    try {
+      const parsed = JSON.parse(res.choices[0]?.message.content ?? "{}") as {
+        labels?: unknown;
+      } | null;
+      if (Array.isArray(parsed?.labels)) got = parsed.labels;
+    } catch {
+      // Cut off at the token limit or not JSON: the batch stays unlabelled
+    }
     // A short or garbled answer leaves its items unlabelled rather than misaligning the rest
     for (let j = 0; j < batch.length; j++) {
       const label = got.length === batch.length ? got[j] : null;

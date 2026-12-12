@@ -505,7 +505,7 @@ export function stripSpeakerLabel(text: string, names: readonly string[]): strin
  * Capitalise each line's first letter at the person's own rate, and lowercase it otherwise.
  * Told "mostly lowercase", the model writes every line in lowercase, while a phone keyboard
  * capitalises a third or more of a real person's messages. Lines opening with a link, or with
- * a word in capitals ("LOL", "OMG"), are left alone.
+ * a word in capitals ("LOL", "OMG"), are left alone, and so is fenced code.
  * @param text - The finished reply.
  * @param share - Share of the person's real replies that start with a capital.
  * @param rng - Random source in [0, 1), swappable for tests.
@@ -517,13 +517,24 @@ export function matchCapitalStart(
   rng: () => number = Math.random,
 ): string {
   // The lookahead skips a line that opens with a link ("https://...")
-  return text.replace(
-    /^([ \t]*)(\p{L})(\p{L}*)(?![\p{L}+.-]*:\/\/)/gmu,
-    (whole, lead: string, first: string, rest: string) => {
-      if (/\p{Lu}/u.test(rest) && rest === rest.toUpperCase()) return whole;
-      return lead + (rng() < share ? first.toUpperCase() : first.toLowerCase()) + rest;
-    },
-  );
+  const setLines = (part: string, midLine: boolean): string =>
+    part.replace(
+      /^([ \t]*)(\p{L})(\p{L}*)(?![\p{L}+.-]*:\/\/)/gmu,
+      (whole, lead: string, first: string, rest: string, at: number) => {
+        // A part that starts right after a closing fence starts mid-line, not at a line start
+        if ((at === 0 && midLine) || (/\p{Lu}/u.test(rest) && rest === rest.toUpperCase())) {
+          return whole;
+        }
+        return lead + (rng() < share ? first.toUpperCase() : first.toLowerCase()) + rest;
+      },
+    );
+  let out = "";
+  let last = 0;
+  for (const m of text.matchAll(FENCED_BLOCK_RE)) {
+    out += setLines(text.slice(last, m.index), last > 0) + m[0];
+    last = m.index + m[0].length;
+  }
+  return out + setLines(text.slice(last), last > 0);
 }
 
 /**

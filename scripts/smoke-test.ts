@@ -1429,6 +1429,22 @@ function checkInsultReactions(): void {
       found[1]!.insult.text === "fuck up" &&
       found[1]!.answer === undefined,
   );
+  const run = insultIncidents(
+    {
+      messages: [
+        msg("1", 3000, "gg"),
+        msg("2", 3010, "loser"),
+        msg("2", 3020, "shut up", ["1"]),
+        msg("1", 3030, "nah"),
+      ],
+    },
+    "1",
+  );
+  check(
+    "insults",
+    "a run of insults the person then answers counts once, not once per insult",
+    run.length === 1 && run[0]!.insult.text === "shut up" && run[0]!.answer === "nah",
+  );
 
   const shares = reactionShares(["hitBack", null, "ignore", "hitBack"]);
   check(
@@ -2066,7 +2082,10 @@ function checkStyleRules(): void {
     "persona",
     "line starts follow the measured capital rate, leaving links and shouted words alone",
     matchCapitalStart("yeah\nOk then\nhttps://x.co\nLOL", 1) ===
-      "Yeah\nOk then\nhttps://x.co\nLOL" && matchCapitalStart("Yeah\nI'm in", 0) === "yeah\ni'm in",
+      "Yeah\nOk then\nhttps://x.co\nLOL" &&
+      matchCapitalStart("Yeah\nI'm in", 0) === "yeah\ni'm in" &&
+      matchCapitalStart("here\n```js\nconst X = 1\n``` Done\nok", 1) ===
+        "Here\n```js\nconst X = 1\n``` Done\nOk",
   );
   check(
     "persona",

@@ -89,6 +89,8 @@ export function insultIncidents(exp: DceExport, targetId: string): InsultInciden
   });
 
   const out: InsultIncident[] = [];
+  // Index of the message that answered the last incident; insults before it share that answer
+  let lastAnswerAt = -1;
   let lastOwnAt = -Infinity;
   for (let i = 0; i < msgs.length; i++) {
     const cur = msgs[i]!;
@@ -102,13 +104,14 @@ export function insultIncidents(exp: DceExport, targetId: string): InsultInciden
     const prev = out.at(-1);
     const followUp =
       prev !== undefined &&
-      prev.answer === undefined &&
+      (prev.answer === undefined || i < lastAnswerAt) &&
       prev.insult.name === cur.m.author.name &&
       cur.at - prev.at <= ANSWER_WINDOW_MS;
     if (!followUp && !aimedAt(cur.m, msgs[i - 1]?.m, byId, targetId)) continue;
 
     // Their answer: the first own message within the window, extended to its burst
     let answer: string | undefined;
+    let answerAt = -1;
     for (let j = i + 1; j < msgs.length && msgs[j]!.at - cur.at <= ANSWER_WINDOW_MS; j++) {
       if (msgs[j]!.m.author.id !== targetId) continue;
       const parts = [msgs[j]!.text];
@@ -117,7 +120,11 @@ export function insultIncidents(exp: DceExport, targetId: string): InsultInciden
         if (next.m.author.id !== targetId || next.at - msgs[k - 1]!.at > BURST_GAP_MS) break;
         parts.push(next.text);
       }
-      answer = parts.join("\n").slice(0, MAX_TEXT * 2);
+      answer = parts
+        .join("\n")
+        .slice(0, MAX_TEXT * 2)
+        .replace(/[\uD800-\uDBFF]$/, "");
+      answerAt = j;
       break;
     }
 
@@ -135,6 +142,7 @@ export function insultIncidents(exp: DceExport, targetId: string): InsultInciden
     } else {
       out.push(incident);
     }
+    lastAnswerAt = answerAt;
   }
   return out;
 }
