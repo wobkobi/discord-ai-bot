@@ -245,26 +245,35 @@ async function labelIncidents(
   for (let i = 0; i < incidents.length; i += LABEL_BATCH) {
     const batch = incidents.slice(i, i + LABEL_BATCH);
     const user = batch.map((inc, j) => `${j + 1}.\n${incidentText(inc, name)}`).join("\n\n");
-    const res = await openai.chat.completions.create({
-      model: LABEL_MODEL,
-      messages: [
-        { role: "system", content: system },
-        { role: "user", content: user },
-      ],
-      response_format: { type: "json_object" },
-      reasoning_effort: "low",
-      max_completion_tokens: 4000,
-    });
+    // A batch whose answer is cut off, not JSON or the wrong length is asked once more, then
+    // left unlabelled rather than misaligning the rest
     let got: unknown[] = [];
-    try {
-      const parsed = JSON.parse(res.choices[0]?.message.content ?? "{}") as {
-        labels?: unknown;
-      } | null;
-      if (Array.isArray(parsed?.labels)) got = parsed.labels;
-    } catch {
-      // Cut off at the token limit or not JSON: the batch stays unlabelled
+    for (let attempt = 1; attempt <= 2 && got.length !== batch.length; attempt++) {
+      const res = await openai.chat.completions.create({
+        model: LABEL_MODEL,
+        messages: [
+          { role: "system", content: system },
+          { role: "user", content: user },
+        ],
+        response_format: { type: "json_object" },
+        reasoning_effort: "low",
+        max_completion_tokens: 4000,
+      });
+      const choice = res.choices[0];
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(choice?.message.content ?? "null");
+      } catch {
+        parsed = null;
+      }
+      const list = (parsed as { labels?: unknown } | null)?.labels;
+      got = Array.isArray(list) ? list : [];
+      if (got.length !== batch.length) {
+        console.warn(
+          `Labelling batch ${i / LABEL_BATCH + 1} (attempt ${attempt}): got ${got.length} labels for ${batch.length} items, finish ${choice?.finish_reason ?? "none"}${choice?.message.refusal ? `, refused: ${choice.message.refusal}` : ""}`,
+        );
+      }
     }
-    // A short or garbled answer leaves its items unlabelled rather than misaligning the rest
     for (let j = 0; j < batch.length; j++) {
       const label = got.length === batch.length ? got[j] : null;
       labels.push(
