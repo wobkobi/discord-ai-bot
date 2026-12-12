@@ -502,6 +502,31 @@ export function stripSpeakerLabel(text: string, names: readonly string[]): strin
 }
 
 /**
+ * Capitalise each line's first letter at the person's own rate, and lowercase it otherwise.
+ * Told "mostly lowercase", the model writes every line in lowercase, while a phone keyboard
+ * capitalises a third or more of a real person's messages. Lines opening with a link, or with
+ * a word in capitals ("LOL", "OMG"), are left alone.
+ * @param text - The finished reply.
+ * @param share - Share of the person's real replies that start with a capital.
+ * @param rng - Random source in [0, 1), swappable for tests.
+ * @returns The text with each line's first letter set.
+ */
+export function matchCapitalStart(
+  text: string,
+  share: number,
+  rng: () => number = Math.random,
+): string {
+  // The lookahead skips a line that opens with a link ("https://...")
+  return text.replace(
+    /^([ \t]*)(\p{L})(\p{L}*)(?![\p{L}+.-]*:\/\/)/gmu,
+    (whole, lead: string, first: string, rest: string) => {
+      if (/\p{Lu}/u.test(rest) && rest === rest.toUpperCase()) return whole;
+      return lead + (rng() < share ? first.toUpperCase() : first.toLowerCase()) + rest;
+    },
+  );
+}
+
+/**
  * Spans {@link applyStyleRules} leaves untouched: fenced and inline code, URLs, and Discord
  * tokens such as <:emote:id>.
  */
@@ -519,6 +544,8 @@ const DASH = "(?:—|(?<!\\d)–|–(?!\\d))";
  * Code, URLs and Discord tokens are placeholdered first so line rules see real line edges.
  * - stripDashes: drop a dash at a line edge or after punctuation, else ", ".
  * - stripTrailingPeriod: remove one trailing full stop per line ("..." stays).
+ * - stripCommas: drop commas, keeping digit groups ("1,000").
+ * - straightQuotes: curly quotes and apostrophes become straight ones.
  * - lowercase: lowercase the rest (mentions still link, as linkMentions ignores case).
  * @param text - The whole reply, code included.
  * @param rules - The persona's rules; undefined leaves the text unchanged.
@@ -539,6 +566,10 @@ export function applyStyleRules(text: string, rules: StyleRules | undefined): st
       .replace(new RegExp(`[ \\t]*${DASH}[ \\t]*`, "g"), ", ");
   }
   if (rules.stripTrailingPeriod) out = out.replace(/(?<!\.)\.(?!\.)(?=[ \t]*$)/gm, "");
+  if (rules.stripCommas) {
+    out = out.replace(/[ \t]*(?<!\d),(?!\d)[ \t]*/g, " ").replace(/ +(?=\n|$)/g, "");
+  }
+  if (rules.straightQuotes) out = out.replace(/[‘’]/g, "'").replace(/[“”]/g, '"');
   if (rules.lowercase) out = out.toLowerCase();
   return out.replace(
     new RegExp(`${SLOT_OPEN}(\\d+)${SLOT_CLOSE}`, "g"),

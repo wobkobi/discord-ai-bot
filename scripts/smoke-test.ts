@@ -18,11 +18,13 @@ import {
   finishPersonaReply,
   formatExampleBlock,
   getSystemPrompt,
+  insultRule,
   localeRule,
   markdownGuide,
   normalisePersonaText,
   pickStyleSamples,
   validatePersona,
+  voiceRule,
 } from "@/services/characterService";
 import {
   activeExampleBank,
@@ -50,6 +52,7 @@ import {
   formatCurrentTime,
   type HistoryMessage,
   linkMentions,
+  matchCapitalStart,
   MEMORY_USER_MAX_CHARS,
   migrateMemoryEntries,
   parseLegacyEntry,
@@ -72,14 +75,17 @@ import {
 } from "@/services/replyService";
 import { migrateUserMemoryFiles } from "@/store/userMemory";
 import type { ChatMessage } from "@/types/chat";
+import type { ExampleExchange } from "@/types/exampleBank";
 import type { GeneralMemoryEntry } from "@/types/memory";
 import {
   buildExchanges,
   collectExchanges,
   type DceExport,
   DceExportParser,
+  type DceMessage,
   newestId,
   resolveTarget,
+  typingStats,
 } from "@/utils/dceExchanges";
 import {
   applyDiscordMarkdownFormatting,
@@ -91,7 +97,6 @@ import {
 import { planPayloads, sendChunked, splitMessage } from "@/utils/discordSend";
 import { decrypt, encrypt, loadData, saveData } from "@/utils/fileUtils";
 import { hasUnresolvedGif, slugToQuery, stripGifReferences } from "@/utils/gifResolver";
-import { countQuotes, type PhraseMessage, phraseWords, repeatedPhrases } from "@/utils/phraseStats";
 import { trimMemory } from "@/utils/trimMemory";
 import { giphyIdFromLink } from "@/utils/urlExtractor/extractGifs";
 import { isPrivateHost } from "@/utils/urlExtractor/extractInlineImages";
@@ -110,6 +115,14 @@ import type OpenAI from "openai";
 import { tmpdir } from "os";
 import path from "path";
 import { fileURLToPath, pathToFileURL } from "url";
+import { insultIncidents, reactionShares } from "./lib/insultReactions";
+import {
+  countQuotes,
+  type PhraseMessage,
+  phraseWords,
+  pushbackExchanges,
+  repeatedPhrases,
+} from "./lib/phraseStats";
 
 /** Outcome of one assertion. */
 interface CheckResult {
@@ -1323,6 +1336,132 @@ function checkPersonaValidation(): void {
 }
 
 /**
+ * Verify {@link typingStats} measures reply shares with links stripped, {@link voiceRule} states
+ * them, and {@link pushbackExchanges} finds an insult aimed at the person but not their own.
+ */
+function checkVoiceStats(): void {
+  const replies = ["hop on", "nah, later", "you coming?\nnow", "lol 😭", "https://x.co/a?b,c"];
+  const stats = typingStats(replies.map((reply) => ({ context: [], reply })));
+  check(
+    "voice",
+    "reply shares count each reply once and ignore commas and ? inside links",
+    stats.replies === 5 &&
+      stats.comma === 0.2 &&
+      stats.question === 0.2 &&
+      stats.multiLine === 0.2 &&
+      stats.emoji === 0.2 &&
+      stats.laugh === 0.2,
+  );
+  const rule = voiceRule({ ...stats, laugh: 0, emoji: 0.004 }, "Clone");
+  check(
+    "voice",
+    "the length line states the measured rates, with rare and none worded plainly",
+    rule.includes("measured over 5 of Clone's real replies") &&
+      rule.includes("20% contain a comma") &&
+      rule.includes("under 1% have an emoji") &&
+      rule.includes("none laugh"),
+  );
+  const named = voiceRule({ ...stats, capitalStart: 0.32 }, "Clone", 0.06);
+  check(
+    "voice",
+    "the length line gives the capital and naming rates and says the rare habits are mostly absent",
+    named.includes("32% start with a capital letter") &&
+      named.includes("6% name the person they answer") &&
+      named.includes("most should have no comma, question, emoji, laugh or name at all"),
+  );
+  const ex = (from: string, text: string): ExampleExchange => ({
+    context: [{ name: from, text }],
+    reply: "so yes",
+  });
+  const found = pushbackExchanges(
+    [
+      ex("wobkobi", "kys"),
+      ex("wobkobi", "you’re wrong"),
+      ex("abuffaloherd", "shut up"),
+      ex("wobkobi", "hop on"),
+    ],
+    "abuffaloherd",
+  );
+  check(
+    "voice",
+    "pushback finds insults aimed at the person, not their own or ordinary lines",
+    found.map((e) => e.context[0]!.text).join("|") === "kys|you’re wrong",
+  );
+}
+
+/**
+ * Verify that {@link insultIncidents} finds answered and ignored insults aimed at the person and
+ * nobody else, and that measured reactions are shared, validated and put in the prompt.
+ */
+function checkInsultReactions(): void {
+  const t0 = Date.parse("2026-01-01T00:00:00Z");
+  let id = 0;
+  const msg = (author: string, sec: number, content: string, mentions?: string[]): DceMessage => ({
+    id: String(++id),
+    type: "Default",
+    timestamp: new Date(t0 + sec * 1000).toISOString(),
+    content,
+    author: { id: author, name: `user${author}` },
+    mentions: mentions?.map((m) => ({ id: m, name: `user${m}` })),
+  });
+  const found = insultIncidents(
+    {
+      messages: [
+        msg("1", 0, "hop on"),
+        msg("2", 10, "kys"),
+        msg("1", 30, "nah you first"),
+        msg("1", 40, "coward"),
+        msg("1", 105, "ok"),
+        msg("2", 110, "shut up"),
+        msg("2", 120, "fuck up"),
+        msg("3", 130, "you're wrong", ["4"]),
+        msg("2", 2000, "loser"),
+      ],
+    },
+    "1",
+  );
+  check(
+    "insults",
+    "insults are found answered (whole burst) or ignored, a spam run counts once, and lines at others or while away don't count",
+    found.length === 2 &&
+      found[0]!.kys &&
+      found[0]!.answer === "nah you first\ncoward" &&
+      found[1]!.insult.text === "fuck up" &&
+      found[1]!.answer === undefined,
+  );
+
+  const shares = reactionShares(["hitBack", null, "ignore", "hitBack"]);
+  check(
+    "insults",
+    "shares leave out what wasn't an insult",
+    shares?.n === 3 && Math.abs(shares.shares.hitBack - 2 / 3) < 1e-9 && shares.shares.hurt === 0,
+  );
+  const measured = { hitBack: 0.5, brushOff: 0, hurt: 0.25, concede: 0, ignore: 0.25 };
+  const base = { cloneUserId: "1", baseDescription: "x" };
+  const kept = validatePersona(
+    { ...base, insultReactions: { n: 4, shares: measured, kys: { n: 2, shares: { hitBack: 1 } } } },
+    "p.json",
+    true,
+  );
+  const dropped = validatePersona({ ...base, insultReactions: { n: 4 } }, "p.json", true);
+  check(
+    "insults",
+    "measured reactions load, and a malformed part is dropped rather than failing the persona",
+    kept.insultReactions?.n === 4 && !kept.insultReactions.kys && !dropped.insultReactions,
+  );
+  const rule = insultRule({ n: 4, shares: measured }, "Clone");
+  check(
+    "insults",
+    "the prompt gives the measured reactions and always answers, letting an ignored one slide",
+    rule.includes("over 4 real times") &&
+      rule.includes("hit back 50%") &&
+      rule.includes("ignored it 25%") &&
+      rule.includes("You always reply") &&
+      !rule.includes("[IGNORE]"),
+  );
+}
+
+/**
  * Verify the builder's phrase stats: a habit used across days ranks, a one-day burst and a word
  * everyone uses don't, a longer habit replaces its own fragment, and quotes are counted per
  * part of a burst.
@@ -1783,6 +1922,23 @@ async function checkBankCatchUp(): Promise<void> {
  */
 async function checkExampleBank(): Promise<void> {
   const bank = fixtureBank();
+  const cut = parseExampleBank(
+    {
+      version: 1,
+      embeddingModel: "text-embedding-3-small",
+      dimensions: 1,
+      name: "Clone",
+      examples: [
+        { context: [{ name: "A", text: "lol \uD83D" }], reply: "ok", vec: encodeVector([1]) },
+      ],
+    },
+    "cut.json",
+  );
+  check(
+    "persona",
+    "half an emoji in a bank becomes a replacement character, so the API accepts the request",
+    cut.examples[0]?.context[0]?.text === "lol \uFFFD",
+  );
   const near = selectExamples(bank, Float32Array.from([0, 0, 1, 0]), { similar: 1, random: 0 });
   check("persona", "the closest example is picked", near.length === 1 && near[0]?.reply === "two");
   const mixed = selectExamples(bank, Float32Array.from([1, 0, 0, 0]), { similar: 1, random: 2 });
@@ -1902,6 +2058,23 @@ function checkStyleRules(): void {
   );
   check(
     "persona",
+    "commas go but digit groups and links keep theirs",
+    applyStyleRules("yeah, 1,000 of them , https://x.co/a,b", { stripCommas: true }) ===
+      "yeah 1,000 of them https://x.co/a,b",
+  );
+  check(
+    "persona",
+    "line starts follow the measured capital rate, leaving links and shouted words alone",
+    matchCapitalStart("yeah\nOk then\nhttps://x.co\nLOL", 1) ===
+      "Yeah\nOk then\nhttps://x.co\nLOL" && matchCapitalStart("Yeah\nI'm in", 0) === "yeah\ni'm in",
+  );
+  check(
+    "persona",
+    "curly quotes and apostrophes are straightened",
+    applyStyleRules("it’s “fine”", { straightQuotes: true }) === 'it\'s "fine"',
+  );
+  check(
+    "persona",
     "no rules leaves the text unchanged",
     applyStyleRules("Hi.", undefined) === "Hi.",
   );
@@ -1949,6 +2122,14 @@ function checkPersonaPrompt(): void {
       getSystemPrompt("Bot", "persona", base).includes(
         "- Clone (username clone_99) is the real person you imitate.",
       ) && faithful.includes("<nicknames>"),
+    );
+    const measured = getSystemPrompt("Bot", "persona", base);
+    check(
+      "persona",
+      "a loaded bank swaps the length line for measured rates, after the months-of-chat line",
+      measured.includes("measured over 4 of Clone's real replies") &&
+        measured.includes("The persona sums up months of Clone's chat") &&
+        faithful.includes("Length: match how long"),
     );
   } finally {
     setExampleBank(null);
@@ -2257,6 +2438,21 @@ async function checkPeopleNames(): Promise<void> {
     { username: "bob", called: ["Robert", "Rob"] },
     { username: "carol", nickname: "carol", called: [] },
   ]);
+  const uses = new Map([
+    ["@bob", 150],
+    ["Robert", 44],
+    ["Rob", 1],
+  ]);
+  const own = formatNicknames([{ username: "bob", called: ["Robert", "Rob"] }], (forms) =>
+    forms.map((form) => ({ form, uses: uses.get(form) ?? 0 })).sort((a, b) => b.uses - a.uses),
+  );
+  check(
+    "people",
+    "in persona mode each person lists the forms the clone writes, most used first, and the ones it never does",
+    !!own?.includes(
+      "- bob is called Robert or Rob and you usually @ them (@bob), otherwise call them Robert, never Rob",
+    ) && own.includes("most replies name nobody"),
+  );
   check(
     "people",
     "the names block lists nicknames and what friends call people, and skips username-only people",
@@ -2371,6 +2567,8 @@ void (async () => {
     checkPersonaValidation();
     checkExchangeBuilder();
     checkPhraseStats();
+    checkVoiceStats();
+    checkInsultReactions();
     await checkExampleBank();
     checkStyleRules();
     checkPersonaPrompt();

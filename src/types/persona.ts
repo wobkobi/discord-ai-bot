@@ -9,6 +9,35 @@ export interface StyleRules {
   stripTrailingPeriod?: boolean;
   /** Turn em and en dashes into ", ". */
   stripDashes?: boolean;
+  /** Drop commas (not those between digits, as in "1,000"). */
+  stripCommas?: boolean;
+  /** Turn curly quotes and apostrophes into straight ones. */
+  straightQuotes?: boolean;
+}
+
+/**
+ * What the person did when insulted: insulted them back, shrugged it off, showed it hurt,
+ * apologised or agreed, or said nothing.
+ */
+export type InsultReaction = "hitBack" | "brushOff" | "hurt" | "concede" | "ignore";
+
+/** Every reaction, in the order they are listed to the models. */
+export const INSULT_REACTIONS: readonly InsultReaction[] = [
+  "hitBack",
+  "brushOff",
+  "hurt",
+  "concede",
+  "ignore",
+];
+
+/** Measured insult reactions, from the builder's pass over the whole export. */
+export interface InsultReactions {
+  /** Insults counted. */
+  n: number;
+  /** Share of each reaction, summing to 1. */
+  shares: Record<InsultReaction, number>;
+  /** The same for death wishes ("kys") alone, when there were enough to measure. */
+  kys?: { n: number; shares: Record<InsultReaction, number> };
 }
 
 export interface PersonaConfig {
@@ -22,4 +51,6 @@ export interface PersonaConfig {
   styleRules?: StyleRules;
   /** Free text naming what to exaggerate on top of the real voice; a faithful clone when absent. */
   caricature?: string;
+  /** How they react to an insult, measured; the bot rolls a reaction at these rates. */
+  insultReactions?: InsultReactions;
 }

@@ -6,6 +6,7 @@
 import { getBotMode } from "@/config/botMode";
 import {
   cloneDisplayName,
+  cloneNameUses,
   cloneUserId,
   formatExampleBlock,
   getDynamicSystemPrompt,
@@ -388,26 +389,69 @@ const MAX_NICKNAMES = 30;
  * when a nickname changes; this maps each to the name the server shows and what friends call
  * them, so the model knows who is who and names people the way the chat does. Nicknames are
  * written by members, so the block is user content and the closing tag is stripped.
+ * With `usesOf` (persona mode) each line also says which forms the clone really writes, since
+ * offered every name the bot picks ones the person never uses; the full list stays so names
+ * others say are still recognised.
  * @param nicknames - Each person's username and other names.
+ * @param usesOf - Counts the clone's real replies using each form, most used first.
  * @returns The block, or null when there is nothing to list.
  */
-export function formatNicknames(nicknames: readonly Nickname[]): string | null {
+export function formatNicknames(
+  nicknames: readonly Nickname[],
+  usesOf?: (forms: string[]) => Array<{ form: string; uses: number }> | null,
+): string | null {
   const clean = (name: string): string => stripTag(name, "nicknames");
   const lines = nicknames
     .map((n) => {
       const parts: string[] = [];
       if (n.nickname && n.nickname !== n.username) parts.push(`is shown as "${clean(n.nickname)}"`);
       if (n.called?.length) parts.push(`is called ${n.called.map(clean).join(" or ")}`);
+      const own = usesOf && ownNameForms(n, usesOf);
+      if (own) parts.push(own);
       return parts.length ? `- ${userLabel(n.username)} ${parts.join(" and ")}` : "";
     })
     .filter(Boolean)
     .slice(0, MAX_NICKNAMES);
   if (!lines.length) return null;
+  const how = usesOf
+    ? "When you name someone, use only the forms you write for them below, and most replies name nobody."
+    : "When you name someone, use their nickname, a short form of it, their name, or whatever the chat calls them, the way friends do, rather than the raw username.";
   return (
-    "<nicknames>\nWhat the server shows for people here (nicknames can be set by the person or by friends and change often) and what friends call them. When you name someone, use their nickname, a short form of it, their name, or whatever the chat calls them, the way friends do, rather than the raw username.\n" +
+    `<nicknames>\nWhat the server shows for people here (nicknames can be set by the person or by friends and change often) and what friends call them. ${how}\n` +
     lines.join("\n") +
     "\n</nicknames>"
   );
+}
+
+/**
+ * The clone's own way of naming one person, from their real replies: forms in at least 5% of
+ * the uses, most used first, then the listed names they (almost) never write. Too few uses
+ * to judge, and the line is left out.
+ * @param n - The person.
+ * @param usesOf - Counts the clone's real replies using each form.
+ * @returns Text such as "you usually @ them, otherwise call them Harrison, never Harry", or null.
+ */
+function ownNameForms(
+  n: Nickname,
+  usesOf: (forms: string[]) => Array<{ form: string; uses: number }> | null,
+): string | null {
+  const names = [
+    ...(n.called ?? []),
+    ...(n.nickname && n.nickname !== n.username ? [n.nickname] : []),
+  ];
+  const counts = usesOf([`@${n.username}`, ...names]);
+  const total = counts?.reduce((sum, c) => sum + c.uses, 0) ?? 0;
+  if (!counts || total < 5) return null;
+  const used = counts.filter((c) => c.uses / total >= 0.05).map((c) => c.form);
+  const never = names.filter((name) => !used.includes(name));
+  const clean = (name: string): string => stripTag(name, "nicknames");
+  const say = (form: string): string =>
+    form.startsWith("@") ? `@ them (${clean(form)})` : `call them ${clean(form)}`;
+  const [first, ...rest] = used;
+  if (!first) return null;
+  const text = [`you usually ${say(first)}`, ...rest.map((f) => `otherwise ${say(f)}`)];
+  if (never.length) text.push(`never ${never.map(clean).join(" or ")}`);
+  return text.join(", ");
 }
 
 /**
@@ -568,6 +612,8 @@ export async function generateReply(
   const messages: Array<ChatCompletionMessageParam | ChatCompletionBlockMessage> = [];
 
   // Static first: identical on every call, so OpenAI can prompt-cache it as the prefix
+  // Loaded first: the static message measures the bank for its length line
+  if (mode === "persona") requireExampleBank(personaExamplesFile);
   messages.push({ role: "system", content: getSystemPrompt(options.botName, mode) });
 
   // Fixed text, so it extends the cacheable prefix; resolveReactTag acts on the tag
@@ -582,7 +628,7 @@ export async function generateReply(
       content:
         "Custom emotes on this server (write them as :name:):\n" +
         emoteNames.slice(0, MAX_EMOTE_ROSTER).join(", ") +
-        "\nOnly these exist. Never invent a name or write a numeric ID; anything else is removed. Use at most one or two per reply.",
+        "\nOnly these exist. Never invent a name or write a numeric ID; anything else is removed. Most replies need none; never more than one or two.",
     });
   }
 
@@ -665,7 +711,10 @@ export async function generateReply(
   });
   if (memoryBlock) messages.push({ role: "user", content: memoryBlock });
 
-  const nicknameBlock = formatNicknames(options.nicknames ?? []);
+  const nicknameBlock = formatNicknames(
+    options.nicknames ?? [],
+    mode === "persona" ? cloneNameUses : undefined,
+  );
   if (nicknameBlock) messages.push({ role: "user", content: nicknameBlock });
 
   // Channel history is only useful as orientation on a fresh thread

@@ -291,10 +291,11 @@ export function buildExchanges(
     .sort((a, b) => a.at - b.at);
   const byId = new Map(messages.map((m) => [m.id, m]));
   // Capped to what the bot shows (EXAMPLE_CONTEXT_MAX_CHARS in characterService), so the
-  // embedding matches the text the model sees
+  // embedding matches the text the model sees. A cut through an emoji would leave half of it,
+  // which the OpenAI API rejects as invalid JSON, so a split pair loses its stray half
   const line = (m: (typeof messages)[number]): ExampleLine => ({
     name: m.author.name,
-    text: m.text.slice(0, options.maxContextChars),
+    text: m.text.slice(0, options.maxContextChars).replace(/[\uD800-\uDBFF]$/, ""),
   });
 
   const out: TimedExchange[] = [];
@@ -396,9 +397,14 @@ export function exchangeText(exchange: ExampleExchange, cloneName: string): stri
   ].join("\n");
 }
 
-/** Typing habits measured over the person's replies, used to suggest styleRules. */
+/**
+ * Typing habits measured over the person's replies: the line shares suggest styleRules, the
+ * reply shares give the bot real rates to match, since examples alone don't stop it writing
+ * longer, wordier and more emoji-heavy replies than the person does.
+ */
 export interface TypingStats {
   lines: number;
+  replies: number;
   /** Share of lines with letters that have no capital letter. */
   lowercase: number;
   /** Share of lines ending in a single full stop. */
@@ -406,23 +412,55 @@ export interface TypingStats {
   /** Share of lines with an em or en dash. */
   dashes: number;
   medianReplyChars: number;
+  /** Reply length that 9 in 10 replies stay under. */
+  p90ReplyChars: number;
+  /** Share of replies that run to more than one line (a burst). */
+  multiLine: number;
+  /** Share of replies with a comma. */
+  comma: number;
+  /** Share of replies with a question mark. */
+  question: number;
+  /** Share of replies with an emoji or a custom :emote:. */
+  emoji: number;
+  /** Share of replies that laugh in text ("haha", "lol", "lmao"). */
+  laugh: number;
+  /** Share of replies opening with a letter whose first letter is a capital. */
+  capitalStart: number;
+  /** Share of replies with a curly quote or apostrophe, which phone keyboards add. */
+  curly: number;
 }
 
 /**
  * Measure typing habits over the replies.
  * @param exchanges - The person's exchanges.
- * @returns The shares and median reply length.
+ * @returns The line and reply shares, and reply lengths.
  */
 export function typingStats(exchanges: readonly ExampleExchange[]): TypingStats {
   const lines = exchanges.flatMap((ex) => ex.reply.split("\n")).filter((l) => /\p{L}/u.test(l));
   const share = (test: (l: string) => boolean): number =>
     lines.length ? lines.filter(test).length / lines.length : 0;
+  // Links are stripped first: a URL's commas and "?" query strings aren't typing habits
+  const replies = exchanges.map((ex) => ex.reply.replace(URL_RE, ""));
+  const replyShare = (re: RegExp): number =>
+    replies.length ? replies.filter((r) => re.test(r)).length / replies.length : 0;
+  const openers = replies.map((r) => r.trimStart()).filter((r) => /^\p{L}/u.test(r));
   const lengths = exchanges.map((ex) => ex.reply.length).sort((a, b) => a - b);
   return {
     lines: lines.length,
+    replies: replies.length,
     lowercase: share((l) => l.replace(URL_RE, "") === l.replace(URL_RE, "").toLowerCase()),
     trailingPeriod: share((l) => /(?<!\.)\.\s*$/.test(l)),
     dashes: share((l) => /[–—]/.test(l)),
     medianReplyChars: lengths[Math.floor(lengths.length / 2)] ?? 0,
+    p90ReplyChars: lengths[Math.floor(lengths.length * 0.9)] ?? 0,
+    multiLine: replyShare(/\n/),
+    comma: replyShare(/,/),
+    question: replyShare(/\?/),
+    emoji: replyShare(/\p{Extended_Pictographic}|:\w+:/u),
+    laugh: replyShare(/\b(?:ha){2,}h?\b|\blol+\b|\blmf?ao+\b/i),
+    capitalStart: openers.length
+      ? openers.filter((r) => /^\p{Lu}/u.test(r)).length / openers.length
+      : 0,
+    curly: replyShare(/[‘’“”]/),
   };
 }

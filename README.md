@@ -96,7 +96,9 @@ math rendering (`\[ … \]` → attached images), image/file support, and more.
     `caricature`, if set). On every reply it also gets about 16 real exchanges by the cloned person
     from the example bank, mostly the ones closest to the current conversation, plus their recent
     messages as style samples. The example bank is required: without it the bot stops at startup.
-    See [Building a persona](#-building-a-persona).
+    The prompt also gets rates measured over the bank's replies (typical length, and how often they
+    use a comma, a question, an emoji or a laugh), since the model otherwise writes longer, wordier
+    replies than the person does. See [Building a persona](#-building-a-persona).
   - `plain` - `OPENAI_MODEL` with neither.
 - **Locale**: `BOT_LOCALE` (a tag such as `en-NZ`) tells the model to write that region's spelling
   and to use its currency and time zone, in persona and plain modes. It names the region instead of
@@ -121,8 +123,16 @@ math rendering (`\[ … \]` → attached images), image/file support, and more.
     voice from the examples and turns these traits up well past life-size. Leave it out for a
     faithful clone.
   - `styleRules` (optional): switches applied to every reply outside code: `lowercase`,
-    `stripTrailingPeriod` (one full stop at the end of a line; `...` stays) and `stripDashes` (em
-    and en dashes become commas).
+    `stripTrailingPeriod` (one full stop at the end of a line; `...` stays), `stripDashes` (em and
+    en dashes become commas), `stripCommas` (digit groups like 1,000 stay) and `straightQuotes`
+    (curly quotes become straight). In persona mode `stripCommas` is on by default when under 3% of
+    the person's real replies have a comma, and `straightQuotes` when under 10% have a curly quote:
+    the model adds both whatever rate the prompt gives. Set either to `false` to turn it off.
+  - `insultReactions` (optional, written by the builder): how the person really reacted to insults,
+    as shares of `hitBack`, `brushOff`, `hurt`, `concede` and `ignore`, with a separate `kys` set
+    when there were at least 8 death wishes to measure. The prompt gives these rates, and the model
+    decides what counts as an insult and how to take it. The bot always replies; where the person
+    ignored an insult, it lets it slide and carries on.
 
   Markdown emphasis, escaped quotes and em dashes in the description and caricature are cleaned at
   load with a warning. The Discord formatting guide is built in; set `USE_MARKDOWN_GUIDE=false` to
@@ -139,8 +149,8 @@ A persona is built from a person's real Discord messages.
    - Use the format **JSON** and log in with a bot token, not your own account.
    - Export whole channels, not only their messages, so the builder can see what they replied to.
    - Set **After** to 6-12 months back, and turn **Download assets** off.
-2. Build the example bank and a draft persona. `--user` takes a user ID or a name. `--notes` is
-   optional and adds a drafted `caricature` built from your notes.
+2. Build the example bank and a draft persona. `--user` takes a user ID or a name. The draft always
+   has a `caricature`; `--notes` is optional and steers it.
 
    ```powershell
    npx tsx scripts/build-persona.ts --export "fine tuning/exports/alice" --user alice --out "fine tuning/built/alice" --describe --notes "always bragging about her cat"
@@ -149,8 +159,24 @@ A persona is built from a person's real Discord messages.
    This writes `persona-examples.json` and `persona.draft.json`, and prints five sample exchanges so
    you can check the grouping. The description quotes only phrases the person used on at least 3
    different days and far more than the rest of the group; one-off jokes stay in the example bank.
-   Any quote in the draft they said fewer than 3 times is printed and listed in its `comment`. It
-   needs `OPENAI_API_KEY` in `.env`. Embedding a few thousand exchanges costs a few cents.
+   Any quote in the draft they said fewer than 3 times is printed and listed in its `comment`.
+
+   The chat model's reflex is a polite assistant: it laughs along, apologises, concedes and tells
+   people to get some rest. So the draft states the ones the person rarely shows as rules ("you
+   never apologise in an argument"), and says how they take an insult, from every exchange where
+   someone insulted or challenged them (a random sample holds only a handful). It says how often
+   each catchphrase comes up, since the bot otherwise uses a named habit in nearly every reply. The
+   caricature turns up how far their edges go, never how often a topic or phrase appears.
+
+   Exchanges only hold messages the person answered, so the builder also walks every channel for
+   insults aimed at them while they were in the chat (a reply to them, an @, or the next line after
+   theirs), and notes what they did in the next 5 minutes, saying nothing included. `gpt-6-luna`
+   labels each one (hit back, brushed off, hurt, backed down, ignored, or not really an insult), and
+   the shares go into the draft as `insultReactions` and into the description. The drafting model
+   also gets how often they use a slur (and which) and how often they tell people to sleep or take
+   care, so the description states both.
+
+   It needs `OPENAI_API_KEY` in `.env`. Embedding a few thousand exchanges costs a few cents.
 
 3. Review and edit `persona.draft.json`, then save it as `persona.json`. Copy both files into the
    bot's `data/` folder and set `BOT_MODE=persona`.
@@ -176,6 +202,32 @@ current; fill in `names` with what friends call them, real names included. The b
 
 Without the privileged Server Members intent the bot can't list everyone at startup, so someone who
 hasn't posted or been mentioned since the bot started isn't in the file yet.
+
+In persona mode the bot is also told which of those names the person really writes, counted over
+their example bank, with `@username` counting as a use. If the person @'s Sam or calls them Samuel
+and never writes Sam, the line reads "you usually @ them, otherwise call them Samuel, never Sam",
+and the prompt gives how often they name the person they answer at all. Every name still counts when
+someone else says it.
+
+### Auditing a persona
+
+`scripts/audit-persona.ts` checks a persona against the real person before it goes live. For each
+person under `fine tuning/built/`, it takes 30 of their real exchanges and 15 where someone insulted
+them, removes those from a temporary copy of the bank, and runs each one through the bot's real
+reply path. It also plays two scripted six-message threads (one hostile, one neutral). Nothing is
+written to a live bot.
+
+```powershell
+npx tsx --tsconfig scripts/tsconfig.json scripts/audit-persona.ts --round r1 --only alice,bob
+```
+
+It prints a table of bot vs real rates (length, commas, questions, emoji, laughs, capitals, curly
+quotes, full stops, slurs, telling people to sleep), how often the bot backs down when insulted,
+persona phrases it overuses, assistant tells, names the person never uses, phrases repeated across a
+thread, and how often a blind judge model takes the bot's reply for the real one. A `!` marks a
+miss. Each person's replies and threads are saved to `fine tuning/audit/<round>/<person>.json`.
+`--persona-name` picks the persona file in each folder (`persona.draft.json` by default), or an
+absolute path to one file. A full run on 14 people costs about 20 cents with gpt-6-luna.
 
 ---
 

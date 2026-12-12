@@ -65,7 +65,8 @@ function normalise(vec: Float32Array): Float32Array {
  * Check the parsed file and pack its vectors. Every vector must decode to exactly
  * `dimensions` floats, or similarity scores would read across row boundaries, and every
  * reply and context line must be text, so a bad entry fails at startup rather than on the
- * reply that happens to pick it.
+ * reply that happens to pick it. Half an emoji (a lone surrogate, from banks cut mid-emoji)
+ * becomes U+FFFD, since the OpenAI API rejects the whole request over one.
  * @param raw - Parsed JSON.
  * @param file - Path named in errors.
  * @returns The bank.
@@ -111,7 +112,11 @@ export function parseExampleBank(raw: unknown, file: string): ExampleBank {
         `Example bank ${file}: example ${row} needs a reply and name/text context lines`,
       );
     }
-    return { context: context as ExampleExchange["context"], reply: ex.reply };
+    const lines = context as ExampleExchange["context"];
+    return {
+      context: lines.map((l) => ({ name: l.name, text: l.text.toWellFormed() })),
+      reply: ex.reply.toWellFormed(),
+    };
   });
   return {
     file,
