@@ -1,5 +1,9 @@
-// Phrase statistics for the persona builder: which phrases a person really repeats, and which
-// quotes in a drafted description they said only once (or never).
+// scripts/lib/phraseStats.ts
+// Phrase statistics for the persona builder: which phrases a person really repeats, which
+// quotes in a drafted description they said only once (or never), and which exchanges show
+// them being insulted or challenged.
+
+import type { ExampleExchange } from "@/types/exampleBank";
 
 /** One message reduced to what the counts need. */
 export interface PhraseMessage {
@@ -221,5 +225,39 @@ export function countQuotes(description: string, ownTexts: readonly string[]): Q
     const parts = quote.split(" / ").map(norm).filter(Boolean);
     const uses = Math.min(...parts.map((part) => texts.filter((t) => t.includes(part)).length));
     return { quote, uses: Number.isFinite(uses) ? uses : 0 };
+  });
+}
+
+/**
+ * An insult, a "shut up" or a "you're wrong" aimed at someone. Broad on purpose: a friendly
+ * "shut up" still shows whether they back down, and the drafting model reads the context.
+ */
+export const PUSHBACK_RE =
+  /\b(?:kys|stfu|shut up|fuck (?:up|off|you|u)|you'?re (?:wrong|dumb|stupid|an idiot|annoying)|ur (?:wrong|dumb|stupid)|idiot|dumbass|retard|loser|cunt|bitch|dickhead|wanker|prick|clown|no one asked|nobody asked|cope|ratio|you suck|u suck)\b/;
+
+/**
+ * Whether a message pushes back, with curly apostrophes straightened first ("you’re wrong").
+ * @param text - The message.
+ * @returns True when it matches {@link PUSHBACK_RE}.
+ */
+export function isPushback(text: string): boolean {
+  return PUSHBACK_RE.test(text.toLowerCase().replace(/[‘’`]/g, "'"));
+}
+
+/**
+ * Exchanges where someone else's last line before the reply pushes back on the person. A random
+ * sample holds only a handful, too few to show how they take an insult, and the bot's model
+ * apologises or concedes by reflex, so they are gathered from every exchange.
+ * @param exchanges - The person's exchanges.
+ * @param name - The username their own context lines carry, so those never count as pushback.
+ * @returns The matching exchanges, in the order given.
+ */
+export function pushbackExchanges<T extends ExampleExchange>(
+  exchanges: readonly T[],
+  name: string,
+): T[] {
+  return exchanges.filter((ex) => {
+    const last = ex.context.at(-1);
+    return last !== undefined && last.name !== name && isPushback(last.text);
   });
 }

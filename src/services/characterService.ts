@@ -4,13 +4,14 @@
 import { BotMode, getBotMode } from "@/config/botMode";
 import { botLocale } from "@/config/locale";
 import { DATA_DIR } from "@/config/paths";
-import { activeExampleBank } from "@/services/exampleBank";
-import { namesFor, usernameOf } from "@/services/peopleService";
+import { activeExampleBank, type ExampleBank } from "@/services/exampleBank";
+import { loadPeople, namesFor, usernameOf } from "@/services/peopleService";
 import {
   applyStyleRules,
   comparableLines,
   flattenForMemory,
   formatCurrentTime,
+  matchCapitalStart,
   stripSpeakerLabel,
   stripTag,
   truncateForMemory,
@@ -18,7 +19,14 @@ import {
 import { cloneMemory } from "@/store/cloneMemory";
 import type { ExampleExchange } from "@/types/exampleBank";
 import type { GeneralMemoryEntry } from "@/types/memory";
-import { PersonaConfig, StyleRules } from "@/types/persona";
+import {
+  INSULT_REACTIONS,
+  type InsultReaction,
+  type InsultReactions,
+  type PersonaConfig,
+  type StyleRules,
+} from "@/types/persona";
+import { typingStats, type TypingStats } from "@/utils/dceExchanges";
 import { getOptional } from "@/utils/env";
 import logger from "@/utils/logger";
 import { existsSync, readFileSync } from "fs";
@@ -59,11 +67,18 @@ const KNOWN_PERSONA_KEYS = new Set([
   "examplesFile",
   "styleRules",
   "caricature",
+  "insultReactions",
   "comment",
 ]);
 
 /** Switches accepted inside `styleRules`. */
-const STYLE_RULE_KEYS = ["lowercase", "stripTrailingPeriod", "stripDashes"] as const;
+const STYLE_RULE_KEYS = [
+  "lowercase",
+  "stripTrailingPeriod",
+  "stripDashes",
+  "stripCommas",
+  "straightQuotes",
+] as const;
 
 /**
  * Check the `styleRules` object: every known switch must be a boolean, unknown ones are
@@ -187,7 +202,43 @@ export function validatePersona(
   }
   if (typeof caricature === "string" && caricature.trim()) persona.caricature = caricature;
   if (styleRules != null) persona.styleRules = validateStyleRules(styleRules, file);
+  const reactions = validateInsultReactions(record.insultReactions);
+  if (reactions) persona.insultReactions = reactions;
+  else if (record.insultReactions != null) {
+    logger.warn(
+      `[characterService] Persona file ${file}: "insultReactions" is malformed; ignoring it`,
+    );
+  }
   return persona;
+}
+
+/**
+ * Check one count-and-shares record: a positive count and a share for every reaction.
+ * @param raw - The value from the file.
+ * @returns The record, or undefined when malformed.
+ */
+function validateShares(
+  raw: unknown,
+): { n: number; shares: Record<InsultReaction, number> } | undefined {
+  if (typeof raw !== "object" || raw === null) return undefined;
+  const { n, shares } = raw as { n?: unknown; shares?: Record<string, unknown> };
+  if (typeof n !== "number" || n < 1 || typeof shares !== "object" || shares === null) {
+    return undefined;
+  }
+  if (!INSULT_REACTIONS.every((r) => typeof shares[r] === "number")) return undefined;
+  return { n, shares: shares as Record<InsultReaction, number> };
+}
+
+/**
+ * Check the measured insult reactions; a malformed kys part is dropped on its own.
+ * @param raw - The value from the file.
+ * @returns The reactions, or undefined when absent or malformed.
+ */
+function validateInsultReactions(raw: unknown): InsultReactions | undefined {
+  const all = validateShares(raw);
+  if (!all) return undefined;
+  const kys = validateShares((raw as { kys?: unknown }).kys);
+  return kys ? { ...all, kys } : all;
 }
 
 /**
@@ -282,19 +333,53 @@ export function getStyleRules(): StyleRules | undefined {
 /**
  * Finish a reply in persona mode: drop a "name:" label the model copied from the examples
  * onto its own lines, then apply the persona's typing habits. Other modes are unchanged.
+ * Commas and curly quotes are stripped by default when the bank shows the person hardly types
+ * them, and line starts are capitalised at their measured rate: the model ignores the rates the
+ * prompt gives for all three. styleRules overrides the first two.
  * @param text - The reply about to be sent.
  * @returns The reply as it should go out.
  */
 export function finishPersonaReply(text: string): string {
   if (getBotMode() !== "persona") return text;
   const labels = [persona.name, cloneUsername(persona.cloneUserId), activeExampleBank()?.name];
-  return applyStyleRules(
+  const stats = activeBankStats();
+  const measured: StyleRules = stats
+    ? { stripCommas: stats.comma < 0.03, straightQuotes: stats.curly < 0.1 }
+    : {};
+  const rules = { ...measured, ...persona.styleRules };
+  const styled = applyStyleRules(
     stripSpeakerLabel(
       text,
       labels.filter((n): n is string => !!n),
     ),
-    persona.styleRules,
+    rules,
   );
+  // Someone who capitalises almost always or almost never is left to the prompt and rules
+  return stats && !rules.lowercase && stats.capitalStart > 0.05 && stats.capitalStart < 0.95
+    ? matchCapitalStart(styled, stats.capitalStart)
+    : styled;
+}
+
+/**
+ * The insult line for persona mode, from the reactions the builder measured. The model judges
+ * whether a message is an insult; the shares tell it how this person takes one, since its own
+ * reflex is to apologise or laugh along. The bot always answers, so ignoring one becomes letting
+ * it slide.
+ * @param reactions - Measured reactions.
+ * @param cloneName - Name the clone goes by in the prompt.
+ * @returns The line.
+ */
+export function insultRule(reactions: InsultReactions, cloneName: string): string {
+  const pct = (n: number): string => `${Math.round(n * 100)}%`;
+  const rates = ({ shares }: { shares: Record<InsultReaction, number> }): string =>
+    `hit back ${pct(shares.hitBack)}, brushed it off ${pct(shares.brushOff)}, were hurt ${pct(shares.hurt)}, backed down ${pct(shares.concede)} and ignored it ${pct(shares.ignore)}`;
+  const kys = reactions.kys
+    ? ` Told to kill themselves ("kys"), over ${reactions.kys.n} times they ${rates(reactions.kys)}.`
+    : "";
+  return [
+    `How ${cloneName} takes an insult, measured over ${reactions.n} real times someone insulted them: they ${rates(reactions)}.${kys}`,
+    `When someone insults you, take it the way ${cloneName} would, at about these rates, not the way a polite assistant would. Hitting back is meaner than what they said; brushing it off is flat or deadpan; hurt is short and put out, never a lecture. Back down only as often as they did. You always reply: where they ignored it, don't mention the insult at all, and say something else in their voice, such as a reply to the rest of the chat or a change of subject.`,
+  ].join(" ");
 }
 
 /**
@@ -385,6 +470,137 @@ export function localeRule(locale: string, withExamples: boolean): string {
 }
 
 /**
+ * The length line for persona mode, from rates measured over the clone's real replies. Told only
+ * to match the examples, the model still writes about twice their length, adds questions, emoji
+ * and names, and laughs far more than they do; real numbers pull each back to their level, and
+ * spelling out that most replies have none of the rare habits pulls harder than a percentage.
+ * @param stats - Measured over the example bank's replies.
+ * @param cloneName - Name the clone goes by in the prompt.
+ * @param addressed - Share of replies naming the person answered; omitted when not measured.
+ * @returns The line.
+ */
+export function voiceRule(stats: TypingStats, cloneName: string, addressed?: number): string {
+  const pct = (n: number): string =>
+    n === 0 ? "none" : n < 0.01 ? "under 1%" : `${Math.round(n * 100)}%`;
+  const habits: Array<[string, number, string]> = [
+    [`${pct(stats.comma)} contain a comma`, stats.comma, "comma"],
+    [`${pct(stats.question)} ask a question`, stats.question, "question"],
+    [`${pct(stats.emoji)} have an emoji`, stats.emoji, "emoji"],
+    [`${pct(stats.laugh)} laugh ("haha", "lol")`, stats.laugh, "laugh"],
+  ];
+  if (addressed !== undefined) {
+    habits.push([`${pct(addressed)} name the person they answer`, addressed, "name"]);
+  }
+  const rare = habits.filter(([, share]) => share < 0.5).map(([, , noun]) => noun);
+  const list = (words: string[], last: string): string =>
+    words.length > 1
+      ? `${words.slice(0, -1).join(", ")} ${last} ${words.at(-1)}`
+      : (words[0] ?? "");
+  const most = rare.length ? `: most should have no ${list(rare, "or")} at all` : "";
+  return `Length and habits, measured over ${stats.replies} of ${cloneName}'s real replies: half are under ${stats.medianReplyChars} characters and 9 in 10 under ${stats.p90ReplyChars}; ${pct(stats.multiLine)} run to more than one line and ${pct(stats.capitalStart)} start with a capital letter; ${list(
+    habits.map(([text]) => text),
+    "and",
+  )}. Keep your replies at these rates${most}. Go longer only when asked for detail, code or steps, and stay under 1800 characters.`;
+}
+
+/** Measured stats per loaded bank; catch-up swaps in a new bank object, which is measured afresh. */
+const bankStats = new WeakMap<ExampleBank, TypingStats>();
+
+/**
+ * Typing stats of the active example bank, measured once per bank.
+ * @returns The stats, or null when no bank is loaded.
+ */
+function activeBankStats(): TypingStats | null {
+  const bank = activeExampleBank();
+  if (!bank?.examples.length) return null;
+  let stats = bankStats.get(bank);
+  if (!stats) {
+    stats = typingStats(bank.examples);
+    bankStats.set(bank, stats);
+  }
+  return stats;
+}
+
+/**
+ * People list by lowercased username, for matching bank speakers to their names.
+ * @returns Each username's listed names.
+ */
+function namesByUsername(): Map<string, string[]> {
+  const out = new Map<string, string[]>();
+  for (const p of loadPeople().values()) if (p.username) out.set(p.username.toLowerCase(), p.names);
+  return out;
+}
+
+/**
+ * Whole-word, case-insensitive test for one way of naming someone: "@user" or a name.
+ * @param form - The form, such as "@wobkobi" or "Harrison".
+ * @returns The pattern.
+ */
+function formPattern(form: string): RegExp {
+  const escaped = form.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?<![\\p{L}\\p{N}_@])${escaped}(?![\\p{L}\\p{N}_])`, "iu");
+}
+
+/** Measured address share per loaded bank. */
+const bankAddressed = new WeakMap<ExampleBank, number>();
+
+/**
+ * Share of the bank's replies to someone else that name that person, by an `@` mention or any name
+ * the people list holds for them. The model names whoever it answers in most replies, which
+ * real friends rarely do.
+ * @returns The share, or undefined when no bank is loaded or no speaker is on the people list.
+ */
+function activeAddressShare(): number | undefined {
+  const bank = activeExampleBank();
+  if (!bank?.examples.length) return undefined;
+  if (bankAddressed.has(bank)) return bankAddressed.get(bank);
+  const people = namesByUsername();
+  let answered = 0;
+  let named = 0;
+  for (const ex of bank.examples) {
+    const speaker = ex.context.at(-1)?.name;
+    const names = speaker ? people.get(speaker.toLowerCase()) : undefined;
+    if (!speaker || speaker === bank.name || !names) continue;
+    answered++;
+    if ([`@${speaker}`, ...names].some((form) => formPattern(form).test(ex.reply))) named++;
+  }
+  const share = answered >= 50 ? named / answered : undefined;
+  if (share !== undefined) bankAddressed.set(bank, share);
+  return share;
+}
+
+/** Name-form counts per loaded bank, keyed by the lowercased form. */
+const bankFormUses = new WeakMap<ExampleBank, Map<string, number>>();
+
+/**
+ * How many of the clone's real replies use each way of naming someone, most used first. The
+ * people list holds every name friends use, and offered all of them the bot picks ones this
+ * person never writes ("Harry" for someone they only call Harrison or @ directly).
+ * @param forms - Candidate forms, such as "@wobkobi", "Harrison" and "Harry".
+ * @returns Each form with its reply count, or null when no bank is loaded.
+ */
+export function cloneNameUses(
+  forms: readonly string[],
+): Array<{ form: string; uses: number }> | null {
+  const bank = activeExampleBank();
+  if (!bank?.examples.length) return null;
+  let cache = bankFormUses.get(bank);
+  if (!cache) bankFormUses.set(bank, (cache = new Map()));
+  return [...new Set(forms)]
+    .map((form) => {
+      const key = form.toLowerCase();
+      let uses = cache.get(key);
+      if (uses === undefined) {
+        const re = formPattern(form);
+        uses = bank.examples.filter((ex) => re.test(ex.reply)).length;
+        cache.set(key, uses);
+      }
+      return { form, uses };
+    })
+    .sort((a, b) => b.uses - a.uses);
+}
+
+/**
  * Build the static system message, identical per bot and mode so OpenAI can prompt-cache it;
  * per-guild and per-call text goes in later messages. Fine-tune mode gets the trained line, input
  * framing and GIF section only (a length rule or guide would lengthen its short replies). Persona
@@ -419,6 +635,11 @@ export function getSystemPrompt(
     const description = p.baseDescription.trim();
     if (usePersona && description) {
       sections.push(`<persona>\n${description}\n</persona>`);
+      // Every trait in the sheet otherwise turns up in nearly every reply: a catchphrase the
+      // person uses in under 1% of messages came out in about half of them
+      sections.push(
+        `The persona sums up months of ${cloneName}'s chat. Most single messages show none of its habits, catchphrases or obsessions, so use each only where it fits and rarely twice in one conversation. Most of their replies are plain: a reaction, an answer, a bit of logistics. Be funny about as often as their examples are, not in every reply. When a message is unclear, react, guess or move on as they would; don't ask what someone means.`,
+      );
     }
     const caricature = p.caricature?.trim();
     if (usePersona && caricature) {
@@ -468,11 +689,15 @@ export function getSystemPrompt(
   if (mode !== "finetune") {
     // A clone's replies run as short as the person's do (a median of about 30 characters for
     // most), so the assistant-style default would make them all read as long-winded
+    const stats = examples ? activeBankStats() : null;
     sections.push(
-      examples
-        ? `Length: match how long ${cloneName}'s replies run in the examples; several short lines are fine where they'd send them. Go longer only when asked for detail, code or steps, and stay under 1800 characters.`
-        : "Length: 1-3 sentences and under 400 characters by default. Go longer only when asked for detail, code or steps, and stay under 1800 characters.",
+      stats
+        ? voiceRule(stats, cloneName, activeAddressShare())
+        : examples
+          ? `Length: match how long ${cloneName}'s replies run in the examples; several short lines are fine where they'd send them. Go longer only when asked for detail, code or steps, and stay under 1800 characters.`
+          : "Length: 1-3 sentences and under 400 characters by default. Go longer only when asked for detail, code or steps, and stay under 1800 characters.",
     );
+    if (usePersona && p.insultReactions) sections.push(insultRule(p.insultReactions, cloneName));
     if (getOptional("USE_MARKDOWN_GUIDE", "true") !== "false" && markdownGuide.trim()) {
       sections.push(markdownGuide.trim());
     }

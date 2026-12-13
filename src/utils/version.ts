@@ -1,3 +1,4 @@
+// src/utils/version.ts
 // What this process is, for the boot log. A restart that quietly kept the previous image
 // looks identical to one that pulled a new build, so the answer has to be in the logs.
 

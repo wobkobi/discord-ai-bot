@@ -1,3 +1,4 @@
+// src/config/locale.ts
 // BOT_LOCALE: the language and region replies are written for, as a BCP 47 tag ("en-NZ").
 
 import { getOptional } from "@/utils/env";
