@@ -1010,6 +1010,63 @@ async function replyAfterFailures(failures: unknown[]): Promise<{
 }
 
 /**
+ * Verify the channel history on a fresh thread says what the new message replies to: a
+ * reply-less message starts a new exchange, a reply into the history names its line, and an
+ * unknown target adds no note.
+ */
+async function checkHistoryReplyNote(): Promise<void> {
+  const historyOf = async (historyReplyTo?: string | null): Promise<string> => {
+    let sent: unknown[] = [];
+    const fake = {
+      embeddings: {
+        create: () => Promise.resolve({ data: [{ index: 0, embedding: [1, 0, 0, 0] }] }),
+      },
+      chat: {
+        completions: {
+          create: (body: { messages: unknown[] }) => {
+            sent = body.messages;
+            return Promise.resolve({
+              choices: [{ message: { content: "hello" }, finish_reason: "stop" }],
+            });
+          },
+        },
+      },
+    } as unknown as OpenAI;
+    const thread = new Map<string, ChatMessage>([
+      ["9", { id: "9", role: "user", name: "carol", content: "fuck you" }],
+    ]);
+    await generateReply(thread, "9", fake, "0", {
+      botName: "Bot",
+      scope: "g1",
+      channelHistory: "[10:00] alice: off to dinner with the wife\n[10:01] You: enjoy",
+      historyReplyTo,
+    });
+    const block = (sent as Array<{ content?: unknown }>).find(
+      (m) => typeof m.content === "string" && m.content.startsWith("<channel_history>"),
+    );
+    return typeof block?.content === "string" ? block.content : "";
+  };
+  const fresh = await historyOf(null);
+  const target = await historyOf("[10:01] You: enjoy");
+  const unknown = await historyOf(undefined);
+  check(
+    "prompt",
+    "a reply-less message on a fresh thread is marked as starting a new exchange",
+    fresh.includes("replies to none of these") && fresh.includes("new exchange with carol"),
+  );
+  check(
+    "prompt",
+    "a reply into the channel history names the line it answers",
+    target.includes("replies to this line: [10:01] You: enjoy"),
+  );
+  check(
+    "prompt",
+    "an unknown reply target adds no note to the channel history",
+    unknown !== "" && !unknown.includes("The message you answer next replies"),
+  );
+}
+
+/**
  * Verify the recoveries {@link generateReply} tries before showing an error: an empty reply
  * is asked again, a rejected image is dropped, a too-long context is cut, and an error with
  * no recovery still fails after one request.
@@ -2597,6 +2654,7 @@ void (async () => {
     await checkBankCatchUp();
     checkReplyChain();
     await checkReplyRecovery();
+    await checkHistoryReplyNote();
     await checkDefaultModel();
     await checkFineTunedModel();
 

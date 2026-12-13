@@ -356,6 +356,12 @@ export interface ReplyOptions {
   channelHistory?: string;
   /** The messages behind {@link ReplyOptions.channelHistory}, oldest first. */
   historyMessages?: HistoryMessage[];
+  /**
+   * The channel history line the message replies to, or null when it replies to nothing and so
+   * starts a new exchange. Left out when unknown, such as a reply to a message older than the
+   * history, so the prompt never claims either.
+   */
+  historyReplyTo?: string | null;
   /** Pre-extracted multimodal blocks (text, images, files) for the current message. */
   blocks?: Block[];
   /** Remaining URLs to include as text blocks. */
@@ -646,7 +652,13 @@ export async function generateReply(
   // Dynamic: changes every call, so last among the system messages
   messages.push({
     role: "system",
-    content: getDynamicSystemPrompt({ interject: options.interject === true }),
+    content: getDynamicSystemPrompt({
+      interject: options.interject === true,
+      fromClone:
+        mode === "persona" && cloneUserId && currentTurn?.userId === cloneUserId
+          ? userName
+          : undefined,
+    }),
   });
 
   const chain = buildReplyChain(convoHistory, currentId);
@@ -717,11 +729,19 @@ export async function generateReply(
   );
   if (nicknameBlock) messages.push({ role: "user", content: nicknameBlock });
 
-  // Channel history is only useful as orientation on a fresh thread
+  // Channel history is only useful as orientation on a fresh thread. Without the closing
+  // note the model carried on whatever exchange ended the history at the new sender: in the
+  // crosstalk audit a bare "FUCK YOU" from a new person borrowed the last speaker's topic in
+  // about 9 of 12 replies, and 2 of 30 with the note.
   if (channelHistory && convoHistory.size <= 1) {
+    let replyNote = "";
+    if (options.historyReplyTo === null)
+      replyNote = `\nThe message you answer next replies to none of these: it starts a new exchange with ${userName}, so answer only what they say. Your own lines above went to whoever you were answering then, not to them.`;
+    else if (options.historyReplyTo)
+      replyNote = `\nThe message you answer next replies to this line: ${stripTag(options.historyReplyTo, "channel_history")}`;
     messages.push({
       role: "user",
-      content: `<channel_history>\nRecent messages in this channel, oldest first:\n${stripTag(channelHistory, "channel_history")}\n</channel_history>`,
+      content: `<channel_history>\nRecent messages in this channel, oldest first, for background. What each person says here is about them, not about ${userName} unless it names them; the message you answer comes next, from ${userName}, and may be about something else.\n${stripTag(channelHistory, "channel_history")}${replyNote}\n</channel_history>`,
     });
   }
 

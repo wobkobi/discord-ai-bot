@@ -535,6 +535,7 @@ async function replyInThread(
   // Channel history is only used by replyService on new threads; skip the fetch otherwise
   let channelHistory: string | undefined;
   let historyMessages: HistoryMessage[] | undefined;
+  let historyReplyTo: string | null | undefined;
   if (conversation.messages.size <= 1) {
     try {
       const fetched = await message.channel.messages.fetch({ limit: CHANNEL_HISTORY_FETCH });
@@ -557,6 +558,10 @@ async function replyInThread(
       }
       historyMessages = keepChannelHistory(lines);
       channelHistory = historyMessages.map((m) => m.line).join("\n") || undefined;
+      // Only a reply into the kept lines is named; one to an older message says nothing
+      const refId = message.reference?.messageId;
+      if (!refId) historyReplyTo = null;
+      else historyReplyTo = historyMessages.find((m) => m.id === refId)?.line;
     } catch (err) {
       logger.error("[messageController] Failed to fetch channel history:", err);
     }
@@ -588,6 +593,7 @@ async function replyInThread(
       scope,
       channelHistory,
       historyMessages,
+      historyReplyTo,
       blocks,
       genericUrls,
       emoteNames: message.guild ? guildEmoteNames(message.guild) : [],
