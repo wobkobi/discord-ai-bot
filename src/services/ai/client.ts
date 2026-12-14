@@ -1,0 +1,393 @@
+// src/services/ai/client.ts
+// The one client every chat completion and embedding goes through, whatever the provider.
+// Callers speak in model strings ("provider:model"), Block content and plain results; the AI
+// SDK turns those into each provider's own request and response.
+
+import { createResolver, parseModelSpec } from "@/services/ai/providers";
+import type { Block } from "@/types/block";
+import logger from "@/utils/logger";
+import { embedMany, generateText, Output, type ModelMessage, type SystemModelMessage } from "ai";
+
+/** One prompt message. System messages must all come before the first user or assistant one. */
+export interface PromptMessage {
+  role: "system" | "user" | "assistant";
+  content: string | Block[];
+}
+
+/** How hard a reasoning model may think. Ignored by models that do not reason. */
+export type ReasoningEffort = "none" | "low" | "medium";
+
+/** A chat completion request. */
+export interface ChatRequest {
+  /** Model string, e.g. "openai:gpt-6-luna". */
+  model: string;
+  messages: readonly PromptMessage[];
+  /** Cap on the reply's tokens, hidden reasoning included where the provider counts it. */
+  maxTokens: number;
+  temperature?: number;
+  effort?: ReasoningEffort;
+  /** Ask for a JSON object; the text is returned unparsed. */
+  json?: boolean;
+  /** End-user tag OpenAI uses for abuse monitoring; other providers ignore it. */
+  user?: string;
+}
+
+/** Why the model stopped, as the AI SDK reports it. */
+export type FinishReason = "stop" | "length" | "content-filter" | "other";
+
+/** A finished chat completion. */
+export interface ChatResult {
+  text: string;
+  finish: FinishReason;
+  usage: { input?: number; output?: number };
+}
+
+/** An embedding request. */
+export interface EmbedRequest {
+  /** Model string, e.g. "openai:text-embedding-3-small". */
+  model: string;
+  texts: readonly string[];
+  /** Requested vector length, sent only to providers that can shorten their vectors. */
+  dimensions?: number;
+  /** Cap on the whole call, retries included. */
+  timeoutMs?: number;
+  maxRetries?: number;
+}
+
+/** Chat and embeddings, so callers and tests can swap the whole backend in one object. */
+export interface AiClient {
+  complete(req: ChatRequest): Promise<ChatResult>;
+  /** Embed texts; every vector comes back scaled to unit length, in input order. */
+  embed(req: EmbedRequest): Promise<Float32Array[]>;
+}
+
+/**
+ * Per-try timeout. A normal chat reply takes a few seconds, so a minute only cuts off a
+ * stalled connection.
+ */
+const REQUEST_TIMEOUT_MS = 60 * 1000;
+
+/**
+ * Per-try timeout for a model on the user's own hardware (ollama, custom). A large model on a
+ * CPU can take minutes over a long persona prompt before the first byte comes back.
+ */
+const LOCAL_TIMEOUT_MS = 10 * 60 * 1000;
+
+/** Providers that run on the user's own hardware and get {@link LOCAL_TIMEOUT_MS}. */
+const LOCAL_PROVIDERS = new Set(["ollama", "custom"]);
+
+/** Providers that take OpenAI's request options; Azure serves the same models and API. */
+const OPENAI_OPTION_PROVIDERS = new Set(["openai", "azure"]);
+
+/**
+ * Retries on a connection error, timeout, 408, 409, 429 or 5xx, with backoff that honours
+ * retry-after. One more than the SDK default of 2, so a brief outage is ridden out rather
+ * than shown to the user; worst case is four tries at the timeout above.
+ */
+const MAX_RETRIES = 3;
+
+/**
+ * OpenAI reasoning models (o-series, gpt-5, gpt-6) reject the sampling parameters and spend
+ * part of the completion budget on hidden reasoning. A fine-tuned model id starts with `ft:`
+ * followed by its base model, so the prefix is skipped.
+ */
+const OPENAI_REASONING_RE = /^(?:ft:)?(?:o\d|gpt-[56])/i;
+
+/**
+ * OpenAI models that accept `reasoning_effort: "none"`, fine-tunes included. Their default is
+ * "medium", which makes a chat reply slower and dearer for no gain.
+ */
+const OPENAI_NO_REASONING_RE = /^(?:ft:)?gpt-6/i;
+
+/**
+ * Providers whose models think by default with the thinking counted against the output cap,
+ * and that map the SDK's provider-neutral `reasoning` setting onto their own. Others get no
+ * reasoning setting at all, since an OpenAI-compatible server may reject an unknown field.
+ */
+const GENERIC_REASONING_PROVIDERS = new Set(["anthropic", "google"]);
+
+/** What a chat caller needs to know about a model before asking it. */
+export interface ModelTraits {
+  /** May spend output tokens on hidden reasoning, so needs a bigger cap. */
+  reasoning: boolean;
+  /** Accepts a sampling temperature. */
+  temperature: boolean;
+  /** Effort to ask for on an ordinary reply; undefined leaves the provider default. */
+  defaultEffort?: ReasoningEffort;
+  /** Effort for the bigger-budget retry after a reply was cut off. */
+  retryEffort?: ReasoningEffort;
+}
+
+/**
+ * Describe a model for the reply path. Only OpenAI models are known exactly; any other
+ * model is assumed to possibly reason, since a cap sized for reasoning costs nothing when the
+ * model answers briefly, while one sized for chat can leave a thinking model with no reply.
+ * @param spec - Model string.
+ * @returns The model's traits.
+ */
+export function modelTraits(spec: string): ModelTraits {
+  const { provider, modelId } = parseModelSpec(spec);
+  if (OPENAI_OPTION_PROVIDERS.has(provider)) {
+    const reasoning = OPENAI_REASONING_RE.test(modelId);
+    // gpt-6 stays at "none" even on the retry: a reply cut off at "none" was long, not
+    // over-thought. o-series and gpt-5 have no "none" and get "low" on the retry instead.
+    if (OPENAI_NO_REASONING_RE.test(modelId)) {
+      return { reasoning, temperature: false, defaultEffort: "none", retryEffort: "none" };
+    }
+    return { reasoning, temperature: !reasoning, retryEffort: reasoning ? "low" : undefined };
+  }
+  if (GENERIC_REASONING_PROVIDERS.has(provider)) {
+    return { reasoning: true, temperature: true, defaultEffort: "none", retryEffort: "none" };
+  }
+  return { reasoning: true, temperature: true };
+}
+
+/**
+ * Wrap fetch so each try is abandoned after `ms`. The SDK's own timeout covers the whole call,
+ * retries included, and is never retried; this one fails the single try with an ETIMEDOUT
+ * code, which the SDK treats as a retryable network fault.
+ * @param base - Fetch to wrap.
+ * @param ms - Per-try limit.
+ * @returns The wrapped fetch.
+ */
+function withTryTimeout(base: typeof fetch, ms: number): typeof fetch {
+  return async (input, init) => {
+    const timer = new AbortController();
+    const id = setTimeout(() => {
+      timer.abort(
+        Object.assign(new Error(`Request timed out after ${ms} ms`), { code: "ETIMEDOUT" }),
+      );
+    }, ms);
+    const signal = init?.signal ? AbortSignal.any([init.signal, timer.signal]) : timer.signal;
+    try {
+      return await base(input, { ...init, signal });
+    } finally {
+      clearTimeout(id);
+    }
+  };
+}
+
+/**
+ * Split a data URL into its media type and the URL itself, which the SDK accepts as data.
+ * @param url - A data URL or an http(s) URL.
+ * @param fallback - Media type for a URL that names none.
+ * @returns The media type and the URL.
+ */
+function mediaOf(url: string, fallback: string): { mediaType: string; data: string } {
+  const match = /^data:([^;,]+)[;,]/.exec(url);
+  return { mediaType: match?.[1] ?? fallback, data: url };
+}
+
+/**
+ * Convert one message to the SDK's shape. Images and files become file parts, which each
+ * provider encodes its own way (or rejects, for a model without vision).
+ * @param message - The message.
+ * @returns The SDK message.
+ */
+function toModelMessage(message: PromptMessage): ModelMessage {
+  if (message.role === "system") {
+    const text =
+      typeof message.content === "string"
+        ? message.content
+        : message.content.map((b) => (b.type === "text" ? b.text : "")).join("\n");
+    return { role: "system", content: text };
+  }
+  if (typeof message.content === "string") {
+    return { role: message.role, content: message.content };
+  }
+  if (message.role === "assistant") {
+    const text = message.content.map((b) => (b.type === "text" ? b.text : "")).join("\n");
+    return { role: "assistant", content: text };
+  }
+  return {
+    role: "user",
+    content: message.content.map((block) => {
+      if (block.type === "text") return { type: "text" as const, text: block.text };
+      if (block.type === "image_url") {
+        const { mediaType, data } = mediaOf(block.image_url.url, "image");
+        return { type: "file" as const, mediaType, data };
+      }
+      const { mediaType, data } = mediaOf(block.file.file_data, "application/octet-stream");
+      return { type: "file" as const, mediaType, data, filename: block.file.filename };
+    }),
+  };
+}
+
+/**
+ * Map the SDK's finish reason onto the few the reply path acts on.
+ * @param reason - The SDK's reason.
+ * @returns The narrowed reason.
+ */
+function narrowFinish(reason: string): FinishReason {
+  return reason === "stop" || reason === "length" || reason === "content-filter" ? reason : "other";
+}
+
+/**
+ * OpenAI options for one request: the token field, reasoning effort and user tag.
+ * @param modelId - Model id within OpenAI.
+ * @param req - The request.
+ * @returns The options for the `openai` key.
+ */
+function openaiOptions(
+  modelId: string,
+  req: ChatRequest,
+): Record<string, string | number | boolean> {
+  const reasoning = OPENAI_REASONING_RE.test(modelId);
+  return {
+    // Sent as max_completion_tokens, which reasoning models require and the rest accept
+    maxCompletionTokens: req.maxTokens,
+    // The SDK only knows the reasoning traits of models it lists, and a fine-tune id or an
+    // Azure deployment name is unknown to it, so the regex can add reasoning; left unset
+    // otherwise, so the SDK's own table still applies
+    ...(reasoning ? { forceReasoning: true } : {}),
+    ...(reasoning ? { systemMessageMode: "system" } : {}),
+    ...(reasoning && req.effort ? { reasoningEffort: req.effort } : {}),
+    ...(req.user ? { user: req.user } : {}),
+  };
+}
+
+/**
+ * Create a client over the given fetch. The bot uses {@link getAiClient}; tests and scripts
+ * build their own to fake the network or count tokens.
+ * @param options - Optional settings.
+ * @param options.fetch - Fetch for every request; the global one by default.
+ * @param options.maxRetries - Retries per call; {@link MAX_RETRIES} by default.
+ * @param options.timeoutMs - Per-try timeout for hosted providers; {@link REQUEST_TIMEOUT_MS}
+ *   by default. Local providers get at least {@link LOCAL_TIMEOUT_MS}.
+ * @returns The client.
+ */
+export function createAiClient(
+  options: { fetch?: typeof fetch; maxRetries?: number; timeoutMs?: number } = {},
+): AiClient {
+  const base = options.fetch ?? fetch;
+  const timeoutMs = options.timeoutMs ?? REQUEST_TIMEOUT_MS;
+  const hosted = createResolver(withTryTimeout(base, timeoutMs));
+  const local = createResolver(withTryTimeout(base, Math.max(timeoutMs, LOCAL_TIMEOUT_MS)));
+  const resolverFor = (spec: string): ReturnType<typeof createResolver> =>
+    LOCAL_PROVIDERS.has(parseModelSpec(spec).provider) ? local : hosted;
+  const maxRetries = options.maxRetries ?? MAX_RETRIES;
+
+  return {
+    async complete(req) {
+      const { provider, modelId } = parseModelSpec(req.model);
+      const leading = req.messages.findIndex((m) => m.role !== "system");
+      const systemCount = leading === -1 ? req.messages.length : leading;
+      const instructions: SystemModelMessage[] = req.messages.slice(0, systemCount).map((m, i) => ({
+        ...(toModelMessage(m) as SystemModelMessage),
+        // The first system message is the static prompt, identical per bot and mode, so
+        // Anthropic caches everything up to it. Other providers cache automatically or not
+        // at all and ignore the key.
+        ...(i === 0 && provider === "anthropic"
+          ? { providerOptions: { anthropic: { cacheControl: { type: "ephemeral" } } } }
+          : {}),
+      }));
+      const messages = req.messages.slice(systemCount).map(toModelMessage);
+      const isOpenAI = OPENAI_OPTION_PROVIDERS.has(provider);
+
+      try {
+        const result = await generateText({
+          model: resolverFor(req.model).chatModel(req.model),
+          instructions,
+          messages,
+          maxRetries,
+          // OpenAI and Azure get the cap through maxCompletionTokens, so only one field is sent
+          ...(isOpenAI ? {} : { maxOutputTokens: req.maxTokens }),
+          ...(req.temperature !== undefined ? { temperature: req.temperature } : {}),
+          ...(req.effort && GENERIC_REASONING_PROVIDERS.has(provider)
+            ? { reasoning: req.effort }
+            : {}),
+          ...(req.json ? { output: Output.json() } : {}),
+          // Azure reads the openai key as well as its own
+          ...(isOpenAI ? { providerOptions: { openai: openaiOptions(modelId, req) } } : {}),
+        });
+        return {
+          text: result.text,
+          finish: narrowFinish(result.finishReason),
+          usage: { input: result.usage.inputTokens, output: result.usage.outputTokens },
+        };
+      } catch (err) {
+        // A JSON request whose text does not parse still has text, which the caller checks
+        // itself (and may ask again); the SDK reports it as an error instead. Providers with
+        // no JSON mode (Anthropic) often fence the object in ```json, which is stripped here.
+        const { name, text, finishReason } = err as {
+          name?: unknown;
+          text?: unknown;
+          finishReason?: unknown;
+        };
+        if (req.json && name === "AI_NoObjectGeneratedError" && typeof text === "string") {
+          return { text: unfence(text), finish: narrowFinish(String(finishReason)), usage: {} };
+        }
+        throw err;
+      }
+    },
+
+    async embed(req) {
+      if (!req.texts.length) return [];
+      const { provider, modelId } = parseModelSpec(req.model);
+      // Only these shorten vectors on request; elsewhere the model's own length is kept, and
+      // the caller records whatever comes back
+      // Azure's embedding model reads only the openai key, and its model id is a deployment
+      // name, so text-embedding-3 is only recognised there when the deployment keeps the name
+      let providerOptions: Record<string, Record<string, number>> | undefined;
+      if (req.dimensions && /^text-embedding-3/i.test(modelId)) {
+        if (OPENAI_OPTION_PROVIDERS.has(provider)) {
+          providerOptions = { openai: { dimensions: req.dimensions } };
+        }
+      } else if (req.dimensions && provider === "google") {
+        providerOptions = { google: { outputDimensionality: req.dimensions } };
+      }
+      const { embeddings } = await embedMany({
+        model: resolverFor(req.model).embeddingModel(req.model),
+        values: [...req.texts],
+        maxRetries: req.maxRetries ?? maxRetries,
+        ...(req.timeoutMs ? { abortSignal: AbortSignal.timeout(req.timeoutMs) } : {}),
+        ...(providerOptions ? { providerOptions } : {}),
+      });
+      return embeddings.map((vec) => normalise(Float32Array.from(vec)));
+    },
+  };
+}
+
+/**
+ * Strip one Markdown code fence wrapped round the whole text, as models without a JSON mode
+ * tend to send JSON.
+ * @param text - Model output.
+ * @returns The text inside the fence, or the text unchanged.
+ */
+export function unfence(text: string): string {
+  const match = /^\s*```[\w-]*\s*\n([\s\S]*?)\n?```\s*$/.exec(text);
+  return match ? match[1]! : text;
+}
+
+/**
+ * Scale a vector to unit length in place, so similarity is a plain dot product. Some
+ * providers return unit vectors already and some (Ollama among them) do not. A zero vector
+ * is left as is.
+ * @param vec - Vector to scale.
+ * @returns The same array.
+ */
+export function normalise(vec: Float32Array): Float32Array {
+  let sum = 0;
+  for (const v of vec) sum += v * v;
+  const norm = Math.sqrt(sum);
+  if (norm > 0) for (let i = 0; i < vec.length; i++) vec[i] = vec[i]! / norm;
+  return vec;
+}
+
+// The SDK prints a warning for every setting a model ignores (a temperature on a reasoning
+// model, a reasoning level mapped to the nearest one); they go to the debug log instead
+(globalThis as { AI_SDK_LOG_WARNINGS?: unknown }).AI_SDK_LOG_WARNINGS = (options: {
+  warnings: unknown[];
+  model?: string;
+}) => logger.debug(`[ai] ${options.model ?? ""} ${JSON.stringify(options.warnings)}`);
+
+let _client: AiClient | undefined;
+
+/**
+ * The shared client, so every caller gets the same timeout, retries and connection pool.
+ * @returns The shared client.
+ */
+export function getAiClient(): AiClient {
+  _client ??= createAiClient();
+  return _client;
+}

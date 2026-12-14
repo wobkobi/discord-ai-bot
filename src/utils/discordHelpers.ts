@@ -101,7 +101,7 @@ export function mapOutsideCode(text: string, transform: (prose: string) => strin
 }
 
 /**
- * Reduce a username to the characters OpenAI accepts in a message `name` field.
+ * Reduce a username to the characters chat APIs accept in a message `name` field.
  * @param username - Discord username.
  * @returns The name with anything outside letters, digits, _ and - replaced, at most 64 chars.
  */

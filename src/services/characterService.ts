@@ -601,7 +601,7 @@ export function cloneNameUses(
 }
 
 /**
- * Build the static system message, identical per bot and mode so OpenAI can prompt-cache it;
+ * Build the static system message, identical per bot and mode so providers can prompt-cache it;
  * per-guild and per-call text goes in later messages. Fine-tune mode gets the trained line, input
  * framing and GIF section only (a length rule or guide would lengthen its short replies). Persona
  * and plain modes open with the bot's identity; persona adds the persona, caricature and <examples>

@@ -4,7 +4,13 @@
 // add them to the bank. It runs at boot and again a while after the clone goes quiet, so the
 // bank keeps growing without a fresh export.
 
-import { encodeVector, parseExampleBank, setExampleBank } from "@/services/exampleBank";
+import type { AiClient } from "@/services/ai/client";
+import {
+  embeddingSpec,
+  encodeVector,
+  parseExampleBank,
+  setExampleBank,
+} from "@/services/exampleBank";
 import { notePeople, PEOPLE_FILE, sightingOf } from "@/services/peopleService";
 import type { BankSource, ExampleBankFile, StoredExample } from "@/types/exampleBank";
 import {
@@ -18,7 +24,6 @@ import { withKeyLock, writeFileAtomic } from "@/utils/fileUtils";
 import logger from "@/utils/logger";
 import { type Client, type Message, MessageType } from "discord.js";
 import { readFile } from "fs/promises";
-import type OpenAI from "openai";
 
 /** Messages per request; the API's maximum. */
 const PAGE_SIZE = 100;
@@ -151,25 +156,26 @@ async function readSince(client: Client, source: BankSource): Promise<Message[] 
 
 /**
  * Embed texts with the bank's model and dimensions, so new vectors compare with the old.
- * @param openai - Client.
+ * @param ai - Client.
  * @param bank - The bank file, for its model and dimensions.
  * @param texts - Texts to embed.
  * @returns Base64 unit vectors, in input order.
+ * @throws {Error} If a vector comes back at another length, which would corrupt the bank.
  */
-async function embedTexts(
-  openai: OpenAI,
-  bank: ExampleBankFile,
-  texts: string[],
-): Promise<string[]> {
+async function embedTexts(ai: AiClient, bank: ExampleBankFile, texts: string[]): Promise<string[]> {
   const out: string[] = [];
   for (let start = 0; start < texts.length; start += EMBED_BATCH) {
-    const res = await openai.embeddings.create({
-      model: bank.embeddingModel,
-      input: texts.slice(start, start + EMBED_BATCH),
+    const vectors = await ai.embed({
+      model: embeddingSpec(bank.embeddingModel),
+      texts: texts.slice(start, start + EMBED_BATCH),
       dimensions: bank.dimensions,
     });
-    const sorted = [...res.data].sort((a, b) => a.index - b.index);
-    out.push(...sorted.map((d) => encodeVector(d.embedding)));
+    if (vectors.some((v) => v.length !== bank.dimensions)) {
+      throw new Error(
+        `${bank.embeddingModel} returned vectors that are not ${bank.dimensions} long; rebuild the bank with scripts/build-persona.ts`,
+      );
+    }
+    out.push(...vectors.map((v) => encodeVector(v)));
   }
   return out;
 }
@@ -181,7 +187,7 @@ async function embedTexts(
  * read again on the next run rather than skipped. People seen in the new messages go to the
  * people list too.
  * @param client - Logged-in client.
- * @param openai - Client for the embeddings.
+ * @param ai - Client for the embeddings.
  * @param cloneUserId - The cloned person's user ID.
  * @param file - The bank file.
  * @param peopleFile - People list to note new faces in; {@link PEOPLE_FILE} by default.
@@ -191,7 +197,7 @@ async function embedTexts(
  */
 export function catchUpExampleBank(
   client: Client,
-  openai: OpenAI,
+  ai: AiClient,
   cloneUserId: string,
   file: string,
   peopleFile = PEOPLE_FILE,
@@ -200,14 +206,14 @@ export function catchUpExampleBank(
   // One run at a time per bank: the boot run and a later one must not both add the same
   // messages, and each must read the sources the other saved
   return withKeyLock(`bank:${file}`, () =>
-    catchUp(client, openai, cloneUserId, file, peopleFile, newSources),
+    catchUp(client, ai, cloneUserId, file, peopleFile, newSources),
   );
 }
 
 /**
  * The body of {@link catchUpExampleBank}, run under its lock.
  * @param client - Logged-in client.
- * @param openai - Client for the embeddings.
+ * @param ai - Client for the embeddings.
  * @param cloneUserId - The cloned person's user ID.
  * @param file - The bank file.
  * @param peopleFile - People list to note new faces in.
@@ -217,7 +223,7 @@ export function catchUpExampleBank(
  */
 async function catchUp(
   client: Client,
-  openai: OpenAI,
+  ai: AiClient,
   cloneUserId: string,
   file: string,
   peopleFile: string,
@@ -264,7 +270,7 @@ async function catchUp(
 
   const novel = novelExchanges(fresh, raw.examples);
   const vectors = await embedTexts(
-    openai,
+    ai,
     raw,
     novel.map((ex) => exchangeText(ex, raw.name)),
   );
@@ -317,14 +323,14 @@ let followSince: number | undefined;
  * reply has context. The timer is unref'd; a failed run keeps its new channels for the next one.
  * @param message - The clone's message.
  * @param client - Logged-in client.
- * @param openai - Client for the embeddings.
+ * @param ai - Client for the embeddings.
  * @param cloneUserId - The cloned person's user ID.
  * @param file - The bank file.
  */
 export function followCloneMessage(
   message: Message,
   client: Client,
-  openai: OpenAI,
+  ai: AiClient,
   cloneUserId: string,
   file: string,
 ): void {
@@ -344,7 +350,7 @@ export function followCloneMessage(
       const newSources = [...pendingSources.values()];
       pendingSources.clear();
       followSince = undefined;
-      void catchUpExampleBank(client, openai, cloneUserId, file, PEOPLE_FILE, newSources).catch(
+      void catchUpExampleBank(client, ai, cloneUserId, file, PEOPLE_FILE, newSources).catch(
         (err: unknown) => {
           logger.warn("[bankCatchUp] Could not add new messages to the example bank:", err);
           // Kept for the next run, unless the clone has posted there again since

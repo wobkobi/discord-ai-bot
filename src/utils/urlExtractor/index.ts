@@ -1,7 +1,7 @@
 // src/utils/urlExtractor/index.ts
 // Parses and normalises Discord message contents into structured ChatGPT Blocks.
 
-import { getBotMode } from "@/config/botMode";
+import { modelHasVision } from "@/config/botMode";
 import { Block } from "@/types/block";
 import { stripQuery } from "@/utils/discordHelpers";
 import { getOptional } from "@/utils/env";
@@ -17,16 +17,14 @@ export { IMAGE_EXT_RE };
 /**
  * Extracts structured content Blocks and leftover URLs from a Discord message.
  * @param message - The incoming Discord.js Message object.
- * @returns An object containing `blocks` (ChatGPT-compatible Blocks) and `genericUrls` (unprocessed URLs).
+ * @returns An object containing `blocks` (prompt content Blocks) and `genericUrls` (unprocessed URLs).
  */
 export async function extractInputs(
   message: Message,
 ): Promise<{ blocks: Block[]; genericUrls: string[] }> {
   const giphyKey = getOptional("GIPHY_API_KEY");
   const klipyKey = getOptional("KLIPY_API_KEY");
-  const useFT = getBotMode() === "finetune";
-  const ftVision = getOptional("FINE_TUNED_SUPPORTS_VISION") === "true";
-  const allowInline = !useFT || ftVision;
+  const allowInline = modelHasVision();
 
   const blocks: Block[] = [];
   const seenImages = new Set<string>();

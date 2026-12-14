@@ -10,8 +10,17 @@
 
 import "./smoke-env";
 
-import { resolveBotMode } from "@/config/botMode";
+import { modelHasVision, resolveBotMode } from "@/config/botMode";
 import { botLocale } from "@/config/locale";
+import {
+  type AiClient,
+  createAiClient,
+  modelTraits,
+  normalise,
+  unfence,
+} from "@/services/ai/client";
+import { toApiFailure } from "@/services/ai/failure";
+import { createResolver, parseModelSpec, providerLabel } from "@/services/ai/providers";
 import { catchUpExampleBank, novelExchanges } from "@/services/bankCatchUp";
 import {
   FINE_TUNE_SYSTEM_TEMPLATE,
@@ -28,6 +37,7 @@ import {
 } from "@/services/characterService";
 import {
   activeExampleBank,
+  embeddingSpec,
   encodeVector,
   type ExampleBank,
   loadExampleBank,
@@ -71,7 +81,7 @@ import {
   FORMULA_RE,
   generateReply,
   KNOWN_FAILURES,
-  toApiFailure,
+  replyModels,
 } from "@/services/replyService";
 import { migrateUserMemoryFiles } from "@/store/userMemory";
 import type { ChatMessage } from "@/types/chat";
@@ -111,7 +121,6 @@ import {
 } from "discord.js";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { createRequire } from "module";
-import type OpenAI from "openai";
 import { tmpdir } from "os";
 import path from "path";
 import { fileURLToPath, pathToFileURL } from "url";
@@ -170,7 +179,7 @@ function throws(fn: () => unknown): boolean {
 /**
  * Load every module in src/commands by dynamic import, as the loader in src/index.ts
  * does, and verify each exports a named SlashCommandBuilder and an execute function.
- * OWNER_ID and OPENAI_API_KEY are unset here, so this also proves no command reads
+ * OWNER_ID and the provider API keys are unset here, so this also proves no command reads
  * them at import time.
  */
 async function checkCommandsLoad(): Promise<void> {
@@ -926,12 +935,22 @@ function checkGifSlug(): void {
   );
 }
 
-/** Verify {@link toApiFailure} and {@link KNOWN_FAILURES} classify common OpenAI errors. */
+/**
+ * Verify {@link toApiFailure} and {@link KNOWN_FAILURES} classify common errors from OpenAI,
+ * Anthropic, Gemini and a local server, by status, error body and the SDK's own error names.
+ */
 function checkFailureClassification(): void {
   const reasonFor = (err: unknown): string | undefined => {
     const failure = toApiFailure(err);
     return KNOWN_FAILURES.find((entry) => entry.test(failure))?.reason;
   };
+  // An AI SDK APICallError: the status, and the provider's body as text
+  const apiError = (statusCode: number, body: unknown): unknown => ({
+    name: "AI_APICallError",
+    message: "call failed",
+    statusCode,
+    responseBody: JSON.stringify(body),
+  });
   check(
     "openai",
     "429 insufficient_quota is billing, not rate limiting",
@@ -945,14 +964,152 @@ function checkFailureClassification(): void {
     reasonFor({ message: "fetch failed", cause: { code: "ECONNRESET" } }) === "network fault",
   );
   check("openai", "a non-object is unclassified", reasonFor("boom") === undefined);
+  check(
+    "ai",
+    "an OpenAI quota body is billing",
+    reasonFor(apiError(429, { error: { code: "insufficient_quota", message: "quota" } })) ===
+      "out of credit",
+  );
+  check(
+    "ai",
+    "the last error inside a retry error is classified",
+    reasonFor({
+      name: "AI_RetryError",
+      lastError: apiError(400, { error: { code: "context_length_exceeded" } }),
+    }) === "context too long",
+  );
+  check(
+    "ai",
+    "Anthropic overloaded is a provider server error",
+    reasonFor(apiError(529, { type: "error", error: { type: "overloaded_error" } })) ===
+      "provider server error",
+  );
+  check(
+    "ai",
+    "Anthropic's prompt-too-long message is a too-long context",
+    reasonFor(
+      apiError(400, {
+        type: "error",
+        error: { type: "invalid_request_error", message: "prompt is too long: 250000 tokens" },
+      }),
+    ) === "context too long",
+  );
+  check(
+    "ai",
+    "Gemini RESOURCE_EXHAUSTED is rate limiting",
+    reasonFor(apiError(429, { error: { code: 429, status: "RESOURCE_EXHAUSTED" } })) ===
+      "rate limited",
+  );
+  check(
+    "ai",
+    "Gemini's bad key message is a rejected key",
+    reasonFor(
+      apiError(400, {
+        error: { code: 400, status: "INVALID_ARGUMENT", message: "API key not valid." },
+      }),
+    ) === "rejected API key",
+  );
+  check(
+    "ai",
+    "a refused connection to a local server is a network fault",
+    reasonFor({ message: "Cannot connect to API", cause: { code: "ECONNREFUSED" } }) ===
+      "network fault",
+  );
+  check(
+    "ai",
+    "a model that cannot take the attachment is an unreadable attachment",
+    reasonFor({ name: "AI_UnsupportedFunctionalityError", message: "no images" }) ===
+      "unreadable attachment",
+  );
+  check(
+    "ai",
+    "a missing key is a rejected key",
+    reasonFor({ name: "AI_LoadAPIKeyError", message: "key missing" }) === "rejected API key",
+  );
+  check(
+    "ai",
+    "an image host's 404 is an unreadable attachment, not a missing model",
+    reasonFor({ name: "AI_DownloadError", statusCode: 404, message: "Failed to download" }) ===
+      "unreadable attachment",
+  );
 }
 
 /**
- * Run {@link generateReply} against a fake OpenAI client that fails in a scripted way, and
+ * An OpenAI Chat Completions response body, as the fake server returns it.
+ * @param content - The reply text, or null.
+ * @param finish - The finish reason as OpenAI spells it.
+ * @param refusal - A refusal message, if the model refused.
+ * @returns The response.
+ */
+function chatResponse(content: string | null, finish = "stop", refusal?: string): Response {
+  return Response.json({
+    id: "chatcmpl-smoke",
+    object: "chat.completion",
+    created: 0,
+    model: "smoke",
+    choices: [
+      {
+        index: 0,
+        message: { role: "assistant", content, ...(refusal ? { refusal } : {}) },
+        finish_reason: finish,
+      },
+    ],
+    usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+  });
+}
+
+/**
+ * A real {@link createAiClient} whose fetch is answered by `handle`, so the whole SDK path
+ * runs with no network. Embedding requests get [1, 0, 0, 0] per input instead. Retries are
+ * off, and a placeholder OpenAI key is set for each call only, since the provider reads it
+ * per request and the smoke env has none.
+ * @param handle - Answers one chat request from its parsed JSON body.
+ * @returns The client.
+ */
+function fakeAi(handle: (body: Record<string, unknown>) => Response | Promise<Response>): AiClient {
+  const client = createAiClient({
+    fetch: async (url, init) => {
+      const body = JSON.parse(typeof init?.body === "string" ? init.body : "{}") as Record<
+        string,
+        unknown
+      >;
+      const href = url instanceof Request ? url.url : url.toString();
+      if (href.endsWith("/embeddings")) {
+        const inputs = body.input as string[];
+        return Response.json({
+          object: "list",
+          data: inputs.map((_, index) => ({ object: "embedding", index, embedding: [1, 0, 0, 0] })),
+          model: "smoke",
+          usage: { prompt_tokens: 1, total_tokens: 1 },
+        });
+      }
+      return handle(body);
+    },
+    maxRetries: 0,
+  });
+  const withKey = async <T>(run: () => Promise<T>): Promise<T> => {
+    const saved = process.env.OPENAI_API_KEY;
+    process.env.OPENAI_API_KEY = "smoke-key";
+    try {
+      return await run();
+    } finally {
+      if (saved === undefined) delete process.env.OPENAI_API_KEY;
+      else process.env.OPENAI_API_KEY = saved;
+    }
+  };
+  return {
+    complete: (req) => withKey(() => client.complete(req)),
+    embed: (req) => withKey(() => client.embed(req)),
+  };
+}
+
+/**
+ * Run {@link generateReply} against a fake OpenAI server that fails in a scripted way, and
  * report what each request carried and what came back.
  * @param failures - Outcomes for the first calls, in order: an entry with a `choice` field is
- *   returned as that completion choice, an empty string as an empty "stop" completion, and
- *   anything else is thrown as an API error with those fields. Later calls reply "hello".
+ *   returned as that completion choice, an empty string as an empty "stop" completion, a
+ *   `network` entry as a reset connection, and anything else as an error response with that
+ *   `status` and `code`. Later calls reply "hello".
  * @returns The reply, the messages array of every request made, and every full request body.
  */
 async function replyAfterFailures(failures: unknown[]): Promise<{
@@ -963,28 +1120,29 @@ async function replyAfterFailures(failures: unknown[]): Promise<{
 }> {
   const requests: unknown[][] = [];
   const bodies: Record<string, unknown>[] = [];
-  const fake = {
-    embeddings: {
-      create: () => Promise.resolve({ data: [{ index: 0, embedding: [1, 0, 0, 0] }] }),
-    },
-    chat: {
-      completions: {
-        create: (body: { messages: unknown[] }) => {
-          requests.push(body.messages);
-          bodies.push(body);
-          const next = failures.shift();
-          if (typeof next === "object" && next !== null && "choice" in next) {
-            return Promise.resolve({ choices: [next.choice] });
-          }
-          if (next !== undefined && next !== "") {
-            return Promise.reject(Object.assign(new Error("fake failure"), next));
-          }
-          const content = next === "" ? "" : "hello";
-          return Promise.resolve({ choices: [{ message: { content }, finish_reason: "stop" }] });
-        },
-      },
-    },
-  } as unknown as OpenAI;
+  const fake = fakeAi((body) => {
+    requests.push(body.messages as unknown[]);
+    bodies.push(body);
+    const next = failures.shift();
+    if (typeof next === "object" && next !== null && "choice" in next) {
+      const { message, finish_reason } = next.choice as {
+        message: { content: string | null; refusal?: string };
+        finish_reason: string;
+      };
+      return chatResponse(message.content, finish_reason, message.refusal);
+    }
+    if (typeof next === "object" && next !== null && "network" in next) {
+      throw new TypeError("fetch failed", { cause: { code: "ECONNRESET" } });
+    }
+    if (next !== undefined && next !== "") {
+      const { status, code } = next as { status: number; code?: string };
+      return Response.json(
+        { error: { message: "fake failure", type: "invalid_request_error", code: code ?? null } },
+        { status },
+      );
+    }
+    return chatResponse(next === "" ? "" : "hello");
+  });
   const thread = new Map<string, ChatMessage>();
   // Seven turns, the last (the user's) being answered, so six are history a retry can cut
   for (let i = 1; i <= 7; i++) {
@@ -1042,7 +1200,7 @@ async function checkReplyRecovery(): Promise<void> {
   const filtered = await replyAfterFailures([
     { choice: { message: { content: "" }, finish_reason: "content_filter" } },
   ]);
-  const policyText = KNOWN_FAILURES.find((f) => f.reason === "content policy")?.text;
+  const policyText = KNOWN_FAILURES.find((f) => f.reason === "content policy")?.text("OpenAI");
   check(
     "openai",
     "a filtered empty reply shows the content-policy notice without a retry",
@@ -1108,22 +1266,45 @@ async function checkReplyRecovery(): Promise<void> {
       JSON.stringify(after).includes("turn 7"),
   );
 
+  const textOnly = await replyAfterFailures([{ status: 400, code: "unknown_variant" }]);
+  check(
+    "ai",
+    "an unrecognised 400 on a request with an image is retried without it",
+    !textOnly.failed &&
+      textOnly.requests.length === 2 &&
+      hasImage(textOnly.requests[0]) &&
+      !hasImage(textOnly.requests[1]),
+  );
+
   const key = await replyAfterFailures([{ status: 401, code: "invalid_api_key" }]);
+  const keyText = KNOWN_FAILURES.find((f) => f.reason === "rejected API key")?.text("OpenAI");
   check(
     "openai",
     "an error with no recovery fails after one request",
     key.failed && key.requests.length === 1,
   );
+  check(
+    "ai",
+    "the error notice names the provider from AI_MODEL",
+    key.text === keyText && /OpenAI/.test(key.text),
+  );
+
+  const reset = await replyAfterFailures([{ network: true }]);
+  check(
+    "ai",
+    "a dropped connection fails with the network notice",
+    reset.failed && reset.requests.length === 1 && /OpenAI/.test(reset.text),
+  );
 }
 
 /**
- * Verify the default model request: with OPENAI_MODEL unset in plain mode, gpt-6-luna is
- * asked with reasoning off and no temperature, and a cut-off reply retries at low effort.
+ * Verify the default model request: with AI_MODEL unset in plain mode, gpt-6-luna is asked
+ * with reasoning off and no temperature, and a cut-off reply retries at low effort.
  */
 async function checkDefaultModel(): Promise<void> {
-  const saved = { BOT_MODE: process.env.BOT_MODE, OPENAI_MODEL: process.env.OPENAI_MODEL };
+  const saved = { BOT_MODE: process.env.BOT_MODE, AI_MODEL: process.env.AI_MODEL };
   delete process.env.BOT_MODE;
-  delete process.env.OPENAI_MODEL;
+  delete process.env.AI_MODEL;
   try {
     const cut = await replyAfterFailures([
       { choice: { message: { content: "" }, finish_reason: "length" } },
@@ -1143,12 +1324,21 @@ async function checkDefaultModel(): Promise<void> {
         retry?.reasoning_effort === "none" &&
         retry.max_completion_tokens === (first?.max_completion_tokens as number) * 2,
     );
-    process.env.OPENAI_MODEL = "ft:gpt-6-luna:smoke::abc123";
+    process.env.AI_MODEL = "openai:ft:gpt-6-luna:smoke::abc123";
     const [ftBody] = (await replyAfterFailures([])).bodies;
     check(
       "openai",
       "a gpt-6 fine-tune also gets reasoning off",
-      ftBody?.reasoning_effort === "none" && ftBody.temperature === undefined,
+      ftBody?.model === "ft:gpt-6-luna:smoke::abc123" &&
+        ftBody.reasoning_effort === "none" &&
+        ftBody.temperature === undefined,
+    );
+    process.env.AI_MODEL = "openai:gpt-4o";
+    const [plainBody] = (await replyAfterFailures([])).bodies;
+    check(
+      "openai",
+      "a non-reasoning model gets a temperature and no reasoning effort",
+      plainBody?.temperature === 0.8 && plainBody.reasoning_effort === undefined,
     );
   } finally {
     for (const [key, value] of Object.entries(saved)) {
@@ -1169,13 +1359,13 @@ async function checkFineTunedModel(): Promise<void> {
     FINE_TUNE_NAME: process.env.FINE_TUNE_NAME,
     FINE_TUNED_MODEL_NAME: process.env.FINE_TUNED_MODEL_NAME,
     FINE_TUNED_SUPPORTS_VISION: process.env.FINE_TUNED_SUPPORTS_VISION,
-    OPENAI_MODEL: process.env.OPENAI_MODEL,
+    AI_MODEL: process.env.AI_MODEL,
   };
   process.env.BOT_MODE = "finetune";
   process.env.FINE_TUNE_NAME = "Lisa";
   process.env.FINE_TUNED_MODEL_NAME = "ft:gpt-4.1-mini-2025-04-14:smoke::abc123";
   delete process.env.FINE_TUNED_SUPPORTS_VISION;
-  process.env.OPENAI_MODEL = "gpt-4o";
+  process.env.AI_MODEL = "openai:gpt-4o";
   try {
     const plain = await replyAfterFailures([]);
     const [body] = plain.bodies;
@@ -1829,19 +2019,17 @@ async function checkBankCatchUp(): Promise<void> {
     },
   } as unknown as Client;
   let embedded = 0;
-  const openai = {
-    embeddings: {
-      create: ({ input }: { input: string[] }) => {
-        embedded += input.length;
-        return Promise.resolve({
-          data: input.map((_, index) => ({ index, embedding: [1, 0, 0, 0] })),
-        });
-      },
+  const openai: AiClient = {
+    complete: () => Promise.reject(new Error("unused")),
+    embed: ({ texts }) => {
+      embedded += texts.length;
+      return Promise.resolve(texts.map(() => Float32Array.from([1, 0, 0, 0])));
     },
-  } as unknown as OpenAI;
-  const broken = {
-    embeddings: { create: () => Promise.reject(new Error("down")) },
-  } as unknown as OpenAI;
+  };
+  const broken: AiClient = {
+    complete: () => Promise.reject(new Error("unused")),
+    embed: () => Promise.reject(new Error("down")),
+  };
   writeFileSync(
     file,
     JSON.stringify({
@@ -1965,9 +2153,10 @@ async function checkExampleBank(): Promise<void> {
       new Set(mixed.map((e) => e.reply)).size === 3 &&
       mixed.some((e) => e.reply === "zero"),
   );
-  const broken = {
-    embeddings: { create: () => Promise.reject(new Error("down")) },
-  } as unknown as OpenAI;
+  const broken: AiClient = {
+    complete: () => Promise.reject(new Error("unused")),
+    embed: () => Promise.reject(new Error("down")),
+  };
   const fallback = await pickExamples(broken, bank, "hi");
   check("persona", "a failed query embedding falls back to random examples", fallback.length === 4);
   check(
@@ -2557,6 +2746,221 @@ async function checkPeopleUpkeep(): Promise<void> {
   }
 }
 
+/**
+ * Verify model strings: {@link parseModelSpec} splits at the first colon only, an unknown or
+ * missing provider is refused, {@link modelTraits} picks the right request settings, a
+ * provider without embeddings says so, and a legacy bank's bare model name reads as OpenAI.
+ */
+function checkModelSpecs(): void {
+  const ollama = parseModelSpec("ollama:llama3.3:70b");
+  check(
+    "ai",
+    "a model string splits at the first colon, so model tags survive",
+    ollama.provider === "ollama" && ollama.modelId === "llama3.3:70b",
+  );
+  const ft = parseModelSpec("openai:ft:gpt-4.1-mini:org::abc");
+  check("ai", "a fine-tune id keeps its colons", ft.modelId === "ft:gpt-4.1-mini:org::abc");
+  check(
+    "ai",
+    "an unknown provider is refused",
+    throws(() => parseModelSpec("nope:model")),
+  );
+  check(
+    "ai",
+    "a model with no provider is refused",
+    throws(() => parseModelSpec("gpt-4o")),
+  );
+  check(
+    "ai",
+    "an empty model id is refused",
+    throws(() => parseModelSpec("openai:")),
+  );
+  check(
+    "ai",
+    "provider labels name the service, with a generic fallback",
+    providerLabel("anthropic:claude-sonnet-5-5") === "Anthropic" &&
+      providerLabel("google:gemini-3-pro") === "Gemini" &&
+      providerLabel("garbage") === "AI service",
+  );
+  check(
+    "ai",
+    "a provider with no embedding models is refused for embeddings",
+    throws(() => createResolver(fetch).embeddingModel("anthropic:claude-sonnet-5-5")),
+  );
+
+  const gpt6 = modelTraits("openai:gpt-6-luna");
+  const gpt4 = modelTraits("openai:gpt-4o");
+  const o4 = modelTraits("openai:o4-mini");
+  const claude = modelTraits("anthropic:claude-sonnet-5-5");
+  const local = modelTraits("ollama:llama3.3");
+  check(
+    "ai",
+    "gpt-6 runs with reasoning off and no temperature",
+    gpt6.reasoning && !gpt6.temperature && gpt6.defaultEffort === "none",
+  );
+  check("ai", "gpt-4o is sampled with a temperature", !gpt4.reasoning && gpt4.temperature);
+  check("ai", "an o-series model retries at low effort", o4.reasoning && o4.retryEffort === "low");
+  check(
+    "ai",
+    "Claude gets thinking off and keeps its temperature",
+    claude.temperature && claude.defaultEffort === "none",
+  );
+  check(
+    "ai",
+    "a local model gets the reasoning cap and a temperature",
+    local.reasoning && local.temperature && local.defaultEffort === undefined,
+  );
+
+  check(
+    "ai",
+    "a fenced JSON answer is unwrapped; plain text is left alone",
+    unfence('```json\n{"a":1}\n```') === '{"a":1}' &&
+      unfence('{"a":1}') === '{"a":1}' &&
+      unfence("say ```x``` here") === "say ```x``` here",
+  );
+  const azure = modelTraits("azure:gpt-5-mini");
+  check(
+    "ai",
+    "an Azure deployment named for a reasoning model is treated as one",
+    azure.reasoning && !azure.temperature,
+  );
+  check(
+    "ai",
+    "a legacy bank's bare embedding model reads as OpenAI",
+    embeddingSpec("text-embedding-3-small") === "openai:text-embedding-3-small" &&
+      embeddingSpec("ollama:nomic-embed-text") === "ollama:nomic-embed-text",
+  );
+  const unit = normalise(Float32Array.from([3, 4]));
+  check(
+    "ai",
+    "vectors are scaled to unit length",
+    Math.abs(unit[0]! - 0.6) < 1e-6 && Math.abs(unit[1]! - 0.8) < 1e-6,
+  );
+  check(
+    "ai",
+    "a zero vector stays zero instead of dividing by zero",
+    normalise(new Float32Array(2)).every((x) => x === 0),
+  );
+}
+
+/**
+ * Verify {@link modelHasVision} and {@link replyModels} read the right variables for each mode.
+ * The env is restored afterwards.
+ */
+function checkModelEnv(): void {
+  const keys = [
+    "BOT_MODE",
+    "AI_MODEL",
+    "AI_SUPPORTS_VISION",
+    "FINE_TUNED_MODEL_NAME",
+    "FINE_TUNED_SUPPORTS_VISION",
+  ];
+  const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  try {
+    for (const k of keys) delete process.env[k];
+    check("ai", "a plain-mode model has vision unless told otherwise", modelHasVision());
+    process.env.AI_SUPPORTS_VISION = "false";
+    check("ai", "AI_SUPPORTS_VISION=false turns vision off", !modelHasVision());
+    process.env.BOT_MODE = "finetune";
+    process.env.FINE_TUNED_MODEL_NAME = "ft:gpt-4.1-mini:smoke::abc";
+    check("ai", "a fine-tune has no vision unless told otherwise", !modelHasVision());
+    process.env.FINE_TUNED_SUPPORTS_VISION = "true";
+    check("ai", "FINE_TUNED_SUPPORTS_VISION=true turns it on", modelHasVision());
+    process.env.AI_MODEL = "openai:gpt-4o";
+    const ft = replyModels();
+    check(
+      "ai",
+      "finetune mode asks the fine-tune on OpenAI and falls back to AI_MODEL",
+      ft.model === "openai:ft:gpt-4.1-mini:smoke::abc" && ft.baseModel === "openai:gpt-4o",
+    );
+    delete process.env.BOT_MODE;
+    process.env.BOT_MODE = "finetune";
+    process.env.FINE_TUNED_MODEL_NAME = "openai:ft:gpt-4.1-mini:smoke::abc";
+    check(
+      "ai",
+      "an openai: prefix on the fine-tune name is not doubled",
+      replyModels().model === "openai:ft:gpt-4.1-mini:smoke::abc",
+    );
+    delete process.env.BOT_MODE;
+    process.env.AI_MODEL = "anthropic:claude-sonnet-5-5";
+    const plain = replyModels();
+    check(
+      "ai",
+      "plain mode asks AI_MODEL as given",
+      plain.model === "anthropic:claude-sonnet-5-5" && plain.baseModel === plain.model,
+    );
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
+
+/**
+ * Verify the request each provider family gets through the real SDK path: an Anthropic body
+ * carries the system prompt apart from the turns with a token cap, and an image becomes that
+ * provider's image part. Answered by a fake fetch, so nothing leaves the machine.
+ */
+async function checkProviderRequests(): Promise<void> {
+  const saved = process.env.ANTHROPIC_API_KEY;
+  process.env.ANTHROPIC_API_KEY = "smoke-key";
+  let body: Record<string, unknown> = {};
+  const ai = createAiClient({
+    fetch: (_url, init) => {
+      body = JSON.parse(typeof init?.body === "string" ? init.body : "{}") as Record<
+        string,
+        unknown
+      >;
+      const reply = Response.json({
+        id: "msg_smoke",
+        type: "message",
+        role: "assistant",
+        model: "claude-sonnet-5-5",
+        content: [{ type: "text", text: "hey" }],
+        stop_reason: "end_turn",
+        stop_sequence: null,
+        usage: { input_tokens: 10, output_tokens: 2 },
+      });
+      return Promise.resolve(reply);
+    },
+    maxRetries: 0,
+  });
+  try {
+    const res = await ai.complete({
+      model: "anthropic:claude-sonnet-5-5",
+      messages: [
+        { role: "system", content: "You are Bot." },
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "look" },
+            { type: "image_url", image_url: { url: "data:image/png;base64,iVBORw0KGgo=" } },
+          ],
+        },
+      ],
+      maxTokens: 300,
+      temperature: 0.8,
+    });
+    const system = JSON.stringify(body.system ?? "");
+    const turns = JSON.stringify(body.messages ?? "");
+    check(
+      "ai",
+      "a Claude reply comes back as text with a stop finish",
+      res.text === "hey" && res.finish === "stop" && res.usage.output === 2,
+    );
+    check(
+      "ai",
+      "Claude gets the system prompt apart from the turns, with a token cap",
+      system.includes("You are Bot.") && !turns.includes("You are Bot.") && body.max_tokens === 300,
+    );
+    check("ai", "an image reaches Claude as an image part", turns.includes('"type":"image"'));
+  } finally {
+    if (saved === undefined) delete process.env.ANTHROPIC_API_KEY;
+    else process.env.ANTHROPIC_API_KEY = saved;
+  }
+}
+
 void (async () => {
   let exitCode = 0;
   try {
@@ -2579,6 +2983,9 @@ void (async () => {
     await checkStickerSend();
     checkGifSlug();
     checkFailureClassification();
+    checkModelSpecs();
+    checkModelEnv();
+    await checkProviderRequests();
     checkBotMode();
     checkFineTunePrompt();
     checkVersion();

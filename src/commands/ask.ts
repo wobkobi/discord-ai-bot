@@ -2,8 +2,8 @@
 // Slash command to privately ask the AI assistant a question.
 
 import { trackReply } from "@/controllers/messageController";
+import { getAiClient } from "@/services/ai/client";
 import { finishPersonaReply } from "@/services/characterService";
-import { getOpenAIClient } from "@/services/openaiClient";
 import { namesFor, notePeople } from "@/services/peopleService";
 import {
   MEMORY_REPLY_MAX_CHARS,
@@ -128,7 +128,7 @@ async function answer(interaction: ChatInputCommandInteraction): Promise<void> {
     const { text, mathBuffers, failed } = await generateReply(
       convoHistory,
       messageId,
-      getOpenAIClient(),
+      getAiClient(),
       userId,
       {
         botName: interaction.client.user.displayName,
