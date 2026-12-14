@@ -7,11 +7,13 @@ import { getBotMode } from "@/config/botMode";
 import { loadGuildConfigs } from "@/config/index";
 import { botLocale } from "@/config/locale";
 import { handleNewMessage, run } from "@/controllers/messageController";
+import { getAiClient } from "@/services/ai/client";
+import { checkModelConfig } from "@/services/ai/providers";
 import { catchUpExampleBank } from "@/services/bankCatchUp";
 import { cloneUserId, personaExamplesFile } from "@/services/characterService";
 import { requireExampleBank } from "@/services/exampleBank";
-import { getOpenAIClient } from "@/services/openaiClient";
 import { notePeople, sightingOf } from "@/services/peopleService";
+import { replyModels } from "@/services/replyService";
 import { initialiseCloneMemory } from "@/store/cloneMemory";
 import { initialiseUserMemory, migrateUserMemoryFiles } from "@/store/userMemory";
 import { isBotReady, markBotReady } from "@/utils/botState";
@@ -38,13 +40,28 @@ import { fileURLToPath, pathToFileURL } from "url";
 // Determine environment and command path
 const BOT_TOKEN = getRequired("BOT_TOKEN");
 
-// Resolved before login so an unknown BOT_MODE, a fine-tune mode with no model named, or a
-// persona with no example bank stops the bot here rather than failing every message after
-// it reports ready
+// Resolved before login so an unknown BOT_MODE, a fine-tune mode with no model named, a
+// model string naming no provider or missing its key, or a persona with no example bank
+// stops the bot here rather than failing every message after it reports ready
 logger.info(`🎭 Bot mode: ${getBotMode()}`);
 logger.info(`🌏 Locale: ${botLocale() ?? "model default"}`);
-if (getBotMode() === "finetune") getRequired("FINE_TUNED_MODEL_NAME");
-if (getBotMode() === "persona") requireExampleBank(personaExamplesFile);
+{
+  // OPENAI_MODEL was renamed; a .env still setting it would otherwise run the default model
+  // without a word
+  if (process.env.OPENAI_MODEL) {
+    logger.warn(
+      `OPENAI_MODEL is no longer read - set AI_MODEL=openai:${process.env.OPENAI_MODEL} instead`,
+    );
+  }
+  const { model, baseModel } = replyModels();
+  checkModelConfig(baseModel, "AI_MODEL");
+  if (model !== baseModel) checkModelConfig(model, "FINE_TUNED_MODEL_NAME");
+  logger.info(`🧠 Model: ${model}`);
+}
+if (getBotMode() === "persona") {
+  const bank = requireExampleBank(personaExamplesFile);
+  checkModelConfig(bank.embeddingModel, "the example bank's embeddingModel", "embed");
+}
 const __filename = fileURLToPath(import.meta.url);
 const isRunningTS = __filename.endsWith(".ts");
 const buildCommandsPath = join(resolve(), "build", "commands");
@@ -150,8 +167,7 @@ void (async () => {
     }
   }
 
-  // Built before login so a missing OPENAI_API_KEY fails at startup, not on the first message
-  const openai = getOpenAIClient();
+  const ai = getAiClient();
 
   let messageHandler: (message: Message) => Promise<void>;
 
@@ -161,12 +177,12 @@ void (async () => {
   // with one step degraded.
   client.once("clientReady", async () => {
     logger.info(`🤖 Logged in as ${client.user!.tag}`);
-    messageHandler = handleNewMessage(openai, client);
+    messageHandler = handleNewMessage(ai, client);
     logger.info("🔄 Message handler initialised.");
 
     if (getBotMode() === "persona" && cloneUserId) {
       // Background, not awaited: replies use the bank as built until the caught-up one swaps in
-      void catchUpExampleBank(client, openai, cloneUserId, personaExamplesFile).catch(
+      void catchUpExampleBank(client, ai, cloneUserId, personaExamplesFile).catch(
         (err: unknown) => {
           logger.warn("[index] Could not add new messages to the example bank:", err);
         },

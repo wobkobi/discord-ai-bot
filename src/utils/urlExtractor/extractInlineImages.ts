@@ -24,9 +24,9 @@ const MAX_INLINE_IMAGE_BYTES = 8 * 1024 * 1024;
 const FETCH_TIMEOUT_MS = 10_000;
 
 /**
- * Identify an image by its leading bytes, limited to the formats OpenAI vision accepts
+ * Identify an image by its leading bytes, limited to the formats vision models broadly accept
  * (PNG, JPEG, WebP, GIF). The server's Content-Type is not trusted: a .png URL can serve
- * SVG or HTML, and sending a mislabelled data URL makes OpenAI reject the whole request.
+ * SVG or HTML, and sending a mislabelled data URL makes the provider reject the whole request.
  * @param buf - Downloaded body.
  * @returns The MIME type to put in the data URL, or null for anything else.
  */
@@ -44,7 +44,7 @@ function sniffImageType(buf: Buffer): string | null {
 /**
  * Download an untrusted image through the SSRF-guarded fetch and return it as a data URL.
  * @param url - Public image URL.
- * @returns A base64 data URL in a format OpenAI vision accepts.
+ * @returns A base64 data URL in a format vision models accept.
  * @throws {Error} When the fetch fails, the body is over the cap, or the format is unsupported.
  */
 async function inlineImage(url: string): Promise<string> {
@@ -108,8 +108,8 @@ export async function extractInlineImages(
       try {
         blocks.push({ type: "image_url", image_url: { url: await inlineImage(rawUrl) } });
       } catch (err) {
-        // Never fall back to the raw URL as an image: OpenAI fetches it itself, and one
-        // unreachable or non-image URL fails the entire request with invalid_image_url
+        // Never fall back to the raw URL as an image: the provider fetches it itself, and one
+        // unreachable or non-image URL fails the entire request
         blocks.push({ type: "text", text: `[image link that could not be loaded] ${rawUrl}` });
         logger.warn(`[extractInlineImages] Failed to inline ${rawUrl}:`, err);
       }

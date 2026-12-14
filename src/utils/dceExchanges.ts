@@ -292,7 +292,7 @@ export function buildExchanges(
   const byId = new Map(messages.map((m) => [m.id, m]));
   // Capped to what the bot shows (EXAMPLE_CONTEXT_MAX_CHARS in characterService), so the
   // embedding matches the text the model sees. A cut through an emoji would leave half of it,
-  // which the OpenAI API rejects as invalid JSON, so a split pair loses its stray half
+  // which provider APIs reject as invalid JSON, so a split pair loses its stray half
   const line = (m: (typeof messages)[number]): ExampleLine => ({
     name: m.author.name,
     text: m.text.slice(0, options.maxContextChars).replace(/[\uD800-\uDBFF]$/, ""),

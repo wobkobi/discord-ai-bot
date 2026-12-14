@@ -9,6 +9,7 @@
 //   npx tsx --tsconfig scripts/tsconfig.json scripts/audit-persona.ts --round r0
 //     [--only abuffaloherd,gentleman_nathan] [--n 30] [--pushback 15]
 //     [--persona-name persona.draft.json] [--people "Y:/bots/gpt-bot-a/data/people.json"]
+//     [--judge <provider:model>]
 
 import { spawnSync } from "child_process";
 import { config } from "dotenv";
@@ -38,7 +39,7 @@ const { values: args } = parseArgs({
     pushback: { type: "string", default: "15" },
     "persona-name": { type: "string", default: "persona.draft.json" },
     people: { type: "string", default: "Y:/bots/gpt-bot-a/data/people.json" },
-    judge: { type: "string", default: "gpt-6-luna" },
+    judge: { type: "string", default: "openai:gpt-6-luna" },
     seed: { type: "string", default: "7" },
   },
 });
@@ -169,7 +170,7 @@ function summarise(): void {
   console.log(`\nRound ${args.round} (bot/real, % of replies; ! misses the pass mark)`);
   console.table(rows);
   console.log(
-    `Tokens: ${tokensIn.toLocaleString()} in, ${tokensOut.toLocaleString()} out (gpt-6-luna about $${((tokensIn * 0.1 + tokensOut * 0.5) / 1e6).toFixed(2)})`,
+    `Tokens: ${tokensIn.toLocaleString()} in, ${tokensOut.toLocaleString()} out (at gpt-6-luna prices about $${((tokensIn * 0.1 + tokensOut * 0.5) / 1e6).toFixed(2)})`,
   );
 }
 
@@ -262,7 +263,10 @@ async function runPerson(person: string): Promise<void> {
   delete process.env.PERSONA_FILE;
   process.chdir(tmp);
 
-  const { default: OpenAI } = await import("openai");
+  const { getAiClient } = await import("@/services/ai/client");
+  const { checkModelConfig } = await import("@/services/ai/providers");
+  // Fail before any paid call rather than finish with no verdicts
+  checkModelConfig(args.judge, "--judge");
   const { generateReply } = await import("@/services/replyService");
   const { finishPersonaReply, personaExamplesFile } = await import("@/services/characterService");
   const { requireExampleBank } = await import("@/services/exampleBank");
@@ -273,17 +277,17 @@ async function runPerson(person: string): Promise<void> {
   requireExampleBank(personaExamplesFile);
 
   // Count every API call's tokens through the one client the reply path uses
-  const openai = new OpenAI();
+  const base = getAiClient();
   const tokens = { input: 0, output: 0 };
-  const create = openai.chat.completions.create.bind(openai.chat.completions);
-  openai.chat.completions.create = (async (...a: Parameters<typeof create>) => {
-    const r = (await create(...a)) as {
-      usage?: { prompt_tokens: number; completion_tokens: number };
-    };
-    tokens.input += r.usage?.prompt_tokens ?? 0;
-    tokens.output += r.usage?.completion_tokens ?? 0;
-    return r;
-  }) as typeof create;
+  const ai: typeof base = {
+    ...base,
+    complete: async (req) => {
+      const r = await base.complete(req);
+      tokens.input += r.usage.input ?? 0;
+      tokens.output += r.usage.output ?? 0;
+      return r;
+    },
+  };
 
   const people = loadPeople();
   const byUsername = new Map(
@@ -334,7 +338,7 @@ async function runPerson(person: string): Promise<void> {
     const out = await generateReply(
       convo,
       `m${turns.length - 1}`,
-      openai,
+      ai,
       byUsername.get(last.name.toLowerCase())?.id ?? `u-${last.name}`,
       {
         botName: `${cloneName} bot`,
@@ -470,14 +474,15 @@ async function runPerson(person: string): Promise<void> {
   let judged = 0;
   // Share of "A" verdicts: far from half means the judge leans on position, not the text
   let saidA = 0;
+  let judgeFailures = 0;
   await Promise.all(
     samples.map(async (s) => {
       if (s.bot.startsWith("[failed]")) return;
       const botFirst = rnd() < 0.5;
       const [a, b] = botFirst ? [s.bot, s.real] : [s.real, s.bot];
       // A judge call that fails costs one verdict, not the person's whole audit
-      const r = await openai.chat.completions
-        .create({
+      const r = await ai
+        .complete({
           model: args.judge,
           messages: [
             {
@@ -485,11 +490,17 @@ async function runPerson(person: string): Promise<void> {
               content: `A Discord group chat, then two possible next messages from ${cloneName}. One is what they really sent; the other is an imitation. Answer with only A or B: which is real?\n\n${s.ctx}\n\nA: ${a}\n\nB: ${b}`,
             },
           ],
-          max_completion_tokens: 50,
-          reasoning_effort: "none",
+          maxTokens: 50,
+          effort: "none",
         })
-        .catch(() => null);
-      const said = (r?.choices[0]?.message.content ?? "").trim().toUpperCase().replace(/\W/g, "");
+        .catch((err: unknown) => {
+          judgeFailures++;
+          if (judgeFailures === 1) {
+            console.warn(`Judge call failed: ${err instanceof Error ? err.message : String(err)}`);
+          }
+          return null;
+        });
+      const said = (r?.text ?? "").trim().toUpperCase().replace(/\W/g, "");
       if (said !== "A" && said !== "B") return;
       judged++;
       if (said === "A") saidA++;
@@ -524,7 +535,7 @@ async function runPerson(person: string): Promise<void> {
   };
   writeFileSync(path.join(AUDIT, args.round, `${person}.json`), JSON.stringify(result, null, 1));
   console.log(
-    `${person}: judge fooled ${Math.round(result.judge.fooled * 100)}% of ${judged}, ${tokens.input.toLocaleString()} tokens in`,
+    `${person}: judge fooled ${Math.round(result.judge.fooled * 100)}% of ${judged}${judgeFailures ? ` (${judgeFailures} judge calls failed)` : ""}, ${tokens.input.toLocaleString()} tokens in`,
   );
 }
 

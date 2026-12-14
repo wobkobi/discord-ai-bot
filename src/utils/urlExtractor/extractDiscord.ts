@@ -1,5 +1,5 @@
 // src/utils/urlExtractor/extractDiscord.ts
-// Captures Discord stickers and attachments, converting them into ChatGPT Blocks.
+// Captures Discord stickers and attachments, converting them into prompt Blocks.
 
 import { Block } from "@/types/block";
 import { stripQuery } from "@/utils/discordHelpers";
@@ -16,8 +16,8 @@ const MAX_PDF_BYTES = 8 * 1024 * 1024;
 const MAX_TEXT_BYTES = 2 * 1024 * 1024;
 
 /**
- * Image types OpenAI vision accepts. Anything else (SVG, HEIC, TIFF, BMP, AVIF) sent as an
- * image_url fails the whole request with invalid_image_url, so it is described in text instead.
+ * Image types vision models broadly accept. Anything else (SVG, HEIC, TIFF, BMP, AVIF) sent as
+ * an image fails the whole request on most providers, so it is described in text instead.
  */
 const VISION_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
 

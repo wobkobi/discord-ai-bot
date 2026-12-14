@@ -4,7 +4,7 @@
 # The major matches .nvmrc.
 
 # ---------------------------------------------------------------- build stage
-FROM node:24-trixie-slim AS builder
+FROM node:26-trixie-slim AS builder
 
 WORKDIR /app
 
@@ -21,7 +21,7 @@ COPY src ./src
 RUN npm run build
 
 # -------------------------------------------------------------- runtime stage
-FROM node:24-trixie-slim
+FROM node:26-trixie-slim
 
 WORKDIR /app
 

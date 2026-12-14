@@ -1,7 +1,7 @@
 // src/services/promptFormat.ts
 // Pure text helpers for prompt assembly: long-term memory rendering (current and legacy
 // entry formats), channel history lines, mention resolution, truncation and the current-time
-// line. Nothing here touches Discord or OpenAI, so the smoke test exercises it directly.
+// line. Nothing here touches Discord or a model API, so the smoke test exercises it directly.
 
 import { GeneralMemoryEntry } from "@/types/memory";
 import type { StyleRules } from "@/types/persona";
