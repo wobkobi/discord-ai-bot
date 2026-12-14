@@ -9,6 +9,22 @@ import logger from "@/utils/logger";
 import { Guild, Message } from "discord.js";
 
 /**
+ * Whether a message is a server-wide ping the bot should sit out: an `@everyone` or `@here` in a
+ * server that doesn't also tag the bot by name. Announcements stay quiet, but
+ * "`@everyone` meet `@bot`" is aimed at it too.
+ * @param message - The incoming message.
+ * @param botId - The bot's own user ID.
+ * @returns True when the bot should not reply.
+ */
+export function isUntaggedBroadcast(
+  message: Pick<Message, "guild" | "mentions">,
+  botId: string | undefined,
+): boolean {
+  if (!message.guild || !message.mentions.everyone) return false;
+  return !botId || !message.mentions.users.has(botId);
+}
+
+/**
  * Escape TeX sequences so they render correctly within Discord markdown by wrapping them in
  * backticks.
  * @param text - Raw text potentially containing LaTeX bracket sequences.

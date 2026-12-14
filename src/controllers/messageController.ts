@@ -43,6 +43,7 @@ import {
   displayNameOf,
   guildEmoteNames,
   guildStickerNames,
+  isUntaggedBroadcast,
   mapOutsideCode,
   mentionNamesOf,
   replaceEmojiShortcodes,
@@ -836,7 +837,7 @@ export function handleNewMessage(
       messagesSinceBot.set(chanId, (messagesSinceBot.get(chanId) ?? 0) + 1);
     }
 
-    if (message.author.bot || (message.guild && message.mentions.everyone) || !isBotReady()) {
+    if (message.author.bot || isUntaggedBroadcast(message, client.user?.id) || !isBotReady()) {
       return;
     }
 
