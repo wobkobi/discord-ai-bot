@@ -102,7 +102,9 @@ function gifLinkKind(url: string): "page" | "media" | null {
 function pageKeywords(url: string): string {
   const u = new URL(url);
   const slug = u.pathname.replace(/\/+$/, "").split("/").at(-1) ?? "";
-  if (u.hostname.toLowerCase().endsWith("giphy.com")) {
+  // Exact host or a subdomain, so a host such as notgiphy.com does not match
+  const host = u.hostname.toLowerCase();
+  if (host === "giphy.com" || host.endsWith(".giphy.com")) {
     const parts = slug.split("-");
     return parts.length > 1 ? slugToQuery(parts.slice(0, -1).join("-")) : "";
   }
