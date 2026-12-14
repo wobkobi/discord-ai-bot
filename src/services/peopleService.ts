@@ -1,9 +1,11 @@
 // src/services/peopleService.ts
 // data/people.json: everyone the bot has seen, keyed by Discord user ID, with what friends call
 // them. The bot adds new people and keeps `username` and `nickname` current; `names` (real
-// names, what friends call them) is filled in by hand and never touched by the bot. IDs
-// survive username and nickname changes, so an entry never goes stale on a rename:
-//   { "123456789012345678": { "username": "sam_99", "nickname": "Sammy", "names": ["Sam"] } }
+// names, what friends call them) and the optional `about` (who they are to the group) are
+// filled in by hand and never touched by the bot. IDs survive username and nickname changes, so
+// an entry never goes stale on a rename:
+//   { "123456789012345678": { "username": "sam_99", "nickname": "Sammy", "names": ["Sam"],
+//     "about": "erin's brother; the group calls him the landlord" } }
 
 import { DATA_DIR } from "@/config/paths";
 import { ensureDir, withKeyLock, writeFileAtomic } from "@/utils/fileUtils";
@@ -17,8 +19,9 @@ export const PEOPLE_FILE = join(DATA_DIR, "people.json");
 
 const FILE_COMMENT =
   "Kept up to date by the bot: it adds people as it sees them and refreshes username and " +
-  "nickname. Fill in names with what friends call each person (real names included); the bot " +
-  "never changes names.";
+  "nickname. Fill in names with what friends call each person (real names included), and " +
+  "optionally about with who they are to the group (a partner, what friends call them as a " +
+  "couple); the bot never changes either.";
 
 // Sightings are batched so a busy channel costs one write every few seconds, not one per message
 const FLUSH_DELAY_MS = 5_000;
@@ -28,6 +31,8 @@ export interface Person {
   /** What the server shows, when it differs from the username. */
   nickname?: string;
   names: string[];
+  /** Hand-written note on who they are to the group, shown to the model beside their names. */
+  about?: string;
 }
 
 /**
@@ -68,7 +73,13 @@ export function parsePeople(raw: unknown, file: string): Map<string, Person> {
       .filter(Boolean);
     const text = (v: unknown): string | undefined =>
       typeof v === "string" && v.trim() ? v.trim() : undefined;
-    people.set(id, { username: text(entry.username), nickname: text(entry.nickname), names });
+    const about = text(entry.about);
+    people.set(id, {
+      username: text(entry.username),
+      nickname: text(entry.nickname),
+      names,
+      ...(about ? { about } : {}),
+    });
   }
   return people;
 }
@@ -117,6 +128,15 @@ export function usernameOf(userId: string, file = PEOPLE_FILE): string | undefin
  */
 export function namesFor(userId: string): string[] {
   return loadPeople().get(userId)?.names ?? [];
+}
+
+/**
+ * The hand-written note on who someone is to the group, if the people list has one.
+ * @param userId - Discord user ID.
+ * @returns The note, or undefined.
+ */
+export function aboutFor(userId: string): string | undefined {
+  return loadPeople().get(userId)?.about;
 }
 
 /**

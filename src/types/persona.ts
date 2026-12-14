@@ -38,6 +38,8 @@ export interface InsultReactions {
   shares: Record<InsultReaction, number>;
   /** The same for death wishes ("kys") alone, when there were enough to measure. */
   kys?: { n: number; shares: Record<InsultReaction, number> };
+  /** Of the insults with a slur that they answered, the share answered with a slur back. */
+  slurBack?: { n: number; share: number };
 }
 
 export interface PersonaConfig {

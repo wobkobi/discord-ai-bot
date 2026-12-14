@@ -5,6 +5,7 @@
 
 import { GeneralMemoryEntry } from "@/types/memory";
 import type { StyleRules } from "@/types/persona";
+import { INLINE_SENTENCE_BREAK_RE } from "@/utils/dceExchanges";
 import { DateTime } from "luxon";
 
 /** Longest user message kept in long-term memory, in characters. */
@@ -84,6 +85,8 @@ export interface HistoryMessage {
   content: string;
   /** The formatted history line. */
   line: string;
+  /** ID of the message this one replies to with Discord's reply button, if any. */
+  replyToId?: string;
 }
 
 /** One message in the channel history, as {@link formatChannelHistoryLine} takes it. */
@@ -430,6 +433,61 @@ export function formatChannelHistoryLine(message: ChannelHistoryMessage): string
   return `[${time}] ${speaker}: ${truncateForMemory(text, CHANNEL_LINE_MAX_CHARS)}`;
 }
 
+/** A history line as {@link withoutBotExchange} and {@link botAnswered} read it. */
+interface ExchangeLine {
+  id?: string;
+  speaker: string;
+  authorId: string;
+  replyToId?: string;
+}
+
+/**
+ * Who the bot's line at `i` answered: the author of the message it replied to, else the nearest
+ * earlier line by someone else. The bot answers with the reply button, so the reference is
+ * exact; the fallback covers a reply whose target is outside the window.
+ * @param history - History messages, oldest first.
+ * @param i - Index of a "You" line.
+ * @returns The answered author's ID, or undefined when there is none.
+ */
+export function botAnswered(history: readonly ExchangeLine[], i: number): string | undefined {
+  const ref = history[i]?.replyToId;
+  const target = ref ? history.find((m) => m.id === ref) : undefined;
+  if (target && target.speaker !== "You") return target.authorId;
+  for (let j = i - 1; j >= 0; j--) {
+    if (history[j]!.speaker !== "You") return history[j]!.authorId;
+  }
+  return undefined;
+}
+
+/**
+ * Drop the bot's earlier exchanges from channel history: its own lines, and each answered
+ * person's lines up to the bot's last answer to them. Their later lines stay, since others may
+ * be replying to those. The bot's answers to `keepAuthorId` and that person's lines all stay.
+ * The real person starting a new exchange otherwise gets that conversation carried on at them.
+ * @param history - History messages, oldest first.
+ * @param keepAuthorId - An author whose lines always stay (the person now talking).
+ * @returns The remaining messages, oldest first.
+ */
+export function withoutBotExchange<T extends ExchangeLine>(
+  history: readonly T[],
+  keepAuthorId: string,
+): T[] {
+  // Per answered author, the index of the bot's last answer to them
+  const lastAnswer = new Map<string, number>();
+  const answeredBy = new Map<number, string | undefined>();
+  history.forEach((m, i) => {
+    if (m.speaker !== "You") return;
+    const who = botAnswered(history, i);
+    answeredBy.set(i, who);
+    if (who && who !== keepAuthorId) lastAnswer.set(who, i);
+  });
+  return history.filter((m, i) => {
+    if (m.speaker === "You") return answeredBy.get(i) === keepAuthorId;
+    const until = lastAnswer.get(m.authorId);
+    return until === undefined || i > until;
+  });
+}
+
 /**
  * Keep the newest channel history messages whose lines fit the character and line budget.
  * @param newestFirst - Messages with their formatted lines, newest first.
@@ -499,6 +557,46 @@ export function stripSpeakerLabel(text: string, names: readonly string[]): strin
     new RegExp(`^[ \\t]*(?:\\*\\*)?(?:${alts})(?:\\*\\*)?[ \\t]*:[ \\t]*`, "gimu"),
     "",
   );
+}
+
+/**
+ * Split a one-line, multi-sentence reply into a line per sentence at the person's rate. Someone
+ * who sends thoughts as a burst of short lines gets tidy paragraphs from the model; a reply
+ * already on several lines, or holding code, is left alone.
+ * @param text - The finished reply.
+ * @param share - Of the person's multi-sentence replies, the share split across lines.
+ * @param rng - Random source in [0, 1), swappable for tests.
+ * @returns The text, split or as it was.
+ */
+export function matchLineBreaks(
+  text: string,
+  share: number,
+  rng: () => number = Math.random,
+): string {
+  // search, not test: the pattern is global, and test would carry lastIndex between calls
+  if (text.includes("\n") || text.includes("`") || text.search(INLINE_SENTENCE_BREAK_RE) < 0) {
+    return text;
+  }
+  if (rng() >= share) return text;
+  return text.replace(INLINE_SENTENCE_BREAK_RE, (end) => `${end.trimEnd()}\n`);
+}
+
+/**
+ * Straighten a reply's curly quotes at the rate the person types straight ones. The model curls
+ * every apostrophe once it curls any, while someone switching between phone and desktop curls
+ * only some; a reply with no curly quote is left alone.
+ * @param text - The finished reply.
+ * @param share - Of the person's replies with a quote mark, the share using a curly one.
+ * @param rng - Random source in [0, 1), swappable for tests.
+ * @returns The text, straightened or as it was.
+ */
+export function matchCurlyQuotes(
+  text: string,
+  share: number,
+  rng: () => number = Math.random,
+): string {
+  if (!/[‘’“”]/.test(text) || rng() < share) return text;
+  return text.replace(/[‘’]/g, "'").replace(/[“”]/g, '"');
 }
 
 /**

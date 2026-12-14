@@ -15,6 +15,8 @@ export interface DceMessage {
   author: { id: string; name: string; nickname?: string; isBot?: boolean };
   mentions?: Array<{ id: string; name: string; nickname?: string }>;
   reference?: { messageId?: string | null } | null;
+  /** Kept only when the parser is asked for them; see {@link DceExportParser}. */
+  attachments?: Array<{ url: string; fileName: string }>;
 }
 
 /** One exported channel. */
@@ -56,11 +58,19 @@ export const CHAT_TYPES: ReadonlySet<string> = new Set(["Default", "Reply"]);
 const URL_RE = /https?:\/\/\S+/g;
 
 /**
+ * A sentence end inside a line: a full stop, "?" or "!" run, then spaces and a letter. The stop
+ * must follow two letters, a digit or a closing quote, so "e.g. this" and the last dot of "..."
+ * never count.
+ */
+export const INLINE_SENTENCE_BREAK_RE =
+  /(?<=\p{L}\p{L}|\p{N}|[)"'’”])(?:\.|[!?]+)[ \t]+(?=\p{L})/gu;
+
+/**
  * A link-fixing bot's repost: it deletes the original and posts `from @Name`, a blank line,
  * then the message with its links rewritten. Group 1 is the sharer's display name, group 2
  * the message.
  */
-const RELAY_RE = /^from @([^\n]+)\n+([\s\S]+)$/;
+export const RELAY_RE = /^from @([^\n]+)\n+([\s\S]+)$/;
 
 /**
  * Name a person goes by in the export: server nickname, else username. Used only to match
@@ -104,10 +114,15 @@ export function cleanContent(message: DceMessage): string {
  * Keep only the fields this module reads. Attachments, embeds and reactions make up most of an
  * export's size, so dropping them keeps a 400k-message channel within a normal heap.
  * @param raw - One message as exported.
+ * @param keepAttachments - Keep each attachment's URL and file name, for the GIF builder.
  * @returns The slimmed message.
  */
-function slimMessage(raw: DceMessage): DceMessage {
+function slimMessage(raw: DceMessage, keepAttachments: boolean): DceMessage {
+  const attachments = keepAttachments
+    ? raw.attachments?.map((a) => ({ url: a.url, fileName: a.fileName }))
+    : undefined;
   return {
+    ...(attachments?.length ? { attachments } : {}),
     id: raw.id,
     type: raw.type,
     timestamp: raw.timestamp,
@@ -128,9 +143,17 @@ function slimMessage(raw: DceMessage): DceMessage {
  * export passes 1 GB, beyond V8's longest string (~512M chars), so JSON.parse can't take it whole.
  * It tracks depth and string state per character (strings are skipped whole, so braces in text
  * never count) and parses each object directly inside the root "messages" array, plus the root
- * "channel" object, on its own. Other root keys are skipped.
+ * "channel" object, on its own. Other root keys are skipped. Attachments are dropped unless
+ * `keepAttachments` is set.
  */
 export class DceExportParser {
+  /**
+   * Set what each message keeps.
+   * @param options - Reader options.
+   * @param options.keepAttachments - Keep attachment URLs and file names on each message.
+   */
+  constructor(private readonly options: { keepAttachments?: boolean } = {}) {}
+
   private readonly messages: DceMessage[] = [];
   private depth = 0;
   private inString = false;
@@ -192,7 +215,9 @@ export class DceExportParser {
         if (this.pending !== null && this.depth === 2) {
           const text = this.pending + chunk.slice(start, i + 1);
           this.pending = null;
-          this.messages.push(slimMessage(JSON.parse(text) as DceMessage));
+          this.messages.push(
+            slimMessage(JSON.parse(text) as DceMessage, this.options.keepAttachments === true),
+          );
         } else if (this.channelText !== null && this.depth === 1) {
           const raw = JSON.parse(this.channelText + chunk.slice(start, i + 1)) as {
             id?: unknown;
@@ -428,6 +453,18 @@ export interface TypingStats {
   capitalStart: number;
   /** Share of replies with a curly quote or apostrophe, which phone keyboards add. */
   curly: number;
+  /**
+   * Of the replies with a quote mark or apostrophe, the share using a curly one: how often their
+   * keyboard curls the quotes they do type, separate from how often they type any.
+   */
+  curlyOfQuoted: number;
+  /**
+   * Of the replies holding two or more sentences, the share split across lines rather than run
+   * together on one: someone who sends bursts splits most, the model almost none.
+   */
+  splitOfMulti: number;
+  /** Share of replies that apologise ("sorry", "my bad"). */
+  apology: number;
 }
 
 /**
@@ -462,5 +499,19 @@ export function typingStats(exchanges: readonly ExampleExchange[]): TypingStats 
       ? openers.filter((r) => /^\p{Lu}/u.test(r)).length / openers.length
       : 0,
     curly: replyShare(/[‘’“”]/),
+    curlyOfQuoted: (() => {
+      const quoted = replies.filter((r) => /['"‘’“”]/.test(r));
+      return quoted.length ? quoted.filter((r) => /[‘’“”]/.test(r)).length / quoted.length : 0;
+    })(),
+    splitOfMulti: (() => {
+      const lettered = (r: string): number => r.split("\n").filter((l) => /\p{L}/u.test(l)).length;
+      const split = replies.filter((r) => lettered(r) > 1).length;
+      // search, not test: the pattern is global, and test would carry lastIndex between calls
+      const joined = replies.filter(
+        (r) => lettered(r) === 1 && r.search(INLINE_SENTENCE_BREAK_RE) >= 0,
+      ).length;
+      return split + joined ? split / (split + joined) : 0;
+    })(),
+    apology: replyShare(/\bsorry\b|\bmy bad\b|\bapologi[sz]e/i),
   };
 }

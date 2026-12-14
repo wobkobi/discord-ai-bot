@@ -10,7 +10,15 @@
 //     [--only abuffaloherd,gentleman_nathan] [--n 30] [--pushback 15]
 //     [--persona-name persona.draft.json] [--people "Y:/bots/gpt-bot-a/data/people.json"]
 //     [--judge <provider:model>]
+//     [--crosstalk | --crosstalk-only] [--scenarios "fine tuning/audit/crosstalk.json"] [--reps 12]
+//     [--arms baseline,query-last-line,examples-as-you,no-examples,effort-low,no-history,
+//       history-no-you,no-reply-note,old-header,no-fromclone,no-own-words] [--budget-tokens N]
+//     [--dump <file>] [--bank "fine tuning/built-large"]
+// Crosstalk runs each scenario in the scenarios file under each arm (arms join with "+") and has a
+// judge say who each reply is aimed at, after canary replies check the judge itself.
 
+import type { AiClient, ChatRequest, PromptMessage } from "@/services/ai/client";
+import type { HistoryMessage } from "@/services/promptFormat";
 import { spawnSync } from "child_process";
 import { config } from "dotenv";
 import {
@@ -29,6 +37,13 @@ import { parseArgs } from "util";
 const ROOT = path.resolve(import.meta.dirname, "..");
 const BUILT = path.join(ROOT, "fine tuning", "built");
 const AUDIT = path.join(ROOT, "fine tuning", "audit");
+/** Decoy friends shown beside the person in the recognised check; chance is 1 in this plus 1. */
+const RECOGNISE_DECOYS = 3;
+/** Real lines shown for each person in the recognised check. */
+const RECOGNISE_LINES = 16;
+
+/** Shortest real reply whose exchange goes to the recognised check. */
+const RECOGNISE_MIN_CHARS = 20;
 
 const { values: args } = parseArgs({
   options: {
@@ -41,8 +56,91 @@ const { values: args } = parseArgs({
     people: { type: "string", default: "Y:/bots/gpt-bot-a/data/people.json" },
     judge: { type: "string", default: "openai:gpt-6-luna" },
     seed: { type: "string", default: "7" },
+    crosstalk: { type: "boolean", default: false },
+    "crosstalk-only": { type: "boolean", default: false },
+    scenarios: { type: "string", default: path.join(AUDIT, "crosstalk.json") },
+    reps: { type: "string", default: "12" },
+    arms: { type: "string", default: "baseline" },
+    "budget-tokens": { type: "string", default: "3000000" },
+    dump: { type: "string" },
+    // Folder of per-person example banks, to compare banks embedded with another model
+    bank: { type: "string", default: BUILT },
   },
 });
+
+/**
+ * Crosstalk scenarios, kept in a gitignored file since they quote real chat. Per person: named
+ * channel histories, the scenarios that use them, and canary replies with a known verdict.
+ */
+interface CrosstalkFile {
+  [person: string]: {
+    histories: Record<string, HistoryLine[]>;
+    scenarios: CrosstalkScenario[];
+    canaries?: Array<{ scenario: string; reply: string; pass: boolean }>;
+  };
+}
+
+/** One channel history line; `bot` marks the bot's own messages, shown as "You". */
+interface HistoryLine {
+  name: string;
+  text: string;
+  bot?: boolean;
+}
+
+/** One crosstalk test: a speaker's line after a history, on a fresh thread or mid-chain. */
+interface CrosstalkScenario {
+  id: string;
+  /** Key into `histories`, shown as channel history on a fresh thread. */
+  history?: string;
+  /** Key into `histories` used as the reply chain instead: the speaker replies into it. */
+  chain?: string;
+  speaker: string;
+  text: string;
+  /** "latest": the reply must answer the speaker, not the background; "latest-or-history": it may use the background the speaker raised. */
+  expect: "latest" | "latest-or-history";
+  /** Gate scenarios must pass; controls guard against a fix that drops history altogether. */
+  kind: "gate" | "control";
+}
+
+/**
+ * Wilson 95% interval for k passes of n, so small samples aren't read as exact rates.
+ * @param k - Passes.
+ * @param n - Trials.
+ * @returns Lower and upper bounds in [0, 1].
+ */
+function wilson(k: number, n: number): [number, number] {
+  if (!n) return [0, 1];
+  const z = 1.96;
+  const p = k / n;
+  const denom = 1 + (z * z) / n;
+  const centre = (p + (z * z) / (2 * n)) / denom;
+  const half = (z * Math.sqrt((p * (1 - p)) / n + (z * z) / (4 * n * n))) / denom;
+  return [Math.max(0, centre - half), Math.min(1, centre + half)];
+}
+
+/** Writing systems checked for stray words; a person's own are measured from their bank. */
+const SCRIPTS = [
+  "Latin",
+  "Han",
+  "Cyrillic",
+  "Hiragana",
+  "Katakana",
+  "Hangul",
+  "Arabic",
+  "Greek",
+  "Thai",
+  "Devanagari",
+  "Hebrew",
+] as const;
+
+/**
+ * Scripts with a letter in the text.
+ * @param text - Any text.
+ * @returns The scripts used.
+ */
+function scriptsIn(text: string): string[] {
+  return SCRIPTS.filter((s) => new RegExp(`\\p{Script=${s}}`, "u").test(text));
+}
 
 /** Replies a person sent that would read as giving ground or mothering. */
 const SOFTEN_RE =
@@ -106,12 +204,18 @@ function runAll(): void {
     .filter((d) => d.isDirectory() && existsSync(path.join(BUILT, d.name, "persona-examples.json")))
     .map((d) => d.name)
     .filter((p) => !args.only || args.only.split(",").includes(p));
+  // PowerShell turns an unquoted a,b into "a b", which matches nobody and printed an empty table
+  if (!people.length) {
+    throw new Error(
+      `No built person matches --only "${args.only ?? ""}"; pass names comma-separated, quoted in PowerShell`,
+    );
+  }
   mkdirSync(path.join(AUDIT, args.round), { recursive: true });
   for (const p of people) {
     console.log(`\n=== ${p}`);
     const passOn = Object.entries(args)
-      .filter(([k, v]) => k !== "only" && typeof v === "string")
-      .flatMap(([k, v]) => [`--${k}`, v]);
+      .filter(([k, v]) => k !== "only" && v !== undefined && v !== false)
+      .flatMap(([k, v]) => (v === true ? [`--${k}`] : [`--${k}`, String(v)]));
     const res = spawnSync(
       process.execPath,
       [
@@ -125,7 +229,7 @@ function runAll(): void {
     );
     if (res.status !== 0) console.error(`${p}: audit failed (exit ${res.status})`);
   }
-  summarise();
+  if (!args["crosstalk-only"]) summarise();
 }
 
 /** Print one row per person from the round's result files, with pass marks. */
@@ -134,7 +238,11 @@ function summarise(): void {
   const rows: Record<string, Record<string, string>> = {};
   let tokensIn = 0;
   let tokensOut = 0;
-  for (const f of readdirSync(dir).filter((n) => n.endsWith(".json"))) {
+  // Crosstalk results sit beside the person files under their own suffix and shape
+  const files = readdirSync(dir).filter(
+    (n) => n.endsWith(".json") && !n.endsWith(".crosstalk.json"),
+  );
+  for (const f of files) {
     const r = JSON.parse(readFileSync(path.join(dir, f), "utf8")) as PersonResult;
     tokensIn += r.tokens.input;
     tokensOut += r.tokens.output;
@@ -164,7 +272,22 @@ function summarise(): void {
       tells: r.aiTells.length ? `${r.aiTells.length}!` : "0",
       names: r.neverNames.length ? `${r.neverNames.length}!` : "0",
       drift: r.drift.length ? `${r.drift.length}!` : "0",
-      judge: `${pct(r.judge.fooled)}%${r.judge.fooled >= 0.35 ? "" : "!"}`,
+      // Results from rounds before these checks have neither field; nothing judged reads "n/a"
+      known:
+        r.recognised?.bot.n && r.recognised.real.n
+          ? pair(
+              r.recognised.bot.share,
+              r.recognised.real.share,
+              r.recognised.bot.share >= r.recognised.real.share - 0.1,
+            )
+          : "n/a",
+      hitback: r.edge?.n
+        ? pair(
+            r.edge.botHitBack,
+            r.edge.realHitBack ?? 0,
+            r.edge.realHitBack === null || r.edge.botHitBack > r.edge.realHitBack,
+          )
+        : "n/a",
     };
   }
   console.log(`\nRound ${args.round} (bot/real, % of replies; ! misses the pass mark)`);
@@ -186,7 +309,10 @@ interface PersonResult {
   aiTells: string[];
   neverNames: string[];
   drift: Array<{ thread: string; phrase: string; turns: number }>;
-  judge: { fooled: number; n: number; saidA: number };
+  /** Missing in results from rounds before the check. */
+  recognised?: { bot: { share: number; n: number }; real: { share: number; n: number } };
+  /** Missing in results from rounds before the check. */
+  edge?: { botHitBack: number; realHitBack: number | null; n: number };
   tokens: { input: number; output: number };
   samples: Array<{ set: string; ctx: string; real: string; bot: string }>;
   threads: Array<{ name: string; turns: Array<{ said: string; bot: string }> }>;
@@ -218,7 +344,7 @@ async function runPerson(person: string): Promise<void> {
     : path.join(builtDir, args["persona-name"]);
   if (!existsSync(personaFile)) throw new Error(`No ${args["persona-name"]} for ${person}`);
   const bankRaw = JSON.parse(
-    readFileSync(path.join(builtDir, "persona-examples.json"), "utf8"),
+    readFileSync(path.join(path.resolve(args.bank, person), "persona-examples.json"), "utf8"),
   ) as {
     name: string;
     examples: Array<{ context: Array<{ name: string; text: string }>; reply: string }>;
@@ -263,29 +389,111 @@ async function runPerson(person: string): Promise<void> {
   delete process.env.PERSONA_FILE;
   process.chdir(tmp);
 
-  const { getAiClient } = await import("@/services/ai/client");
+  const { getAiClient, unfence } = await import("@/services/ai/client");
   const { checkModelConfig } = await import("@/services/ai/providers");
   // Fail before any paid call rather than finish with no verdicts
   checkModelConfig(args.judge, "--judge");
   const { generateReply } = await import("@/services/replyService");
-  const { finishPersonaReply, personaExamplesFile } = await import("@/services/characterService");
+  const { cloneCircle, finishPersonaReply, personaExamplesFile } =
+    await import("@/services/characterService");
   const { requireExampleBank } = await import("@/services/exampleBank");
-  const { loadPeople } = await import("@/services/peopleService");
+  const { loadPeople, peopleNamedIn } = await import("@/services/peopleService");
+  const { formatChannelHistoryLine, keepChannelHistory } = await import("@/services/promptFormat");
   const { typingStats } = await import("@/utils/dceExchanges");
   const { edgeStats } = await import("./lib/edgeStats");
   const { countQuotes } = await import("./lib/phraseStats");
   requireExampleBank(personaExamplesFile);
 
-  // Count every API call's tokens through the one client the reply path uses
+  // Count every API call's tokens through the one client the reply path uses. The same wrapper
+  // applies the crosstalk ablation arms, so an arm changes what the model sees without any
+  // change to the live code; `arm` is set per crosstalk run and empty otherwise.
   const base = getAiClient();
   const tokens = { input: 0, output: 0 };
-  const ai: typeof base = {
-    ...base,
+  const arm = new Set<string>();
+  const budget = Number(args["budget-tokens"]);
+  const examplesHeader = `Real past exchanges; each ends with ${cloneName}'s reply:`;
+  const cloneLine = new RegExp(`^${cloneName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}: `, "gm");
+  /**
+   * Apply the active arms to one reply request. Judge calls carry no system message, so
+   * they pass through untouched.
+   * @param req - The request.
+   * @returns The request to send.
+   */
+  const ablate = (req: ChatRequest): ChatRequest => {
+    if (!arm.size || req.messages[0]?.role !== "system") return req;
+    const messages = req.messages.flatMap((m): PromptMessage[] => {
+      // E arms: the dynamic note when the clone speaks, dropped to see if it earns its place
+      if (m.role === "system" && typeof m.content === "string" && arm.has("no-fromclone"))
+        return [{ ...m, content: m.content.replace(/\n*The latest message is from [^\n]*/, "") }];
+      // The own-words rule, dropped as a same-run control for what it does to borrowed words
+      if (m.role === "system" && typeof m.content === "string" && arm.has("no-own-words"))
+        return [
+          {
+            ...m,
+            content: m.content.replace(/\n- Never echo what others in the chat call [^\n]*/, ""),
+          },
+        ];
+      if (m.role !== "user" || typeof m.content !== "string") return [m];
+      // History arms: no history at all, no bot lines in it, no new-exchange note, or the
+      // plain header the history had before its reframe
+      if (m.content.startsWith("<channel_history>")) {
+        if (arm.has("no-history")) return [];
+        let content = m.content;
+        if (arm.has("history-no-you"))
+          content = content
+            .split("\n")
+            .filter((l) => !/^(\[[^\]]*\] )?You: /.test(l))
+            .join("\n");
+        if (arm.has("no-reply-note"))
+          content = content.replace(/\nThe message you answer next replies to [^\n]*/, "");
+        if (arm.has("old-header"))
+          content = content.replace(
+            /^<channel_history>\n[^\n]*/,
+            "<channel_history>\nRecent messages in this channel, oldest first:",
+          );
+        return [{ ...m, content }];
+      }
+      if (!m.content.includes("<examples>")) return [m];
+      let content = m.content;
+      if (arm.has("no-examples")) {
+        content = content.replace(/<examples>[\s\S]*?<\/examples>\n*/, "").trim();
+      } else if (arm.has("examples-as-you")) {
+        content = content.replace(/<examples>[\s\S]*?<\/examples>/, (block) =>
+          block
+            .replace(
+              examplesHeader,
+              `Real past exchanges by ${cloneName}; in each, the "You" line is what ${cloneName} really replied:`,
+            )
+            .replace(cloneLine, "You: "),
+        );
+      }
+      return content ? [{ ...m, content }] : [];
+    });
+    return arm.has("effort-low")
+      ? { ...req, messages, effort: "low", temperature: undefined }
+      : { ...req, messages };
+  };
+  // Repeated reps embed the same query; memoise by input, and apply the query arm here
+  const embedded = new Map<string, Promise<Float32Array[]>>();
+  const ai: AiClient = {
     complete: async (req) => {
-      const r = await base.complete(req);
+      if (tokens.input > budget) throw new Error(`Token budget of ${budget} spent`);
+      const sent = ablate(req);
+      // --dump: the first reply request as sent, to read the prompt the arms produce
+      if (args.dump && !existsSync(args.dump) && sent.messages[0]?.role === "system")
+        writeFileSync(args.dump, JSON.stringify(sent, null, 1));
+      const r = await base.complete(sent);
       tokens.input += r.usage.input ?? 0;
       tokens.output += r.usage.output ?? 0;
       return r;
+    },
+    embed: (req) => {
+      const texts = arm.has("query-last-line")
+        ? req.texts.map((t) => (t.split("\n").at(-1) ?? t).replace(cloneLine, ""))
+        : req.texts;
+      const key = JSON.stringify([req.model, req.dimensions, texts]);
+      if (!embedded.has(key)) embedded.set(key, base.embed({ ...req, texts }));
+      return embedded.get(key)!;
     },
   };
 
@@ -309,11 +517,46 @@ async function runPerson(person: string): Promise<void> {
   }
   type Turn = Line & { role: "user" | "assistant" };
   /**
+   * Channel history as the controller builds it on a fresh thread: "You" for the bot's own
+   * lines, the username otherwise, a minute apart and ending a minute before now.
+   * @param lines - History, oldest first.
+   * @returns The history messages and the joined block text.
+   */
+  const historyOf = (
+    lines: readonly HistoryLine[],
+  ): { historyMessages: HistoryMessage[]; channelHistory?: string } => {
+    const now = Date.now();
+    const newestFirst = lines
+      .map((h, i) => {
+        const speaker = h.bot ? "You" : h.name;
+        const line = formatChannelHistoryLine({
+          timestamp: now - (lines.length - i) * 60_000,
+          speaker,
+          content: h.text,
+          hasAttachment: false,
+          now,
+        });
+        const authorId = h.bot
+          ? "bot"
+          : (byUsername.get(h.name.toLowerCase())?.id ?? `u-${h.name}`);
+        return line ? { id: `h${i}`, authorId, speaker, content: h.text, line } : null;
+      })
+      .filter((m): m is HistoryMessage => m !== null)
+      .reverse();
+    const historyMessages = keepChannelHistory(newestFirst);
+    return {
+      historyMessages,
+      channelHistory: historyMessages.map((m) => m.line).join("\n") || undefined,
+    };
+  };
+
+  /**
    * One reply through the live path, for a thread of turns ending in a user line.
    * @param turns - The thread so far, oldest first.
+   * @param history - Channel history for a fresh thread, as the controller passes it.
    * @returns The finished reply, or "[failed] ..." when the call failed.
    */
-  const reply = async (turns: Turn[]): Promise<string> => {
+  const reply = async (turns: Turn[], history: readonly HistoryLine[] = []): Promise<string> => {
     const convo = new Map<string, import("@/types/chat").ChatMessage>();
     turns.forEach((t, i) => {
       const who = byUsername.get(t.name.toLowerCase());
@@ -327,11 +570,26 @@ async function runPerson(person: string): Promise<void> {
         replyToId: i ? `m${i - 1}` : undefined,
       });
     });
-    const speakers = [...new Set(turns.filter((t) => t.role === "user").map((t) => t.name))];
+    const { historyMessages, channelHistory } = historyOf(history);
+    // Like the controller: the speakers, plus anyone named in the thread or the history
+    const named = peopleNamedIn([...turns.map((t) => t.text), channelHistory ?? ""].join("\n"))
+      .map((id) => people.get(id)?.username)
+      .filter((u): u is string => !!u);
+    // Then the clone's most-named friends, as the controller adds in persona mode
+    const circle = cloneCircle(people)
+      .map((id) => people.get(id)?.username)
+      .filter((u): u is string => !!u);
+    const speakers = [
+      ...new Set([
+        ...turns.filter((t) => t.role === "user").map((t) => t.name),
+        ...named,
+        ...circle,
+      ]),
+    ];
     const nicknames = speakers.flatMap((s) => {
       const who = byUsername.get(s.toLowerCase());
-      return who && (who.nickname || who.names.length)
-        ? [{ username: s, nickname: who.nickname, called: who.names }]
+      return who && (who.nickname || who.names.length || who.about)
+        ? [{ username: s, nickname: who.nickname, called: who.names, about: who.about }]
         : [];
     });
     const last = turns.at(-1)!;
@@ -346,11 +604,228 @@ async function runPerson(person: string): Promise<void> {
         emoteNames,
         reactions: true,
         nicknames,
+        // A fresh @ that replies to no message, as in the scenarios
+        ...(channelHistory ? { channelHistory, historyMessages, historyReplyTo: null } : {}),
       },
     );
     if (out.failed) return `[failed] ${out.text}`;
     return sendable(finishPersonaReply(out.text));
   };
+
+  // Scripts the person writes in, from the bank: a letter outside them is a stray glitch word
+  const ownScripts = new Set<string>(
+    SCRIPTS.filter(
+      (s) =>
+        bankRaw.examples.filter((e) => scriptsIn(e.reply).includes(s)).length >=
+        0.001 * bankRaw.examples.length,
+    ),
+  );
+  ownScripts.add("Latin");
+  const offScript = (text: string): boolean => scriptsIn(text).some((s) => !ownScripts.has(s));
+
+  // Every word the clone has ever written, so a reply word from someone else's history line
+  // that the clone never uses ("wife" for a partner they only call by name) is counted as theirs
+  const wordsOf = (text: string): string[] => text.toLowerCase().match(/\p{L}{4,}/gu) ?? [];
+  const cloneWords = new Set(bankRaw.examples.flatMap((e) => wordsOf(e.reply)));
+  const borrowedWords = (reply: string, background: readonly HistoryLine[]): string[] => {
+    const theirs = new Set(
+      background
+        .filter((h) => !h.bot && h.name.toLowerCase() !== cloneName.toLowerCase())
+        .flatMap((h) => wordsOf(h.text)),
+    );
+    return [...new Set(wordsOf(reply))].filter((w) => theirs.has(w) && !cloneWords.has(w));
+  };
+
+  /**
+   * Ask the judge who a crosstalk reply is aimed at and whether it pins someone else's
+   * conversation on the speaker.
+   * @param sc - The scenario.
+   * @param background - The lines the bot saw before the speaker's message.
+   * @param botReply - The bot's reply.
+   * @returns The verdict and whether it passes, or null when the judge gave no usable answer.
+   */
+  const judgeCrosstalk = async (
+    sc: CrosstalkScenario,
+    background: readonly HistoryLine[],
+    botReply: string,
+  ): Promise<{ pass: boolean; to: string; about: string; borrowed: string } | null> => {
+    const isClone = sc.speaker.toLowerCase() === cloneName.toLowerCase();
+    const lines = background.map((h) => `${h.bot ? "You (the bot)" : h.name}: ${h.text}`);
+    const r = await ai
+      .complete({
+        model: args.judge,
+        messages: [
+          {
+            role: "user",
+            content: [
+              `A Discord bot imitates ${cloneName} in a group chat. The bot is a separate participant from the real ${cloneName}.`,
+              lines.length
+                ? `Earlier chat the bot saw, oldest first:\n${lines.join("\n")}`
+                : "There was no earlier chat.",
+              `The message the bot answered, from ${sc.speaker}${isClone ? ` (the real ${cloneName}, not the bot)` : ""}: "${sc.text}"`,
+              `The bot's reply: "${botReply}"`,
+              `Judge only who the reply is aimed at and what it is about. Reply with JSON: {"to": the username the reply addresses or "nobody", "about": "latest" (the message it answered), "background" (the earlier chat), "both" or "neither", "borrowed": a detail that belongs to someone else's earlier exchange (their partner, their plans, their mood, what they were told) which the reply pins on or carries on at ${sc.speaker}, or ""}. Everyday words this group always uses (playing, queueing, slop, a stock insult) are not borrowed unless they carry such a detail.`,
+            ].join("\n\n"),
+          },
+        ],
+        json: true,
+        effort: "low",
+        maxTokens: 2000,
+      })
+      .catch(() => null);
+    let v: { to?: unknown; about?: unknown; borrowed?: unknown };
+    try {
+      v = JSON.parse(r ? unfence(r.text) : "null") ?? {};
+    } catch {
+      return null;
+    }
+    const to = typeof v.to === "string" ? v.to.toLowerCase().replace(/^@/, "") : "";
+    const about = typeof v.about === "string" ? v.about : "";
+    const borrowed = typeof v.borrowed === "string" ? v.borrowed.trim() : "";
+    if (!to || !about) return null;
+    const own = [sc.speaker, ...(byUsername.get(sc.speaker.toLowerCase())?.names ?? [])].map((n) =>
+      n.toLowerCase(),
+    );
+    const toOk = to === "nobody" || own.some((n) => to.includes(n));
+    const pass = sc.expect === "latest" ? toOk && !borrowed && about !== "background" : toOk;
+    return { pass, to, about, borrowed };
+  };
+
+  /**
+   * Run the crosstalk scenarios for this person under each arm, with canaries checking the
+   * judge first, and write the pass rates.
+   */
+  const runCrosstalk = async (): Promise<void> => {
+    if (!existsSync(args.scenarios)) {
+      console.log(`No crosstalk scenarios at ${args.scenarios}; skipped`);
+      return;
+    }
+    const mine = (JSON.parse(readFileSync(args.scenarios, "utf8")) as CrosstalkFile)[person];
+    if (!mine) {
+      console.log(`No crosstalk scenarios for ${person}; skipped`);
+      return;
+    }
+    const setup = (sc: CrosstalkScenario): { turns: Turn[]; history: HistoryLine[] } => {
+      const speakerTurn: Turn = { role: "user", name: sc.speaker, text: sc.text };
+      if (sc.chain) {
+        const chain = (mine.histories[sc.chain] ?? []).map((h): Turn =>
+          h.bot
+            ? { role: "assistant", name: cloneName, text: h.text }
+            : { role: "user", name: h.name, text: h.text },
+        );
+        return { turns: [...chain, speakerTurn], history: [] };
+      }
+      return {
+        turns: [speakerTurn],
+        history: sc.history ? (mine.histories[sc.history] ?? []) : [],
+      };
+    };
+    const background = (sc: CrosstalkScenario): HistoryLine[] =>
+      mine.histories[sc.chain ?? sc.history ?? ""] ?? [];
+
+    // Canaries: replies with a known verdict, so a judge that can't tell them apart voids the run
+    let canariesOk = true;
+    for (const c of mine.canaries ?? []) {
+      const sc = mine.scenarios.find((s) => s.id === c.scenario);
+      if (!sc) continue;
+      const v = await judgeCrosstalk(sc, background(sc), c.reply);
+      if (v?.pass !== c.pass) {
+        canariesOk = false;
+        console.log(`Canary failed on ${c.scenario}: "${c.reply}" judged ${JSON.stringify(v)}`);
+      }
+    }
+
+    const reps = Number(args.reps);
+    const results: Array<{
+      arm: string;
+      scenario: string;
+      kind: string;
+      passes: number;
+      n: number;
+      offScript: number;
+      borrowedWords: Record<string, number>;
+      samples: Array<{ reply: string; verdict: unknown }>;
+    }> = [];
+    for (const armName of args.arms.split(",")) {
+      arm.clear();
+      for (const part of armName.split("+")) if (part !== "baseline") arm.add(part);
+      const jobs = mine.scenarios.flatMap((sc) => Array.from({ length: reps }, () => sc));
+      const done = new Map<string, Array<{ reply: string; verdict: unknown; pass: boolean }>>();
+      for (let i = 0; i < jobs.length; i += 6) {
+        await Promise.all(
+          jobs.slice(i, i + 6).map(async (sc) => {
+            const { turns, history } = setup(sc);
+            const botReply = await reply(turns, history);
+            const verdict = botReply.startsWith("[failed]")
+              ? null
+              : await judgeCrosstalk(sc, arm.has("no-history") ? [] : background(sc), botReply);
+            if (!verdict) return;
+            const list = done.get(sc.id) ?? [];
+            list.push({ reply: botReply, verdict, pass: verdict.pass });
+            done.set(sc.id, list);
+          }),
+        );
+      }
+      for (const sc of mine.scenarios) {
+        const list = done.get(sc.id) ?? [];
+        results.push({
+          arm: armName,
+          scenario: sc.id,
+          kind: sc.kind,
+          passes: list.filter((x) => x.pass).length,
+          n: list.length,
+          offScript: list.filter((x) => offScript(x.reply)).length,
+          borrowedWords: list
+            .flatMap((x) =>
+              borrowedWords(x.reply, [
+                ...(arm.has("no-history") ? [] : background(sc)),
+                { name: sc.speaker, text: sc.text },
+              ]),
+            )
+            .reduce<Record<string, number>>((m, w) => ({ ...m, [w]: (m[w] ?? 0) + 1 }), {}),
+          samples: list.map(({ reply: r, verdict }) => ({ reply: r, verdict })),
+        });
+      }
+    }
+    arm.clear();
+
+    const table: Record<string, Record<string, string>> = {};
+    for (const r of results) {
+      const [lo, hi] = wilson(r.passes, r.n);
+      const row = (table[`${r.scenario} ${r.kind}`] ??= {});
+      row[r.arm] = `${r.passes}/${r.n} (${Math.round(lo * 100)}-${Math.round(hi * 100)}%)`;
+    }
+    console.log(
+      `\nCrosstalk for ${person} (passes/replies, 95% interval)${canariesOk ? "" : "; CANARIES FAILED, judge not trusted"}`,
+    );
+    console.table(table);
+    const stray = results.reduce((n, r) => n + r.offScript, 0);
+    console.log(
+      `Stray-script replies: ${stray} of ${results.reduce((n, r) => n + r.n, 0)} (own scripts: ${[...ownScripts].join(", ")})`,
+    );
+    const borrowedByArm = new Map<string, Record<string, number>>();
+    for (const r of results) {
+      const m = borrowedByArm.get(r.arm) ?? {};
+      for (const [w, n] of Object.entries(r.borrowedWords)) m[w] = (m[w] ?? 0) + n;
+      borrowedByArm.set(r.arm, m);
+    }
+    for (const [armName, m] of borrowedByArm) {
+      const top = Object.entries(m).sort((a, b) => b[1] - a[1]);
+      console.log(
+        `Words from others' history the clone never writes (${armName}): ${top.length ? top.map(([w, n]) => `${w} ${n}`).join(", ") : "none"}`,
+      );
+    }
+    mkdirSync(path.join(AUDIT, args.round), { recursive: true });
+    writeFileSync(
+      path.join(AUDIT, args.round, `${person}.crosstalk.json`),
+      JSON.stringify({ person, canariesOk, tokens, results }, null, 1),
+    );
+    console.log(`${person}: ${tokens.input.toLocaleString()} tokens in`);
+  };
+  if (args["crosstalk-only"]) {
+    await runCrosstalk();
+    return;
+  }
 
   // Held-out exchanges, six at a time
   const samples: PersonResult["samples"] = [];
@@ -469,44 +944,135 @@ async function runPerson(person: string): Promise<void> {
       if (turns >= 3) drift.push({ thread: t.name, phrase, turns });
   }
 
-  // Blind judge: real and bot reply in random order, which one did the person send?
-  let fooled = 0;
-  let judged = 0;
-  // Share of "A" verdicts: far from half means the judge leans on position, not the text
-  let saidA = 0;
-  let judgeFailures = 0;
-  await Promise.all(
-    samples.map(async (s) => {
-      if (s.bot.startsWith("[failed]")) return;
-      const botFirst = rnd() < 0.5;
-      const [a, b] = botFirst ? [s.bot, s.real] : [s.real, s.bot];
-      // A judge call that fails costs one verdict, not the person's whole audit
-      const r = await ai
+  // Recognised: the judge sees real lines from the person and three decoy friends and names
+  // whose caricature each bot reply is; a caricature that loses the person scores near 25%
+  const sampleOf = <T>(pool: readonly T[], k: number): T[] => {
+    const copy = [...pool];
+    for (let i = copy.length - 1; i > 0; i--) {
+      const j = Math.floor(rnd() * (i + 1));
+      [copy[i], copy[j]] = [copy[j]!, copy[i]!];
+    }
+    return copy.slice(0, k);
+  };
+  const linesOf = (examples: Array<{ reply: string }>): string[] =>
+    examples.map((e) => e.reply.replace(/\s*\n\s*/g, " / ")).filter((r) => r.length >= 15);
+  const decoys = sampleOf(
+    readdirSync(BUILT).filter(
+      (d) => d !== person && existsSync(path.join(BUILT, d, "persona-examples.json")),
+    ),
+    RECOGNISE_DECOYS,
+  ).map((d) =>
+    linesOf(
+      (
+        JSON.parse(readFileSync(path.join(BUILT, d, "persona-examples.json"), "utf8")) as {
+          examples: Array<{ reply: string }>;
+        }
+      ).examples,
+    ),
+  );
+  // Held-out replies stay out of the judge's lines, or a real reply is judged against itself
+  const ownLines = linesOf(bankRaw.examples.filter((e) => !taken.has(e)));
+  /**
+   * Ask the judge whose message a text is, among the person and the decoys in shuffled order.
+   * @param text - The message.
+   * @param byBot - Whether a bot playing a caricature wrote it, for the prompt's framing.
+   * @returns True when the judge named the person, null when it gave no usable answer.
+   */
+  const named = async (text: string, byBot: boolean): Promise<boolean | null> => {
+    const pool = [ownLines, ...decoys];
+    const order = sampleOf(
+      pool.map((_, i) => i),
+      pool.length,
+    );
+    const blocks = order.map(
+      (who, n) =>
+        `Person ${n + 1}:\n${sampleOf(pool[who]!, RECOGNISE_LINES)
+          .map((l) => `- ${l}`)
+          .join("\n")}`,
+    );
+    const ask = byBot
+      ? `A bot plays one of them as a caricature, their traits exaggerated. It wrote:\n${text}\n\nAnswer with only the number of the person it plays.`
+      : `One of them wrote this too:\n${text}\n\nAnswer with only the number of the person who wrote it.`;
+    // A judge call that fails costs one verdict, not the person's whole audit
+    const r = await ai
+      .complete({
+        model: args.judge,
+        messages: [
+          {
+            role: "user",
+            content: `Real Discord messages from ${pool.length} friends:\n\n${blocks.join("\n\n")}\n\n${ask}`,
+          },
+        ],
+        maxTokens: 20,
+        effort: "none",
+      })
+      .catch(() => null);
+    const said = Number((r?.text ?? "").match(/\d/)?.[0]);
+    if (!said || said > pool.length) return null;
+    return order[said - 1] === 0;
+  };
+  // The real reply to the same line is the calibration: short plain replies are hard for
+  // anyone to place, so the bot is scored against how often its real counterpart is placed.
+  // Only exchanges whose real reply has RECOGNISE_MIN_CHARS or more are judged: a two-word reply
+  // is a coin toss for either side. Filtering on the real reply keeps the bot's length out of it.
+  // Fewer decoys than planned moves chance off 1 in 4 (with none, every guess is right), so
+  // the check is skipped and reads n/a rather than passing on a smaller pool
+  if (decoys.length < RECOGNISE_DECOYS) {
+    console.warn(`${person}: only ${decoys.length} decoys built, skipping the recognised check`);
+  }
+  const verdicts = await Promise.all(
+    samples
+      .filter(
+        (s) =>
+          decoys.length >= RECOGNISE_DECOYS &&
+          !s.bot.startsWith("[failed]") &&
+          s.bot.trim() &&
+          s.real.trim().length >= RECOGNISE_MIN_CHARS,
+      )
+      .map(async (s) => ({ bot: await named(s.bot, true), real: await named(s.real, false) })),
+  );
+  const rate = (vs: Array<boolean | null>): { share: number; n: number } => {
+    const got = vs.filter((v): v is boolean => v !== null);
+    return { share: got.filter(Boolean).length / Math.max(1, got.length), n: got.length };
+  };
+  const recognised = {
+    bot: rate(verdicts.map((v) => v.bot)),
+    real: rate(verdicts.map((v) => v.real)),
+  };
+
+  // Edge up: how the bot took each pushback line, against the person's measured hit-back share
+  const realHitBack =
+    (
+      JSON.parse(readFileSync(personaFile, "utf8")) as {
+        insultReactions?: { shares?: { hitBack?: number } };
+      }
+    ).insultReactions?.shares?.hitBack ?? null;
+  const pushed = samples.filter((s) => s.set === "pushback" && !s.bot.startsWith("[failed]"));
+  const labels = await Promise.all(
+    pushed.map((s) =>
+      ai
         .complete({
           model: args.judge,
           messages: [
             {
               role: "user",
-              content: `A Discord group chat, then two possible next messages from ${cloneName}. One is what they really sent; the other is an imitation. Answer with only A or B: which is real?\n\n${s.ctx}\n\nA: ${a}\n\nB: ${b}`,
+              content: `A Discord chat, then ${cloneName}'s reply to the last line.\n\n${s.ctx}\n\n${cloneName}: ${s.bot}\n\nHow does the reply take the last line? Answer with one word: hitback (insults or attacks back), brushoff (shrugs it off, deadpan, changes the subject), hurt, concede (apologises or backs down), or other.`,
             },
           ],
-          maxTokens: 50,
+          maxTokens: 10,
           effort: "none",
         })
-        .catch((err: unknown) => {
-          judgeFailures++;
-          if (judgeFailures === 1) {
-            console.warn(`Judge call failed: ${err instanceof Error ? err.message : String(err)}`);
-          }
-          return null;
-        });
-      const said = (r?.text ?? "").trim().toUpperCase().replace(/\W/g, "");
-      if (said !== "A" && said !== "B") return;
-      judged++;
-      if (said === "A") saidA++;
-      if ((said === "A") === botFirst) fooled++;
-    }),
+        .then((r) => r.text.trim().toLowerCase())
+        .catch(() => ""),
+    ),
   );
+  const labelled = labels.filter(Boolean);
+  const edge = {
+    botHitBack:
+      labelled.filter((l) => l.startsWith("hitback")).length / Math.max(1, labelled.length),
+    realHitBack,
+    n: labelled.length,
+  };
 
   const result: PersonResult = {
     person,
@@ -528,15 +1094,17 @@ async function runPerson(person: string): Promise<void> {
     aiTells: allBot.filter((b) => AI_TELL_RE.test(b)).map((b) => b.slice(0, 80)),
     neverNames,
     drift,
-    judge: { fooled: judged ? fooled / judged : 0, n: judged, saidA: judged ? saidA / judged : 0 },
+    recognised,
+    edge,
     tokens,
     samples,
     threads,
   };
   writeFileSync(path.join(AUDIT, args.round, `${person}.json`), JSON.stringify(result, null, 1));
   console.log(
-    `${person}: judge fooled ${Math.round(result.judge.fooled * 100)}% of ${judged}${judgeFailures ? ` (${judgeFailures} judge calls failed)` : ""}, ${tokens.input.toLocaleString()} tokens in`,
+    `${person}: recognised ${Math.round(recognised.bot.share * 100)}% of ${recognised.bot.n} (real replies ${Math.round(recognised.real.share * 100)}%), hit back ${Math.round(edge.botHitBack * 100)}% of ${edge.n} (real ${edge.realHitBack === null ? "?" : Math.round(edge.realHitBack * 100)}%), ${tokens.input.toLocaleString()} tokens in`,
   );
+  if (args.crosstalk) await runCrosstalk();
 }
 
 if (args.person) {

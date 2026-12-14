@@ -12,6 +12,14 @@ export interface PhraseMessage {
   text: string;
   /** Day the message was sent, such as "2026-03-14". */
   day: string;
+  /** Who it answers: the author of the message it replies to, or of the one just before it. */
+  toId?: string;
+}
+
+/** How many of a phrase's uses went to one person. */
+export interface PhraseTarget {
+  id: string;
+  uses: number;
 }
 
 /** A phrase the person uses far more than the rest of the group. */
@@ -21,6 +29,12 @@ export interface RepeatedPhrase {
   days: number;
   /** How many times more often they use it than everyone else, per message. */
   lift: number;
+  /** Messages of theirs it appears in. */
+  uses: number;
+  /** Their message count over the phrase's uses: it turns up in 1 of this many messages. */
+  oneIn: number;
+  /** The people its uses answered, most first (at most 3). */
+  to: PhraseTarget[];
 }
 
 /** Tuning for {@link repeatedPhrases}. */
@@ -101,16 +115,17 @@ export function repeatedPhrases(
   targetId: string,
   options: PhraseOptions = DEFAULT_PHRASE_OPTIONS,
 ): RepeatedPhrase[] {
-  const own = new Map<string, { days: Set<string>; uses: number }>();
+  const own = new Map<string, { days: Set<string>; uses: number; to: Map<string, number> }>();
   let ownTotal = 0;
   let otherTotal = 1;
   for (const m of messages()) {
     if (m.authorId !== targetId) continue;
     ownTotal++;
     for (const p of messagePhrases(m.text, options.maxWords)) {
-      const entry = own.get(p) ?? { days: new Set<string>(), uses: 0 };
+      const entry = own.get(p) ?? { days: new Set<string>(), uses: 0, to: new Map() };
       entry.days.add(m.day);
       entry.uses++;
+      if (m.toId) entry.to.set(m.toId, (entry.to.get(m.toId) ?? 0) + 1);
       own.set(p, entry);
     }
   }
@@ -133,6 +148,12 @@ export function repeatedPhrases(
       phrase,
       days: e.days.size,
       lift: e.uses / ownTotal / (((otherUses.get(phrase) ?? 0) + 1) / otherTotal),
+      uses: e.uses,
+      oneIn: Math.round(ownTotal / e.uses),
+      to: [...e.to]
+        .map(([id, uses]) => ({ id, uses }))
+        .sort((a, b) => b.uses - a.uses)
+        .slice(0, 3),
     }))
     .filter((p) => p.lift >= (p.phrase.includes(" ") ? options.minLift : options.minLiftSingle));
 
@@ -185,7 +206,10 @@ function joinOverlaps(phrases: RepeatedPhrase[], maxWords: number): RepeatedPhra
       });
       if (j < 0) continue;
       const b = out[j]!;
+      // The rarer piece bounds how often the whole phrase was said, and to whom
+      const rarer = a.uses <= b.uses ? a : b;
       const merged: RepeatedPhrase = {
+        ...rarer,
         phrase: `${a.phrase} ${b.phrase
           .split(" ")
           .slice(maxWords - 1)

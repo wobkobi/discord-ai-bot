@@ -11,7 +11,7 @@ import {
   type PromptMessage,
 } from "@/services/ai/client";
 import { toApiFailure, type ApiFailure } from "@/services/ai/failure";
-import { providerLabel } from "@/services/ai/providers";
+import { isLocalModel, providerLabel } from "@/services/ai/providers";
 import {
   cloneDisplayName,
   cloneNameUses,
@@ -25,6 +25,7 @@ import {
   recentCloneMessages,
 } from "@/services/characterService";
 import { pickExamples, requireExampleBank } from "@/services/exampleBank";
+import { gifLibraryFor, librarySource } from "@/services/gifLibrary";
 import {
   closeTruncatedReply,
   flattenForMemory,
@@ -33,6 +34,7 @@ import {
   sanitiseInput,
   stripTag,
   userLabel,
+  withoutBotExchange,
   type HistoryMessage,
 } from "@/services/promptFormat";
 import { ensureCloneMemoryLoaded } from "@/store/cloneMemory";
@@ -154,12 +156,12 @@ const GENERIC_FAILURE_TEXT = "⚠️ Sorry, I couldn't complete that request rig
  * Failures worth explaining to the user, tested in order - the first match wins. The tests
  * cover OpenAI-style codes, Anthropic error types, Gemini status names and the AI SDK's own
  * error names. `text` takes the provider's name, so a Claude bot says it is out of
- * Anthropic credit.
+ * Anthropic credit, and whether the model runs on the user's own server.
  */
 export const KNOWN_FAILURES: ReadonlyArray<{
   reason: string;
   test: (failure: ApiFailure) => boolean;
-  text: (provider: string) => string;
+  text: (provider: string, local?: boolean) => string;
 }> = [
   {
     reason: "empty completion",
@@ -200,7 +202,11 @@ export const KNOWN_FAILURES: ReadonlyArray<{
       f.type === "not_found_error" ||
       f.type === "permission_error" ||
       f.type === "AI_NoSuchModelError",
-    text: (p) => `⚠️ My ${p} account isn't allowed to use that model.`,
+    // A local server has no account: a 404 there means the model was never pulled
+    text: (p, local) =>
+      local
+        ? `⚠️ That model isn't on my ${p} - it may need pulling first.`
+        : `⚠️ My ${p} account isn't allowed to use that model.`,
   },
   {
     reason: "context too long",
@@ -368,6 +374,12 @@ export interface ReplyOptions {
   channelHistory?: string;
   /** The messages behind {@link ReplyOptions.channelHistory}, oldest first. */
   historyMessages?: HistoryMessage[];
+  /**
+   * The channel history line the message replies to, or null when it replies to nothing and so
+   * starts a new exchange. Left out when unknown, such as a reply to a message older than the
+   * history, so the prompt never claims either.
+   */
+  historyReplyTo?: string | null;
   /** Pre-extracted multimodal blocks (text, images, files) for the current message. */
   blocks?: Block[];
   /** Remaining URLs to include as text blocks. */
@@ -391,6 +403,8 @@ export interface Nickname {
   nickname?: string;
   /** What friends call them, from the people list. */
   called?: string[];
+  /** Hand-written note on who they are to the group, from the people list. */
+  about?: string;
 }
 
 /** Cap on people listed, so a busy channel can't crowd the prompt. */
@@ -403,7 +417,7 @@ const MAX_NICKNAMES = 30;
  * written by members, so the block is user content and the closing tag is stripped.
  * With `usesOf` (persona mode) each line also says which forms the clone really writes, since
  * offered every name the bot picks ones the person never uses; the full list stays so names
- * others say are still recognised.
+ * others say are still recognised. A hand-written `about` note follows the names.
  * @param nicknames - Each person's username and other names.
  * @param usesOf - Counts the clone's real replies using each form, most used first.
  * @returns The block, or null when there is nothing to list.
@@ -420,7 +434,10 @@ export function formatNicknames(
       if (n.called?.length) parts.push(`is called ${n.called.map(clean).join(" or ")}`);
       const own = usesOf && ownNameForms(n, usesOf);
       if (own) parts.push(own);
-      return parts.length ? `- ${userLabel(n.username)} ${parts.join(" and ")}` : "";
+      const about = n.about ? clean(n.about) : "";
+      if (!parts.length && !about) return "";
+      const line = `- ${userLabel(n.username)}${parts.length ? ` ${parts.join(" and ")}` : ""}`;
+      return about ? `${line}; ${about}` : line;
     })
     .filter(Boolean)
     .slice(0, MAX_NICKNAMES);
@@ -587,15 +604,10 @@ export async function generateReply(
   userId: string,
   options: ReplyOptions,
 ): Promise<GeneratedReply> {
-  const {
-    blocks = [],
-    genericUrls = [],
-    emoteNames = [],
-    stickerNames = [],
-    channelHistory,
-  } = options;
+  const { blocks = [], genericUrls = [], emoteNames = [], stickerNames = [] } = options;
+  let { channelHistory } = options;
   // History only reaches the prompt on a fresh thread, so only then does it count as shown
-  const history = convoHistory.size <= 1 ? (options.historyMessages ?? []) : [];
+  let history = convoHistory.size <= 1 ? (options.historyMessages ?? []) : [];
   if (!userMemory.has(userId)) {
     try {
       const loaded = await loadUserMemory(userId);
@@ -617,6 +629,20 @@ export async function generateReply(
   if (cloneUserId && mode !== "plain") await ensureCloneMemoryLoaded(cloneUserId);
 
   const currentTurn = convoHistory.get(currentId);
+
+  // The real person starting a new exchange sees the channel minus the bot's last exchange.
+  // With it shown, the bot carried that exchange on at them ("get in queue" back at a bare
+  // "FUCK YOU"); dropping its lines and its partner's took the audit from 17 to 19 of 20.
+  if (
+    mode === "persona" &&
+    cloneUserId &&
+    currentTurn?.userId === cloneUserId &&
+    options.historyReplyTo === null &&
+    history.length
+  ) {
+    history = withoutBotExchange(history, cloneUserId);
+    channelHistory = history.map((m) => m.line).join("\n") || undefined;
+  }
   const userName = currentTurn ? speakerOf(currentTurn) : "the user";
 
   const messages: RequestMessage[] = [];
@@ -656,7 +682,13 @@ export async function generateReply(
   // Dynamic: changes every call, so last among the system messages
   messages.push({
     role: "system",
-    content: getDynamicSystemPrompt({ interject: options.interject === true }),
+    content: getDynamicSystemPrompt({
+      interject: options.interject === true,
+      fromClone:
+        mode === "persona" && cloneUserId && currentTurn?.userId === cloneUserId
+          ? userName
+          : undefined,
+    }),
   });
 
   const chain = buildReplyChain(convoHistory, currentId);
@@ -723,11 +755,19 @@ export async function generateReply(
   );
   if (nicknameBlock) messages.push({ role: "user", content: nicknameBlock });
 
-  // Channel history is only useful as orientation on a fresh thread
+  // Channel history is only useful as orientation on a fresh thread. Without the closing
+  // note the model carried on whatever exchange ended the history at the new sender: in the
+  // crosstalk audit a bare "FUCK YOU" from a new person borrowed the last speaker's topic in
+  // about 9 of 12 replies, and 2 of 30 with the note.
   if (channelHistory && convoHistory.size <= 1) {
+    let replyNote = "";
+    if (options.historyReplyTo === null)
+      replyNote = `\nThe message you answer next replies to none of these: it starts a new exchange with ${userName}, so answer only what they say.${history.some((m) => m.speaker === "You") ? " Your own lines above went to whoever you were answering then, not to them." : ""}`;
+    else if (options.historyReplyTo)
+      replyNote = `\nThe message you answer next replies to this line: ${stripTag(options.historyReplyTo, "channel_history")}`;
     messages.push({
       role: "user",
-      content: `<channel_history>\nRecent messages in this channel, oldest first:\n${stripTag(channelHistory, "channel_history")}\n</channel_history>`,
+      content: `<channel_history>\nRecent messages in this channel, oldest first, for background. What each person says here is about them, not about ${userName} unless it names them; the message you answer comes next, from ${userName}, and may be about something else.\n${stripTag(channelHistory, "channel_history")}${replyNote}\n</channel_history>`,
     });
   }
 
@@ -774,6 +814,9 @@ export async function generateReply(
   // so a GIF re-roll does not pay for another model_not_found round trip
   let activeModel = modelName;
   const gifDeadline = Date.now() + GIF_LOOKUP_BUDGET_MS;
+  // Persona mode posts GIFs the person really sent before searching Giphy
+  const gifLibrary = mode === "persona" ? gifLibraryFor(personaExamplesFile) : null;
+  const gifSource = gifLibrary ? librarySource(gifLibrary, ai) : undefined;
 
   // Recoveries tried before a failure reaches the user, each at most once per reply. A
   // degraded request stays degraded for any GIF re-roll, since the same input would fail
@@ -911,7 +954,9 @@ export async function generateReply(
       );
       // An unrecognised failure is the only one whose stack is worth the log noise
       if (!known && err instanceof Error && err.stack) logger.error(err.stack);
-      const text = known ? known.text(providerLabel(activeModel)) : GENERIC_FAILURE_TEXT;
+      const text = known
+        ? known.text(providerLabel(activeModel), isLocalModel(activeModel))
+        : GENERIC_FAILURE_TEXT;
       return { text, mathBuffers: [], failed: true };
     }
 
@@ -928,12 +973,12 @@ export async function generateReply(
 
     let text = proseText;
     try {
-      text = await resolveGifPlaceholders(text, isFinalAttempt, gifDeadline);
+      text = await resolveGifPlaceholders(text, isFinalAttempt, gifDeadline, gifSource);
     } catch (err) {
       logger.warn("[replyService] GIF placeholder resolution failed:", err);
     }
     try {
-      text = await resolveGifLinks(text, isFinalAttempt, gifDeadline);
+      text = await resolveGifLinks(text, isFinalAttempt, gifDeadline, gifSource);
     } catch (err) {
       logger.warn("[replyService] GIF link resolution failed:", err);
     }
@@ -941,12 +986,12 @@ export async function generateReply(
     replyText = text;
     mathBuffers = buffers;
 
-    if (!hasUnresolvedGif(replyText)) break;
+    if (!hasUnresolvedGif(replyText, gifSource)) break;
     // A re-roll cannot verify anything once the budget is gone, and a resolver that threw
     // on the final attempt left its references in place - strip rather than ship them
     if (isFinalAttempt || Date.now() >= gifDeadline) {
       logger.warn("[replyService] GIF lookups exhausted - stripping unverified GIF references");
-      replyText = stripGifReferences(replyText);
+      replyText = stripGifReferences(replyText, gifSource);
       break;
     }
     logger.warn(

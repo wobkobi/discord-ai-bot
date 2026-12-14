@@ -3,7 +3,7 @@
 // Callers speak in model strings ("provider:model"), Block content and plain results; the AI
 // SDK turns those into each provider's own request and response.
 
-import { createResolver, parseModelSpec } from "@/services/ai/providers";
+import { createResolver, isLocalModel, parseModelSpec } from "@/services/ai/providers";
 import type { Block } from "@/types/block";
 import logger from "@/utils/logger";
 import { embedMany, generateText, Output, type ModelMessage, type SystemModelMessage } from "ai";
@@ -73,9 +73,6 @@ const REQUEST_TIMEOUT_MS = 60 * 1000;
  */
 const LOCAL_TIMEOUT_MS = 10 * 60 * 1000;
 
-/** Providers that run on the user's own hardware and get {@link LOCAL_TIMEOUT_MS}. */
-const LOCAL_PROVIDERS = new Set(["ollama", "custom"]);
-
 /** Providers that take OpenAI's request options; Azure serves the same models and API. */
 const OPENAI_OPTION_PROVIDERS = new Set(["openai", "azure"]);
 
@@ -100,11 +97,30 @@ const OPENAI_REASONING_RE = /^(?:ft:)?(?:o\d|gpt-[56])/i;
 const OPENAI_NO_REASONING_RE = /^(?:ft:)?gpt-6/i;
 
 /**
- * Providers whose models think by default with the thinking counted against the output cap,
- * and that map the SDK's provider-neutral `reasoning` setting onto their own. Others get no
- * reasoning setting at all, since an OpenAI-compatible server may reject an unknown field.
+ * Providers that map the SDK's provider-neutral `reasoning` setting onto their own, and send
+ * nothing to a model that cannot think. Left on, a thinking model spends thousands of tokens
+ * and up to a minute before a short reply. Cohere, Together, Cerebras and custom servers stay
+ * out: their packages send the field to every model, and a non-thinking one may reject it.
  */
-const GENERIC_REASONING_PROVIDERS = new Set(["anthropic", "google"]);
+const GENERIC_REASONING_PROVIDERS = new Set([
+  "anthropic",
+  "google",
+  // Ollama takes it as reasoning_effort and ignores it on models that don't think
+  "ollama",
+  "mistral",
+  "xai",
+  "deepseek",
+  "groq",
+  "perplexity",
+  "bedrock",
+  "fireworks",
+]);
+
+/**
+ * Providers that take reasoning through their own options instead of the generic setting.
+ * OpenRouter normalises `reasoning.effort` across the models it routes to.
+ */
+const OWN_REASONING_PROVIDERS = new Set(["openrouter"]);
 
 /** What a chat caller needs to know about a model before asking it. */
 export interface ModelTraits {
@@ -136,7 +152,7 @@ export function modelTraits(spec: string): ModelTraits {
     }
     return { reasoning, temperature: !reasoning, retryEffort: reasoning ? "low" : undefined };
   }
-  if (GENERIC_REASONING_PROVIDERS.has(provider)) {
+  if (GENERIC_REASONING_PROVIDERS.has(provider) || OWN_REASONING_PROVIDERS.has(provider)) {
     return { reasoning: true, temperature: true, defaultEffort: "none", retryEffort: "none" };
   }
   return { reasoning: true, temperature: true };
@@ -247,6 +263,28 @@ function openaiOptions(
 }
 
 /**
+ * Prompt-cache marker for the static system message, on providers that only cache when asked:
+ * Claude directly, through OpenRouter or on Bedrock (Nova too). Other providers cache
+ * automatically or not at all, and a Bedrock model without caching may reject the marker.
+ * @param provider - Provider id.
+ * @param modelId - Model id within the provider.
+ * @returns The provider options, or undefined when the provider needs none.
+ */
+function cacheOptions(
+  provider: string,
+  modelId: string,
+): SystemModelMessage["providerOptions"] | undefined {
+  if (provider === "anthropic") return { anthropic: { cacheControl: { type: "ephemeral" } } };
+  if (provider === "openrouter" && modelId.startsWith("anthropic/")) {
+    return { openrouter: { cacheControl: { type: "ephemeral" } } };
+  }
+  if (provider === "bedrock" && /anthropic\.|claude|nova/i.test(modelId)) {
+    return { bedrock: { cachePoint: { type: "default" } } };
+  }
+  return undefined;
+}
+
+/**
  * Create a client over the given fetch. The bot uses {@link getAiClient}; tests and scripts
  * build their own to fake the network or count tokens.
  * @param options - Optional settings.
@@ -264,7 +302,7 @@ export function createAiClient(
   const hosted = createResolver(withTryTimeout(base, timeoutMs));
   const local = createResolver(withTryTimeout(base, Math.max(timeoutMs, LOCAL_TIMEOUT_MS)));
   const resolverFor = (spec: string): ReturnType<typeof createResolver> =>
-    LOCAL_PROVIDERS.has(parseModelSpec(spec).provider) ? local : hosted;
+    isLocalModel(spec) ? local : hosted;
   const maxRetries = options.maxRetries ?? MAX_RETRIES;
 
   return {
@@ -272,15 +310,21 @@ export function createAiClient(
       const { provider, modelId } = parseModelSpec(req.model);
       const leading = req.messages.findIndex((m) => m.role !== "system");
       const systemCount = leading === -1 ? req.messages.length : leading;
-      const instructions: SystemModelMessage[] = req.messages.slice(0, systemCount).map((m, i) => ({
-        ...(toModelMessage(m) as SystemModelMessage),
-        // The first system message is the static prompt, identical per bot and mode, so
-        // Anthropic caches everything up to it. Other providers cache automatically or not
-        // at all and ignore the key.
-        ...(i === 0 && provider === "anthropic"
-          ? { providerOptions: { anthropic: { cacheControl: { type: "ephemeral" } } } }
-          : {}),
-      }));
+      const cache = cacheOptions(provider, modelId);
+      const system = req.messages
+        .slice(0, systemCount)
+        .map((m) => toModelMessage(m) as SystemModelMessage);
+      // Many local chat templates (Qwen's among them) raise on any system message after the
+      // first, so a local server gets them joined; the prefix is unchanged, so its cache holds
+      const instructions: SystemModelMessage[] =
+        isLocalModel(req.model) && system.length > 1
+          ? [{ role: "system", content: system.map((m) => m.content).join("\n\n") }]
+          : system.map((m, i) => ({
+              ...m,
+              // The first system message is the static prompt, identical per bot and mode, so
+              // a cache marker there covers everything up to it
+              ...(i === 0 && cache ? { providerOptions: cache } : {}),
+            }));
       const messages = req.messages.slice(systemCount).map(toModelMessage);
       const isOpenAI = OPENAI_OPTION_PROVIDERS.has(provider);
 
@@ -299,6 +343,10 @@ export function createAiClient(
           ...(req.json ? { output: Output.json() } : {}),
           // Azure reads the openai key as well as its own
           ...(isOpenAI ? { providerOptions: { openai: openaiOptions(modelId, req) } } : {}),
+          // OpenRouter copies its options into the request body as they are
+          ...(req.effort && provider === "openrouter"
+            ? { providerOptions: { openrouter: { reasoning: { effort: req.effort } } } }
+            : {}),
         });
         return {
           text: result.text,

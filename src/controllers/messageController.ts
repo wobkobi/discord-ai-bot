@@ -5,8 +5,14 @@
 import { getBotMode } from "@/config/botMode";
 import type { AiClient } from "@/services/ai/client";
 import { followCloneMessage } from "@/services/bankCatchUp";
-import { cloneUserId, finishPersonaReply, personaExamplesFile } from "@/services/characterService";
 import {
+  cloneCircle,
+  cloneUserId,
+  finishPersonaReply,
+  personaExamplesFile,
+} from "@/services/characterService";
+import {
+  aboutFor,
   loadPeople,
   namesFor,
   notePeople,
@@ -15,6 +21,7 @@ import {
   type Sighting,
 } from "@/services/peopleService";
 import {
+  botAnswered,
   formatChannelHistoryLine,
   keepChannelHistory,
   linkMentions,
@@ -65,6 +72,9 @@ const MESSAGE_LIMIT = 10;
 
 /** Channel messages fetched for a fresh thread; promptFormat trims them to its budget. */
 const CHANNEL_HISTORY_FETCH = 20;
+
+/** Recent history lines checked for the sender before a plain message counts as a new exchange. */
+const NEW_EXCHANGE_LOOKBACK = 6;
 
 /** Maximum threads kept in memory per context before the oldest are dropped. */
 const THREAD_LIMIT = 100;
@@ -368,8 +378,9 @@ function mentionTargets(
 /**
  * Other names of the people {@link mentionTargets} finds, then of anyone from the people
  * list named in the thread or channel history, so "erin said" ties to Erin even when she
- * isn't in the conversation. Nicknames come from the member cache, or the people list's last
- * sighting for someone not cached; real names come from the people list. People known only by their username are left out.
+ * isn't in the conversation, then in persona mode the clone's most-named friends. Nicknames
+ * come from the member cache, or the people list's last sighting for someone not cached; real
+ * names and about notes come from the people list. People known only by username are left out.
  * @param message - Message being answered.
  * @param conversation - The thread the reply belongs to.
  * @param botId - The bot's own user ID.
@@ -386,6 +397,10 @@ async function nicknamesOf(
   const said = [...conversation.messages.values()].map((t) => t.content);
   if (channelHistory) said.push(channelHistory);
   for (const id of peopleNamedIn(said.join("\n"))) if (id !== botId) ids.add(id);
+  // Then the people the clone names most, after those present so the cap drops them first
+  if (getBotMode() === "persona") {
+    for (const id of cloneCircle(loadPeople())) if (id !== botId) ids.add(id);
+  }
   const out: Nickname[] = [];
   for (const id of ids) {
     const member = message.guild?.members.cache.get(id);
@@ -401,7 +416,8 @@ async function nicknamesOf(
     let nickname = stored?.nickname;
     if (member) nickname = member.displayName !== username ? member.displayName : undefined;
     const called = namesFor(id);
-    if (nickname || called.length) out.push({ username, nickname, called });
+    const about = aboutFor(id);
+    if (nickname || called.length || about) out.push({ username, nickname, called, about });
   }
   return out;
 }
@@ -535,6 +551,7 @@ async function replyInThread(
   // Channel history is only used by replyService on new threads; skip the fetch otherwise
   let channelHistory: string | undefined;
   let historyMessages: HistoryMessage[] | undefined;
+  let historyReplyTo: string | null | undefined;
   if (conversation.messages.size <= 1) {
     try {
       const fetched = await message.channel.messages.fetch({ limit: CHANNEL_HISTORY_FETCH });
@@ -553,10 +570,38 @@ async function replyInThread(
           hasAttachment: msg.attachments.size > 0 || msg.stickers.size > 0,
           now,
         });
-        if (line) lines.push({ id: msg.id, authorId: msg.author.id, speaker, content, line });
+        const replyToId = msg.reference?.messageId;
+        if (line) {
+          lines.push({
+            id: msg.id,
+            authorId: msg.author.id,
+            speaker,
+            content,
+            line,
+            ...(replyToId ? { replyToId } : {}),
+          });
+        }
       }
       historyMessages = keepChannelHistory(lines);
       channelHistory = historyMessages.map((m) => m.line).join("\n") || undefined;
+      // Only a reply into the kept lines is named. A plain message is a new exchange only in
+      // a guild, from someone asking (not an interjection) with no line, and no bot answer to
+      // them, in the last few: a DM or a follow-up without the reply button carries on, so it
+      // gets no note.
+      const refId = message.reference?.messageId;
+      const kept = historyMessages;
+      const start = Math.max(0, kept.length - NEW_EXCHANGE_LOOKBACK);
+      const recentlyTalking = kept
+        .slice(start)
+        .some(
+          (m, i) =>
+            m.authorId === userId ||
+            (m.speaker === "You" && botAnswered(kept, start + i) === userId),
+        );
+      if (refId) historyReplyTo = historyMessages.find((m) => m.id === refId)?.line;
+      else if (message.guild && !interject && !recentlyTalking) {
+        historyReplyTo = null;
+      }
     } catch (err) {
       logger.error("[messageController] Failed to fetch channel history:", err);
     }
@@ -588,6 +633,7 @@ async function replyInThread(
       scope,
       channelHistory,
       historyMessages,
+      historyReplyTo,
       blocks,
       genericUrls,
       emoteNames: message.guild ? guildEmoteNames(message.guild) : [],
