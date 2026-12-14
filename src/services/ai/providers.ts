@@ -128,7 +128,7 @@ const PROVIDERS: Readonly<Record<string, ProviderEntry>> = {
     requires: ["OPENROUTER_API_KEY"],
     create: (fetch) => {
       const p = createOpenRouter({ fetch });
-      return { chat: (id) => p.chat(id) };
+      return { chat: (id) => p.chat(id), embed: (id) => p.textEmbeddingModel(id) };
     },
   },
   bedrock: {
@@ -247,6 +247,22 @@ export function parseModelSpec(spec: string): ModelSpec {
     );
   }
   return { provider, modelId };
+}
+
+/** Providers that run on the user's own hardware rather than a hosted account. */
+export const LOCAL_PROVIDERS: ReadonlySet<string> = new Set(["ollama", "custom"]);
+
+/**
+ * Whether a model string names a model on the user's own hardware.
+ * @param spec - The model string.
+ * @returns True for ollama and custom, false otherwise or when the string does not parse.
+ */
+export function isLocalModel(spec: string): boolean {
+  try {
+    return LOCAL_PROVIDERS.has(parseModelSpec(spec).provider);
+  } catch {
+    return false;
+  }
 }
 
 /**

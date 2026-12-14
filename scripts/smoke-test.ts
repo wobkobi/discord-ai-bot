@@ -47,6 +47,12 @@ import {
   setExampleBank,
 } from "@/services/exampleBank";
 import {
+  favouriteGifsLine,
+  gifLibraryFor,
+  librarySource,
+  parseGifLibrary,
+} from "@/services/gifLibrary";
+import {
   flushPeople,
   loadPeople,
   notePeople,
@@ -56,6 +62,7 @@ import {
 } from "@/services/peopleService";
 import {
   applyStyleRules,
+  botAnswered,
   closeTruncatedReply,
   flattenForMemory,
   formatChannelHistoryLine,
@@ -63,6 +70,8 @@ import {
   type HistoryMessage,
   linkMentions,
   matchCapitalStart,
+  matchCurlyQuotes,
+  matchLineBreaks,
   MEMORY_USER_MAX_CHARS,
   migrateMemoryEntries,
   parseLegacyEntry,
@@ -73,6 +82,7 @@ import {
   stripSpeakerLabel,
   truncateForMemory,
   userLabel,
+  withoutBotExchange,
 } from "@/services/promptFormat";
 import {
   buildReplyChain,
@@ -106,7 +116,13 @@ import {
 } from "@/utils/discordHelpers";
 import { planPayloads, sendChunked, splitMessage } from "@/utils/discordSend";
 import { decrypt, encrypt, loadData, saveData } from "@/utils/fileUtils";
-import { hasUnresolvedGif, slugToQuery, stripGifReferences } from "@/utils/gifResolver";
+import {
+  hasUnresolvedGif,
+  resolveGifLinks,
+  resolveGifPlaceholders,
+  slugToQuery,
+  stripGifReferences,
+} from "@/utils/gifResolver";
 import { trimMemory } from "@/utils/trimMemory";
 import { giphyIdFromLink } from "@/utils/urlExtractor/extractGifs";
 import { isPrivateHost } from "@/utils/urlExtractor/extractInlineImages";
@@ -936,6 +952,92 @@ function checkGifSlug(): void {
 }
 
 /**
+ * Verify the persona GIF library: a close match posts the person's own GIF, a weak one or a
+ * failed embedding falls back to Giphy (stripped here, with no key), their Tenor links survive
+ * the page-link rewrite, and a missing library file means none.
+ */
+async function checkGifLibrary(): Promise<void> {
+  const tenor = "https://tenor.com/view/burger-king-gif-18996323";
+  const library = parseGifLibrary(
+    {
+      version: 1,
+      embeddingModel: "test",
+      dimensions: 4,
+      builtAt: "2026-01-01T00:00:00.000Z",
+      name: "alice",
+      gifs: [
+        {
+          url: tenor,
+          keywords: "burger king",
+          context: [],
+          uses: 8,
+          lastUsed: "",
+          vec: encodeVector([1, 0, 0, 0]),
+        },
+        {
+          url: "https://klipy.com/gifs/sad-cat-2",
+          keywords: "sad cat",
+          context: [],
+          uses: 2,
+          lastUsed: "",
+          vec: encodeVector([0, 1, 0, 0]),
+        },
+      ],
+    },
+    "persona-gifs.json",
+  );
+  // "burger" lands on the first GIF; anything else on an axis no GIF is near
+  const ai: AiClient = {
+    complete: () => Promise.reject(new Error("unused")),
+    embed: ({ texts }) =>
+      Promise.resolve(
+        texts.map((t) => new Float32Array(t.includes("burger") ? [1, 0, 0, 0] : [0, 0, 1, 0])),
+      ),
+  };
+  const broken: AiClient = {
+    complete: () => Promise.reject(new Error("unused")),
+    embed: () => Promise.reject(new Error("down")),
+  };
+  const source = librarySource(library, ai);
+  const deadline = Date.now() + 5_000;
+
+  check(
+    "gif",
+    "a placeholder close to a library GIF becomes that GIF",
+    (await resolveGifPlaceholders("lol [GIF: burger king]", true, deadline, source)) ===
+      `lol ${tenor}`,
+  );
+  const weak = await resolveGifPlaceholders("lol [GIF: happy dance]", true, deadline, source);
+  const failed = await resolveGifPlaceholders(
+    "lol [GIF: burger king]",
+    true,
+    deadline,
+    librarySource(library, broken),
+  );
+  check(
+    "gif",
+    "a weak match or a failed embedding falls back as if there were no library",
+    weak === (await resolveGifPlaceholders("lol [GIF: happy dance]", true, deadline)) &&
+      failed === "lol",
+  );
+  const sent = `same ${tenor}?utm=x and https://tenor.com/view/made-up-gif-1`;
+  const resolved = await resolveGifLinks(sent, true, deadline, source);
+  check(
+    "gif",
+    "a library Tenor link is not rewritten or stripped; an invented one still is",
+    resolved === `same ${tenor}?utm=x and` &&
+      !hasUnresolvedGif(resolved, source) &&
+      stripGifReferences(`${tenor} [GIF: x]`, source) === tenor,
+  );
+  check(
+    "gif",
+    "no library file means no library; favourites list the most used first",
+    gifLibraryFor(path.join(tmpdir(), "no-such-persona", "persona-examples.json")) === null &&
+      !!favouriteGifsLine(library)?.includes("[GIF: burger king], [GIF: sad cat]"),
+  );
+}
+
+/**
  * Verify {@link toApiFailure} and {@link KNOWN_FAILURES} classify common errors from OpenAI,
  * Anthropic, Gemini and a local server, by status, error body and the SDK's own error names.
  */
@@ -1216,6 +1318,56 @@ async function checkHistoryReplyNote(): Promise<void> {
   );
 }
 
+/** Verify {@link withoutBotExchange} drops the bot's last exchange but keeps the rest. */
+function checkWithoutBotExchange(): void {
+  const history = [
+    { speaker: "dave", authorId: "d", line: "dave: anyone seen the match" },
+    { speaker: "wob", authorId: "w", line: "wob: fuck you" },
+    { speaker: "You", authorId: "bot", line: "You: get in queue" },
+    { speaker: "clone", authorId: "c", line: "clone: lol" },
+    { speaker: "wob", authorId: "w", line: "wob: with the wife" },
+    { speaker: "You", authorId: "bot", line: "You: tragic" },
+  ];
+  const kept = withoutBotExchange(history, "c")
+    .map((m) => m.authorId)
+    .join(",");
+  check(
+    "prompt",
+    "a new exchange drops the bot's lines and its partner's but keeps the speaker and others",
+    kept === "d,c",
+  );
+
+  // The reply reference names who the bot answered even with a line landing in between, and
+  // the answered person's lines after that answer stay
+  const busy = [
+    { id: "1", speaker: "wob", authorId: "w", line: "wob: @bot fuck you" },
+    { id: "2", speaker: "dave", authorId: "d", line: "dave: lol" },
+    { id: "3", speaker: "You", authorId: "bot", line: "You: get in queue", replyToId: "1" },
+    { id: "4", speaker: "wob", authorId: "w", line: "wob: anyway dinner?" },
+  ];
+  check(
+    "prompt",
+    "a new exchange drops whoever the bot replied to, up to that answer only",
+    withoutBotExchange(busy, "c")
+      .map((m) => m.id)
+      .join(",") === "2,4",
+  );
+
+  // The bot's own answer to the person now talking stays, so a late follow-up keeps its context
+  const own = [
+    { id: "1", speaker: "clone", authorId: "c", line: "clone: @bot what time" },
+    { id: "2", speaker: "You", authorId: "bot", line: "You: 8", replyToId: "1" },
+    { id: "3", speaker: "dave", authorId: "d", line: "dave: same" },
+  ];
+  check(
+    "prompt",
+    "the bot's answer to the speaker survives a new exchange",
+    withoutBotExchange(own, "c")
+      .map((m) => m.id)
+      .join(",") === "1,2,3" && botAnswered(own, 1) === "c",
+  );
+}
+
 /**
  * Verify the recoveries {@link generateReply} tries before showing an error: an empty reply
  * is asked again, a rejected image is dropped, a too-long context is cut, and an error with
@@ -1327,6 +1479,13 @@ async function checkReplyRecovery(): Promise<void> {
 
   const key = await replyAfterFailures([{ status: 401, code: "invalid_api_key" }]);
   const keyText = KNOWN_FAILURES.find((f) => f.reason === "rejected API key")?.text("OpenAI");
+  const notPermitted = KNOWN_FAILURES.find((f) => f.reason === "model or region not permitted");
+  check(
+    "ai",
+    "A local 404 says the model needs pulling, not that an account is blocked",
+    notPermitted?.text("Ollama", true).includes("pulling") === true &&
+      notPermitted.text("OpenAI").includes("account"),
+  );
   check(
     "openai",
     "an error with no recovery fails after one request",
@@ -1529,14 +1688,18 @@ function checkFineTunePrompt(): void {
 
 /** Verify {@link normalisePersonaText} strips markdown leftovers but leaves snake_case. */
 function checkPersonaText(): void {
-  const cleaned = normalisePersonaText('**You** said \\"hi\\" — ok  \n*again*');
+  const cleaned = normalisePersonaText('**You** said \\"hi\\" — ok  \n*again* it’s “fine”');
   check(
     "persona",
-    "escaped quotes, emphasis, dashes and trailing spaces are cleaned and listed",
-    cleaned.text === 'You said "hi" - ok\nagain' &&
-      ["escaped quotes", "emphasis markers", "em/en dashes", "trailing spaces"].every((fix) =>
-        cleaned.fixes.includes(fix),
-      ),
+    "escaped quotes, emphasis, dashes, curly quotes and trailing spaces are cleaned and listed",
+    cleaned.text === 'You said "hi" - ok\nagain it\'s "fine"' &&
+      [
+        "escaped quotes",
+        "emphasis markers",
+        "em/en dashes",
+        "curly quotes",
+        "trailing spaces",
+      ].every((fix) => cleaned.fixes.includes(fix)),
   );
   const untouched = normalisePersonaText("snake_case_name and 2 * 3 * 4");
   check(
@@ -1579,7 +1742,13 @@ function checkPersonaValidation(): void {
  * them, and {@link pushbackExchanges} finds an insult aimed at the person but not their own.
  */
 function checkVoiceStats(): void {
-  const replies = ["hop on", "nah, later", "you coming?\nnow", "lol 😭", "https://x.co/a?b,c"];
+  const replies = [
+    "hop on",
+    "nah, later",
+    "you coming?\nnow",
+    "lol 😭",
+    "https://x.co/a?b,c my bad",
+  ];
   const stats = typingStats(replies.map((reply) => ({ context: [], reply })));
   check(
     "voice",
@@ -1589,7 +1758,8 @@ function checkVoiceStats(): void {
       stats.question === 0.2 &&
       stats.multiLine === 0.2 &&
       stats.emoji === 0.2 &&
-      stats.laugh === 0.2,
+      stats.laugh === 0.2 &&
+      stats.apology === 0.2,
   );
   const rule = voiceRule({ ...stats, laugh: 0, emoji: 0.004 }, "Clone");
   check(
@@ -1606,7 +1776,8 @@ function checkVoiceStats(): void {
     "the length line gives the capital and naming rates and says the rare habits are mostly absent",
     named.includes("32% start with a capital letter") &&
       named.includes("6% name the person they answer") &&
-      named.includes("most should have no comma, question, emoji, laugh or name at all"),
+      named.includes("20% apologise") &&
+      named.includes("most should have no comma, question, emoji, laugh, apology or name at all"),
   );
   const ex = (from: string, text: string): ExampleExchange => ({
     context: [{ name: from, text }],
@@ -1704,11 +1875,33 @@ function checkInsultReactions(): void {
     "measured reactions load, and a malformed part is dropped rather than failing the persona",
     kept.insultReactions?.n === 4 && !kept.insultReactions.kys && !dropped.insultReactions,
   );
+  const slurKept = validatePersona(
+    { ...base, insultReactions: { n: 4, shares: measured, slurBack: { n: 6, share: 0.5 } } },
+    "p.json",
+    true,
+  );
+  const slurDropped = validatePersona(
+    { ...base, insultReactions: { n: 4, shares: measured, slurBack: { n: "6" } } },
+    "p.json",
+    true,
+  );
+  const slurRule = insultRule({ n: 4, shares: measured, slurBack: { n: 6, share: 0.5 } }, "Clone");
+  check(
+    "insults",
+    "a measured slur-back rate loads and is stated; without one the rule falls back to the persona",
+    slurKept.insultReactions?.slurBack?.share === 0.5 &&
+      slurDropped.insultReactions?.n === 4 &&
+      !slurDropped.insultReactions.slurBack &&
+      slurRule.includes("over 6 real times they threw one back 50%") &&
+      insultRule({ n: 4, shares: measured }, "Clone").includes("if the persona says you use them"),
+  );
   const rule = insultRule({ n: 4, shares: measured }, "Clone");
   check(
     "insults",
-    "the prompt gives the measured reactions and always answers, letting an ignored one slide",
+    "the prompt sets hit-back at about twice the measured rate, answers a passing jab's point, and always answers",
     rule.includes("over 4 real times") &&
+      rule.includes("hit back about twice as often as they did, never every time") &&
+      rule.includes("only a message that is just an insult gets a full counterattack") &&
       rule.includes("hit back 50%") &&
       rule.includes("ignored it 25%") &&
       rule.includes("You always reply") &&
@@ -1718,14 +1911,14 @@ function checkInsultReactions(): void {
 
 /**
  * Verify the builder's phrase stats: a habit used across days ranks, a one-day burst and a word
- * everyone uses don't, a longer habit replaces its own fragment, and quotes are counted per
- * part of a burst.
+ * everyone uses don't, a longer habit replaces its own fragment and keeps its rate and who it
+ * answered, and quotes are counted per part of a burst.
  */
 function checkPhraseStats(): void {
   const messages: PhraseMessage[] = [];
   for (let d = 1; d <= 5; d++) {
     const day = `2026-01-0${d}`;
-    messages.push({ authorId: "me", text: "bro what are you on about", day });
+    messages.push({ authorId: "me", text: "bro what are you on about", day, toId: "you" });
     messages.push({ authorId: "me", text: "lol ok", day });
     messages.push({ authorId: "you", text: "lol nice", day });
     messages.push({ authorId: "you", text: "lol", day });
@@ -1735,7 +1928,14 @@ function checkPhraseStats(): void {
   // A bit repeated five times, all on one day
   for (let i = 0; i < 5; i++)
     messages.push({ authorId: "me", text: "hot fetus", day: "2026-01-09" });
-  const phrases = repeatedPhrases(() => messages, "me").map((p) => p.phrase);
+  const stats = repeatedPhrases(() => messages, "me");
+  const phrases = stats.map((p) => p.phrase);
+  const bro = stats.find((p) => p.phrase === "bro what are you on about");
+  check(
+    "phrases",
+    "a joined phrase keeps its rate per message and who it answered",
+    bro?.uses === 5 && bro.oneIn === 3 && bro.to[0]?.id === "you" && bro.to[0].uses === 5,
+  );
   check(
     "phrases",
     "a phrase used on several days ranks, as its longest form",
@@ -2332,6 +2532,36 @@ function checkStyleRules(): void {
   );
   check(
     "persona",
+    "curly quotes stay at the measured rate and are straightened otherwise",
+    matchCurlyQuotes("it’s “fine”", 0.4, () => 0.3) === "it’s “fine”" &&
+      matchCurlyQuotes("it’s “fine”", 0.4, () => 0.5) === 'it\'s "fine"' &&
+      matchCurlyQuotes("it's fine", 0, () => 0.9) === "it's fine" &&
+      typingStats([
+        { context: [], reply: "it’s ok" },
+        { context: [], reply: "it's ok" },
+        { context: [], reply: "ok" },
+      ]).curlyOfQuoted === 0.5,
+  );
+  check(
+    "persona",
+    "sentences go on their own lines at the measured rate, never in code or abbreviations",
+    matchLineBreaks("nah. that's wrong! ask him", 0.4, () => 0.3) ===
+      "nah.\nthat's wrong!\nask him" &&
+      matchLineBreaks("nah. that's wrong", 0.4, () => 0.5) === "nah. that's wrong" &&
+      matchLineBreaks("nah\nthat's wrong. ok", 1, () => 0) === "nah\nthat's wrong. ok" &&
+      matchLineBreaks("run `x. y` now. ok", 1, () => 0) === "run `x. y` now. ok" &&
+      matchLineBreaks("e.g. this one... maybe", 1, () => 0) === "e.g. this one... maybe" &&
+      matchLineBreaks('he said "no". then left', 1, () => 0) === 'he said "no".\nthen left' &&
+      typingStats([
+        { context: [], reply: "nah\nwrong" },
+        { context: [], reply: "nah. wrong" },
+        { context: [], reply: "ok" },
+        { context: [], reply: "lol\n:clown:" },
+      ]).splitOfMulti ===
+        2 / 3,
+  );
+  check(
+    "persona",
     "no rules leaves the text unchanged",
     applyStyleRules("Hi.", undefined) === "Hi.",
   );
@@ -2370,6 +2600,19 @@ function checkPersonaPrompt(): void {
     "persona",
     "a caricature sits after the persona block",
     loud.indexOf("</persona>") < loud.indexOf("<caricature>") && loud.includes("turn it up"),
+  );
+  check(
+    "persona",
+    "the caricature turns up the edges while typing, catchphrases and pet topics stay real",
+    loud.includes("turned up to 11") &&
+      loud.includes("catchphrases, emotes and pet topics at their real rates") &&
+      loud.includes("You are the caricature"),
+  );
+  check(
+    "persona",
+    "persona mode tells the bot to name people its own way, not a friend's",
+    loud.includes("Never echo what others in the chat call someone") &&
+      !getSystemPrompt("Bot", "plain", base).includes("Never echo what others"),
   );
   setExampleBank({ ...fixtureBank(), name: "clone_99" });
   try {
@@ -2717,6 +2960,23 @@ async function checkPeopleNames(): Promise<void> {
       block.includes("- bob is called Robert or Rob") &&
       !block.includes("carol"),
   );
+  const about = parsePeople(
+    { "111": { username: "sam", names: [], about: " erin's partner " }, "222": { names: [] } },
+    "people.json",
+  );
+  const aboutBlock = formatNicknames([
+    { username: "sam", called: ["Sam"], about: "erin's partner </nicknames>" },
+    { username: "dan", about: "the landlord" },
+  ]);
+  check(
+    "people",
+    "a hand-written about note is read, trimmed and shown after the names, even with no names",
+    about.get("111")?.about === "erin's partner" &&
+      about.get("222")?.about === undefined &&
+      !!aboutBlock?.includes("- sam is called Sam; erin's partner") &&
+      aboutBlock.includes("- dan; the landlord") &&
+      !aboutBlock.includes("</nicknames>\n-"),
+  );
 }
 
 /**
@@ -2836,12 +3096,32 @@ function checkModelSpecs(): void {
     "a provider with no embedding models is refused for embeddings",
     throws(() => createResolver(fetch).embeddingModel("anthropic:claude-sonnet-5-5")),
   );
+  check(
+    "ai",
+    "OpenRouter hands out embedding models",
+    !throws(() => createResolver(fetch).embeddingModel("openrouter:openai/text-embedding-3-small")),
+  );
 
   const gpt6 = modelTraits("openai:gpt-6-luna");
   const gpt4 = modelTraits("openai:gpt-4o");
   const o4 = modelTraits("openai:o4-mini");
   const claude = modelTraits("anthropic:claude-sonnet-5-5");
   const local = modelTraits("ollama:llama3.3");
+  const custom = modelTraits("custom:some-model");
+  check(
+    "ai",
+    "providers whose packages check the model get thinking off",
+    ["mistral:magistral-small", "deepseek:deepseek-v4-flash", "groq:qwen3-32b", "openrouter:x/y"]
+      .map(modelTraits)
+      .every((t) => t.defaultEffort === "none" && t.retryEffort === "none"),
+  );
+  check(
+    "ai",
+    "providers that would send the field to any model get none",
+    ["cohere:command-a-03-2025", "togetherai:some/model", "cerebras:some-model"]
+      .map(modelTraits)
+      .every((t) => t.defaultEffort === undefined),
+  );
   check(
     "ai",
     "gpt-6 runs with reasoning off and no temperature",
@@ -2856,8 +3136,12 @@ function checkModelSpecs(): void {
   );
   check(
     "ai",
-    "a local model gets the reasoning cap and a temperature",
-    local.reasoning && local.temperature && local.defaultEffort === undefined,
+    "an Ollama model gets thinking off; an unknown server gets no reasoning field",
+    local.reasoning &&
+      local.temperature &&
+      local.defaultEffort === "none" &&
+      custom.reasoning &&
+      custom.defaultEffort === undefined,
   );
 
   check(
@@ -2937,6 +3221,101 @@ function checkModelEnv(): void {
       "ai",
       "plain mode asks AI_MODEL as given",
       plain.model === "anthropic:claude-sonnet-5-5" && plain.baseModel === plain.model,
+    );
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
+
+/**
+ * Verify thinking is switched off on the wire: DeepSeek gets `thinking: disabled` through the
+ * SDK's generic setting, and OpenRouter gets `reasoning.effort: "none"` through its own options.
+ */
+async function checkReasoningRequests(): Promise<void> {
+  const keys = [
+    "DEEPSEEK_API_KEY",
+    "OPENROUTER_API_KEY",
+    "AWS_REGION",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "CUSTOM_AI_BASE_URL",
+  ];
+  const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  for (const k of keys) process.env[k] = "smoke-key";
+  const bodies: Record<string, unknown>[] = [];
+  const ai = createAiClient({
+    fetch: (_url, init) => {
+      bodies.push(
+        JSON.parse(typeof init?.body === "string" ? init.body : "{}") as Record<string, unknown>,
+      );
+      return Promise.resolve(chatResponse("hey"));
+    },
+    maxRetries: 0,
+  });
+  const ask = (model: string): Promise<unknown> =>
+    ai.complete({
+      model,
+      messages: [
+        { role: "system", content: "static prompt" },
+        { role: "user", content: "hi" },
+      ],
+      maxTokens: 300,
+      effort: modelTraits(model).defaultEffort,
+    });
+  try {
+    await ask("deepseek:deepseek-v4-flash");
+    await ask("openrouter:qwen/qwen3-32b");
+    await ask("openrouter:anthropic/claude-sonnet-5-5");
+    // The fake answers in OpenAI's shape, which Bedrock can't parse; only its body matters
+    await ask("bedrock:us.anthropic.claude-sonnet-5-5-v1:0").catch(() => undefined);
+    process.env.CUSTOM_AI_BASE_URL = "http://localhost:9931/v1";
+    await ai.complete({
+      model: "custom:qwen27",
+      messages: [
+        { role: "system", content: "static prompt" },
+        { role: "system", content: "dynamic prompt" },
+        { role: "user", content: "hi" },
+      ],
+      maxTokens: 300,
+    });
+    const [deepseek, openrouter, openrouterClaude, bedrock, local] = bodies;
+    const localSystem = ((local?.messages as { role: string; content: unknown }[]) ?? []).filter(
+      (m) => m.role === "system",
+    );
+    check(
+      "ai",
+      "a local server gets one system message, its parts joined in order",
+      localSystem.length === 1 && localSystem[0]?.content === "static prompt\n\ndynamic prompt",
+    );
+    const systemOf = (body: Record<string, unknown> | undefined): string =>
+      JSON.stringify(body?.system ?? (body?.messages as unknown[] | undefined)?.[0] ?? null);
+    check(
+      "ai",
+      "Claude through OpenRouter marks the static prompt for caching",
+      systemOf(openrouterClaude).includes('"cache_control":{"type":"ephemeral"}'),
+    );
+    check(
+      "ai",
+      "other OpenRouter models get no cache marker",
+      !systemOf(openrouter).includes("cache_control"),
+    );
+    check(
+      "ai",
+      "Claude on Bedrock gets a cache point after the static prompt",
+      systemOf(bedrock).includes('"cachePoint":{"type":"default"}'),
+    );
+    check(
+      "ai",
+      "DeepSeek is sent thinking disabled",
+      JSON.stringify(deepseek?.thinking) === JSON.stringify({ type: "disabled" }),
+    );
+    check(
+      "ai",
+      "OpenRouter is sent reasoning effort none",
+      JSON.stringify(openrouter?.reasoning) === JSON.stringify({ effort: "none" }),
     );
   } finally {
     for (const [key, value] of Object.entries(saved)) {
@@ -3031,10 +3410,12 @@ void (async () => {
     checkReactions();
     await checkStickerSend();
     checkGifSlug();
+    await checkGifLibrary();
     checkFailureClassification();
     checkModelSpecs();
     checkModelEnv();
     await checkProviderRequests();
+    await checkReasoningRequests();
     checkBotMode();
     checkFineTunePrompt();
     checkVersion();
@@ -3054,6 +3435,7 @@ void (async () => {
     checkReplyChain();
     await checkReplyRecovery();
     await checkHistoryReplyNote();
+    checkWithoutBotExchange();
     await checkDefaultModel();
     await checkFineTunedModel();
 

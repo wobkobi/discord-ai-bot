@@ -1,6 +1,7 @@
 // src/utils/gifResolver.ts
 // Resolves the bot's own GIF references to direct, verified GIF URLs via the Giphy API.
 // Tenor's public API is shut down, so its links are only recognised here, to be replaced.
+// In persona mode a GifSource of the GIFs the person really sent is tried before Giphy.
 
 import { getOptional } from "@/utils/env";
 import logger from "@/utils/logger";
@@ -254,6 +255,41 @@ const GIF_PAGE_PATTERN = String.raw`https?://(?:[\w-]+\.)?(?:tenor\.com/view/|gi
 const GIF_PLACEHOLDER_PATTERN = String.raw`\[GIF:\s*([^\]]+)\]`;
 
 /**
+ * Where a reply's GIFs can come from besides Giphy: in persona mode, the GIFs the person has
+ * really sent. Its links are real, so the resolvers leave them alone.
+ */
+export interface GifSource {
+  /**
+   * Pick a GIF for a placeholder's keywords.
+   * @param query - The placeholder's keywords.
+   * @param timeoutMs - Longest the pick may take, from the caller's GIF deadline.
+   * @returns A URL, or null when nothing matches well enough.
+   */
+  pick(query: string, timeoutMs?: number): Promise<string | null>;
+  /**
+   * Whether a URL is one of the source's own.
+   * @param url - URL as it appears in the reply.
+   * @returns True for the source's URLs, whatever query or trailing slash they carry.
+   */
+  has(url: string): boolean;
+}
+
+/**
+ * Key a GIF URL for comparison: lower-case host, no query, fragment or trailing slash. Tenor and
+ * Giphy add tracking queries, so the same GIF is written several ways.
+ * @param url - GIF URL.
+ * @returns The key, or the trimmed input when it is not a URL.
+ */
+export function gifUrlKey(url: string): string {
+  try {
+    const u = new URL(url.trim());
+    return `${u.host.toLowerCase()}${u.pathname.replace(/\/+$/, "")}`;
+  } catch {
+    return url.trim();
+  }
+}
+
+/**
  * Build a fresh page-link matcher. These are global regexes, and a shared instance
  * carries `lastIndex` between calls - so `test()` in one function silently makes the
  * next `matchAll()` start mid-string and miss matches.
@@ -273,12 +309,15 @@ function gifPlaceholderRe(): RegExp {
 
 /**
  * True when the text still references a GIF the bot has not verified - either an
- * unresolved placeholder or a page link that was never swapped for a direct URL.
+ * unresolved placeholder or a page link that was never swapped for a direct URL. Links from
+ * `source` are real and do not count.
  * @param text - Reply text to inspect.
+ * @param source - GIFs the person really sent, in persona mode.
  * @returns Whether an unverified GIF reference remains.
  */
-export function hasUnresolvedGif(text: string): boolean {
-  return gifPlaceholderRe().test(text) || gifPageRe().test(text);
+export function hasUnresolvedGif(text: string, source?: GifSource): boolean {
+  if (gifPlaceholderRe().test(text)) return true;
+  return Array.from(text.matchAll(gifPageRe())).some((m) => !source?.has(m[0]));
 }
 
 /**
@@ -297,39 +336,49 @@ function tidy(text: string): string {
  * Remove every GIF placeholder and model-written GIF page link without looking any of them
  * up. Used when lookups are off (no API key) or the per-reply time budget is spent, where
  * a re-roll could not verify anything either.
+ * Links from `source` stay.
  * @param text - Reply text.
+ * @param source - GIFs the person really sent, in persona mode.
  * @returns The text with all unverified GIF references removed.
  */
-export function stripGifReferences(text: string): string {
-  return tidy(text.replace(gifPlaceholderRe(), "").replace(gifPageRe(), ""));
+export function stripGifReferences(text: string, source?: GifSource): string {
+  return tidy(
+    text
+      .replace(gifPlaceholderRe(), "")
+      .replace(gifPageRe(), (link) => (source?.has(link) ? link : "")),
+  );
 }
 
 /**
- * Replace `[GIF: keywords]` placeholders with verified GIF URLs. Without an API key nothing
- * can be verified, so every placeholder is stripped.
+ * Replace `[GIF: keywords]` placeholders with GIF URLs: one from `source` when it has a close
+ * match, else a verified Giphy search. Without a Giphy key, placeholders the source cannot
+ * fill are stripped, since nothing else can be verified.
  * @param text - Reply text that may contain placeholders.
  * @param stripUnresolved - When true, placeholders with no result are removed; when
  *   false they are left in place so the caller can detect the failure and re-roll.
  * @param deadline - Epoch milliseconds after which no further lookups are made.
+ * @param source - GIFs the person really sent, tried before Giphy; persona mode only.
  * @returns The text with placeholders resolved, removed, or left pending.
  */
 export async function resolveGifPlaceholders(
   text: string,
   stripUnresolved: boolean,
   deadline = Date.now() + GIF_LOOKUP_BUDGET_MS,
+  source?: GifSource,
 ): Promise<string> {
   const matches = Array.from(text.matchAll(gifPlaceholderRe()));
   if (!matches.length) return text;
-  if (!apiKey()) return tidy(text.replace(gifPlaceholderRe(), ""));
+  const giphy = Boolean(apiKey());
+  if (!giphy && !source) return tidy(text.replace(gifPlaceholderRe(), ""));
 
   let result = text;
   for (const match of matches) {
-    const url = await searchGif((match[1] ?? "").trim(), deadline);
-    if (url) {
-      result = result.replace(match[0], url);
-    } else if (stripUnresolved) {
-      result = result.replace(match[0], "");
-    }
+    const query = (match[1] ?? "").trim();
+    let url =
+      source && remaining(deadline) > 0 ? await source.pick(query, remaining(deadline)) : null;
+    if (!url && giphy) url = await searchGif(query, deadline);
+    if (url) result = result.replace(match[0], url);
+    else if (stripUnresolved || !giphy) result = result.replace(match[0], "");
   }
   return tidy(result);
 }
@@ -339,21 +388,27 @@ export async function resolveGifPlaceholders(
  * verified direct GIF URLs, searching on the keywords carried in the link slug. Such
  * links are almost always invented and rarely resolve, so an unverified one must never
  * reach the channel - without an API key they are all stripped. Direct CDN links
- * (media.tenor.com, media.giphy.com) are already usable and are left untouched.
+ * (media.tenor.com, media.giphy.com) are already usable and are left untouched, and so are
+ * links from `source`: a Tenor link the person really sent is kept as they sent it.
  * @param text - Reply text that may contain GIF page links.
  * @param stripUnresolved - When true, links with no result are removed; when false they
  *   are left in place so the caller can detect the failure and re-roll.
  * @param deadline - Epoch milliseconds after which no further lookups are made.
+ * @param source - GIFs the person really sent, in persona mode.
  * @returns The text with page links resolved, removed, or left pending.
  */
 export async function resolveGifLinks(
   text: string,
   stripUnresolved: boolean,
   deadline = Date.now() + GIF_LOOKUP_BUDGET_MS,
+  source?: GifSource,
 ): Promise<string> {
-  const matches = Array.from(text.matchAll(gifPageRe()), (m) => ({ full: m[0], slug: m[1] ?? "" }));
+  const matches = Array.from(text.matchAll(gifPageRe()), (m) => ({
+    full: m[0],
+    slug: m[1] ?? "",
+  })).filter(({ full }) => !source?.has(full));
   if (!matches.length) return text;
-  if (!apiKey()) return tidy(text.replace(gifPageRe(), ""));
+  if (!apiKey()) return stripGifReferences(text, source);
 
   const replacements = new Map<string, string | null>();
   for (const { full, slug } of matches) {
