@@ -599,6 +599,36 @@ export function matchCurlyQuotes(
   return text.replace(/[‘’]/g, "'").replace(/[“”]/g, '"');
 }
 
+/** Running count of a persona's replies, for holding a habit to a share across them. */
+export interface ShareTally {
+  /** Replies seen. */
+  replies: number;
+  /** Of those, replies sent with the habit. */
+  kept: number;
+}
+
+/**
+ * Hold commas to the person's measured share of replies across a run of replies. The model
+ * writes commas in a fixed share of its replies whatever the prompt says, so a random keep
+ * would land at that share times the target; a tally instead keeps a reply's commas only while
+ * the share sent so far is under the target, and strips them otherwise (digit groups, links
+ * and code keep theirs). It cannot add commas, so a bot that uses fewer is left alone.
+ * @param text - The reply, before the style rules.
+ * @param share - Share of the person's real replies with a comma.
+ * @param tally - Count shared by every reply of this persona; updated in place.
+ * @returns The reply, with its commas or without.
+ */
+export function matchCommaShare(text: string, share: number, tally: ShareTally): string {
+  tally.replies++;
+  const stripped = applyStyleRules(text, { stripCommas: true });
+  if (stripped === text) return text;
+  if (tally.kept < share * tally.replies) {
+    tally.kept++;
+    return text;
+  }
+  return stripped;
+}
+
 /**
  * Capitalise each line's first letter at the person's own rate, and lowercase it otherwise.
  * Told "mostly lowercase", the model writes every line in lowercase, while a phone keyboard

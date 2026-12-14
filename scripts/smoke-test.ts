@@ -70,6 +70,7 @@ import {
   type HistoryMessage,
   linkMentions,
   matchCapitalStart,
+  matchCommaShare,
   matchCurlyQuotes,
   matchLineBreaks,
   MEMORY_USER_MAX_CHARS,
@@ -110,6 +111,7 @@ import {
 import {
   applyDiscordMarkdownFormatting,
   guildStickerNames,
+  isUntaggedBroadcast,
   replaceEmojiShortcodes,
   resolveReactTag,
   resolveStickerTag,
@@ -517,6 +519,24 @@ function checkDiscordSplit(): void {
   );
 
   check("discord", "blank text sends nothing", planPayloads("  \n ", []).length === 0);
+  const ping = (
+    everyone: boolean,
+    tagged: string[],
+    guild = true,
+  ): Parameters<typeof isUntaggedBroadcast>[0] =>
+    ({
+      guild: guild ? {} : null,
+      mentions: { everyone, users: new Map(tagged.map((id) => [id, {}])) },
+    }) as never;
+  check(
+    "discord",
+    "an @everyone skips the bot unless it is tagged too; DMs and plain pings never skip",
+    isUntaggedBroadcast(ping(true, []), "bot") &&
+      isUntaggedBroadcast(ping(true, ["other"]), "bot") &&
+      !isUntaggedBroadcast(ping(true, ["bot", "other"]), "bot") &&
+      !isUntaggedBroadcast(ping(false, ["bot"]), "bot") &&
+      !isUntaggedBroadcast(ping(true, [], false), "bot"),
+  );
   const files = Array.from({ length: 23 }, (_, i) => ({
     attachment: Buffer.alloc(1),
     name: `${i}.png`,
@@ -2541,6 +2561,17 @@ function checkStyleRules(): void {
         { context: [], reply: "it's ok" },
         { context: [], reply: "ok" },
       ]).curlyOfQuoted === 0.5,
+  );
+  const tally = { replies: 0, kept: 0 };
+  const sent = Array.from({ length: 8 }, () => matchCommaShare("ok, sure, fine", 0.25, tally));
+  check(
+    "persona",
+    "commas are held to the measured share across replies; digit groups and links don't count",
+    sent.filter((r) => r.includes(",")).length === 2 &&
+      sent.includes("ok sure fine") &&
+      matchCommaShare("it cost 1,000", 0, tally) === "it cost 1,000" &&
+      matchCommaShare("see https://x.io/a,b", 0, tally) === "see https://x.io/a,b" &&
+      tally.replies === 10,
   );
   check(
     "persona",

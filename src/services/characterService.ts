@@ -13,11 +13,13 @@ import {
   flattenForMemory,
   formatCurrentTime,
   matchCapitalStart,
+  matchCommaShare,
   matchCurlyQuotes,
   matchLineBreaks,
   stripSpeakerLabel,
   stripTag,
   truncateForMemory,
+  type ShareTally,
 } from "@/services/promptFormat";
 import { cloneMemory } from "@/store/cloneMemory";
 import type { ExampleExchange } from "@/types/exampleBank";
@@ -341,13 +343,16 @@ export function getStyleRules(): StyleRules | undefined {
   return getBotMode() === "persona" ? persona.styleRules : undefined;
 }
 
+/** Replies sent and replies sent with a comma, since start, for {@link matchCommaShare}. */
+const commaTally: ShareTally = { replies: 0, kept: 0 };
+
 /**
  * Finish a reply in persona mode: drop a "name:" label the model copied from the examples
  * onto its own lines, then apply the persona's typing habits. Other modes are unchanged.
- * Commas are stripped by default when the bank shows the person hardly types them, and curly
- * quotes, sentence-per-line bursts and line starts are matched to their measured rates: the
- * model ignores the rates the prompt gives for all of them. styleRules overrides commas and
- * quotes.
+ * Commas are stripped when the bank shows the person hardly types them and held to their
+ * measured share otherwise, and curly quotes, sentence-per-line bursts and line starts are
+ * matched to their measured rates: the model ignores the rates the prompt gives for all of
+ * them. styleRules overrides commas and quotes.
  * @param text - The reply about to be sent.
  * @returns The reply as it should go out.
  */
@@ -366,6 +371,9 @@ export function finishPersonaReply(text: string): string {
     if (rules.straightQuotes === undefined) out = matchCurlyQuotes(out, stats.curlyOfQuoted);
     // Before the style rules, so a full stop left at a new line end is stripped with the rest
     out = matchLineBreaks(out, stats.splitOfMulti);
+    if (!rules.stripCommas && persona.styleRules?.stripCommas === undefined) {
+      out = matchCommaShare(out, stats.comma, commaTally);
+    }
   }
   const styled = applyStyleRules(out, rules);
   // Someone who capitalises almost always or almost never is left to the prompt and rules
