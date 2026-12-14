@@ -3,6 +3,7 @@
 // updates long-term memory, triggers AI reply generation, and persists chat state.
 
 import { getBotMode } from "@/config/botMode";
+import type { AiClient } from "@/services/ai/client";
 import { followCloneMessage } from "@/services/bankCatchUp";
 import { cloneUserId, finishPersonaReply, personaExamplesFile } from "@/services/characterService";
 import {
@@ -54,7 +55,6 @@ import {
 } from "@/utils/rateControl";
 import { extractInputs } from "@/utils/urlExtractor/index";
 import { Client, Message } from "discord.js";
-import OpenAI from "openai";
 
 /**
  * Maximum number of messages a thread holds before it is reset. Nothing is lost: every
@@ -444,13 +444,13 @@ const messagesSinceBot = new Map<string, number>();
  * Performs the full reply workflow for a single incoming message.
  * @param message - The Discord message to reply to.
  * @param client - The Discord client instance.
- * @param openai - The OpenAI client instance.
+ * @param ai - Client for model calls.
  * @param interject - True if this is a spontaneous interjection rather than a direct reply.
  */
 async function doReply(
   message: Message,
   client: Client,
-  openai: OpenAI,
+  ai: AiClient,
   interject: boolean,
 ): Promise<void> {
   const cleanContent = message.content
@@ -487,7 +487,7 @@ async function doReply(
 
   // The cooldown check stays above so a cooled-down message is answered without queueing
   await withThreadLock(`${contextKey}:${threadId}`, () =>
-    replyInThread(message, client, openai, interject, contextKey, threadId, cleanContent),
+    replyInThread(message, client, ai, interject, contextKey, threadId, cleanContent),
   );
 }
 
@@ -497,7 +497,7 @@ async function doReply(
  * with another reply into the same thread.
  * @param message - The Discord message to reply to.
  * @param client - The Discord client instance.
- * @param openai - The OpenAI client instance.
+ * @param ai - Client for model calls.
  * @param interject - True if this is a spontaneous interjection rather than a direct reply.
  * @param contextKey - Guild ID, or user ID for a DM.
  * @param threadId - Thread the message belongs to.
@@ -506,7 +506,7 @@ async function doReply(
 async function replyInThread(
   message: Message,
   client: Client,
-  openai: OpenAI,
+  ai: AiClient,
   interject: boolean,
   contextKey: string,
   threadId: string,
@@ -586,7 +586,7 @@ async function replyInThread(
   const { text, mathBuffers, failed } = await generateReply(
     conversation.messages,
     message.id,
-    openai,
+    ai,
     userId,
     {
       botName,
@@ -668,7 +668,7 @@ async function replyInThread(
     return;
   }
   // An error message is shown to the user but is not the bot's turn: recording it would
-  // feed "I couldn't reach OpenAI" back to the model as something it said
+  // feed a "couldn't reach" notice back to the model as something it said
   if (failed) return;
 
   // Map every sent chunk to the thread; history keeps one assistant entry with the full
@@ -752,9 +752,9 @@ async function rememberExchange(
  * catch-up, which adds their new replies as examples.
  * @param message - A message from the clone.
  * @param client - Logged-in client, for the catch-up.
- * @param openai - Client for the catch-up's embeddings.
+ * @param ai - Client for the catch-up's embeddings.
  */
-function learnFromClone(message: Message, client: Client, openai: OpenAI): void {
+function learnFromClone(message: Message, client: Client, ai: AiClient): void {
   const text = resolveMentions(
     message.content.replace(new RegExp(`<@!?${client.user!.id}>`, "g"), "").trim(),
     mentionNamesOf(message),
@@ -770,24 +770,24 @@ function learnFromClone(message: Message, client: Client, openai: OpenAI): void 
     });
   }
   if (getBotMode() === "persona" && message.guild) {
-    followCloneMessage(message, client, openai, cloneUserId, personaExamplesFile);
+    followCloneMessage(message, client, ai, cloneUserId, personaExamplesFile);
   }
 }
 
 /**
  * Creates and returns the `messageCreate` event handler.
- * @param openai - The OpenAI client instance.
+ * @param ai - Client for model calls.
  * @param client - The Discord client instance.
  * @returns A function to handle `messageCreate` events.
  */
 export function handleNewMessage(
-  openai: OpenAI,
+  ai: AiClient,
   client: Client,
 ): (message: Message) => Promise<void> {
   return async (message: Message): Promise<void> => {
     const chanId = message.channel.id;
     notePeople(peopleSeenIn(message));
-    if (message.author.id === cloneUserId) learnFromClone(message, client, openai);
+    if (message.author.id === cloneUserId) learnFromClone(message, client, ai);
     // Bot messages (this bot's own replies included) reset the interjection counter, then
     // stop here before any reply logic.
     if (message.author.bot) {
@@ -805,7 +805,7 @@ export function handleNewMessage(
     // DM: always reply
     if (!message.guild) {
       try {
-        await trackReply(doReply(message, client, openai, false));
+        await trackReply(doReply(message, client, ai, false));
       } catch (err) {
         logger.error("[messageController] Error in DM reply workflow:", err);
         await message.reply("⚠️ Sorry, I hit a snag generating that reply.");
@@ -826,7 +826,7 @@ export function handleNewMessage(
       clearTimeout(interjectionTimers.get(key));
       interjectionTimers.delete(key);
       try {
-        await trackReply(doReply(message, client, openai, false));
+        await trackReply(doReply(message, client, ai, false));
       } catch (err) {
         logger.error("[messageController] Error in reply workflow:", err);
         await message.reply("⚠️ Sorry, I hit a snag generating that reply.");
@@ -848,7 +848,7 @@ export function handleNewMessage(
       interjectionTimers.delete(key);
       if (!isBotReady()) return;
       try {
-        await trackReply(doReply(message, client, openai, true));
+        await trackReply(doReply(message, client, ai, true));
       } catch (err) {
         logger.error("[messageController] Error in interjection reply:", err);
       }

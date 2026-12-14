@@ -1,8 +1,9 @@
-# Discord ChatGPT Bot
+# Discord AI Bot
 
-A lightweight Discord bot using Discord.js and OpenAI’s ChatGPT. Features thread-aware memory,
-persona/fine-tuned modes, cooldowns, emoji replacement, LaTeX rendering, image-and-file inputs, and
-rotating logs.
+A lightweight Discord bot using Discord.js that runs on any AI model: OpenAI, Claude, Gemini,
+Mistral, Grok, DeepSeek, OpenRouter, a local model through Ollama, or any OpenAI-compatible server.
+Features thread-aware memory, persona/fine-tuned modes, cooldowns, emoji replacement, LaTeX
+rendering, image-and-file inputs, and rotating logs.
 
 ---
 
@@ -25,8 +26,8 @@ src/
 1. **Clone & install**
 
    ```bash
-   git clone https://github.com/wobkobi/discord-chatgpt-bot.git
-   cd discord-chatgpt-bot
+   git clone https://github.com/wobkobi/discord-ai-bot.git
+   cd discord-ai-bot
    npm install
    ```
 
@@ -83,6 +84,35 @@ math rendering (`\[ … \]` → attached images), image/file support, and more.
 
 ## 🛠️ Configuration
 
+- **AI model**: `AI_MODEL` is `provider:model`, and defaults to `openai:gpt-6-luna`. Set the
+  provider's own key in `.env`:
+
+  | Provider         | Example `AI_MODEL`                       | Needs                                                     |
+  | ---------------- | ---------------------------------------- | --------------------------------------------------------- |
+  | OpenAI           | `openai:gpt-6-luna`                      | `OPENAI_API_KEY`                                          |
+  | Anthropic        | `anthropic:claude-sonnet-5-5`            | `ANTHROPIC_API_KEY`                                       |
+  | Google Gemini    | `google:gemini-2.5-flash`                | `GOOGLE_GENERATIVE_AI_API_KEY`                            |
+  | Mistral          | `mistral:mistral-large-latest`           | `MISTRAL_API_KEY`                                         |
+  | xAI              | `xai:grok-4`                             | `XAI_API_KEY`                                             |
+  | DeepSeek         | `deepseek:deepseek-chat`                 | `DEEPSEEK_API_KEY`                                        |
+  | Groq             | `groq:llama-3.3-70b-versatile`           | `GROQ_API_KEY`                                            |
+  | OpenRouter       | `openrouter:anthropic/claude-sonnet-5-5` | `OPENROUTER_API_KEY`                                      |
+  | Amazon Bedrock   | `bedrock:<model id>`                     | the usual `AWS_*` credentials                             |
+  | Azure OpenAI     | `azure:<deployment>`                     | `AZURE_API_KEY`, `AZURE_RESOURCE_NAME`                    |
+  | Together AI      | `togetherai:<model>`                     | `TOGETHER_API_KEY`                                        |
+  | Cohere           | `cohere:command-a-03-2025`               | `COHERE_API_KEY`                                          |
+  | Fireworks        | `fireworks:<model>`                      | `FIREWORKS_API_KEY`                                       |
+  | Perplexity       | `perplexity:sonar`                       | `PERPLEXITY_API_KEY`                                      |
+  | Cerebras         | `cerebras:<model>`                       | `CEREBRAS_API_KEY`                                        |
+  | Ollama (local)   | `ollama:llama3.3`                        | `OLLAMA_BASE_URL` if not `localhost:11434`                |
+  | Any other server | `custom:<model>`                         | `CUSTOM_AI_BASE_URL`, `CUSTOM_AI_API_KEY` if it needs one |
+
+  `custom` covers anything that speaks the OpenAI Chat Completions API: LM Studio, vLLM, llama.cpp,
+  LiteLLM and so on. The model name is everything after the first colon, so tags like
+  `ollama:llama3.3:70b` work. Text-only models need `AI_SUPPORTS_VISION=false`, so images and files
+  are dropped before the request. Error notices name the provider ("I'm out of Anthropic credit").
+  The bot checks at startup that the provider is known and its key is set.
+
 - **Bot mode**: `BOT_MODE` picks exactly one of three modes (case-insensitive; unset means `plain`,
   any other value stops the bot at startup):
   - `finetune` - replies come from `FINE_TUNED_MODEL_NAME`. The system prompt opens with the line
@@ -90,16 +120,19 @@ math rendering (`\[ … \]` → attached images), image/file support, and more.
     `FINE_TUNE_NAME` (set it to the display name used in training; the bot's own name is used with a
     warning otherwise), followed by short input and formatting notes only. Images are dropped unless
     `FINE_TUNED_SUPPORTS_VISION=true`. If the fine-tuned model no longer exists, the reply falls
-    back to `OPENAI_MODEL` in `persona` mode when the persona file has a `baseDescription`,
-    otherwise in `plain` mode.
-  - `persona` - `OPENAI_MODEL` (default `gpt-6-luna`) with the persona file's `baseDescription` (and
-    `caricature`, if set). On every reply it also gets about 16 real exchanges by the cloned person
-    from the example bank, mostly the ones closest to the current conversation, plus their recent
-    messages as style samples. The example bank is required: without it the bot stops at startup.
-    The prompt also gets rates measured over the bank's replies (typical length, and how often they
-    use a comma, a question, an emoji or a laugh), since the model otherwise writes longer, wordier
-    replies than the person does. See [Building a persona](#-building-a-persona).
-  - `plain` - `OPENAI_MODEL` with neither.
+    back to `AI_MODEL` in `persona` mode when the persona file has a `baseDescription`, otherwise in
+    `plain` mode.
+  - `persona` - `AI_MODEL` with the persona file's `baseDescription` (and `caricature`, if set). On
+    every reply it also gets about 16 real exchanges by the cloned person from the example bank,
+    mostly the ones closest to the current conversation, plus their recent messages as style
+    samples. The example bank is required: without it the bot stops at startup. The prompt also gets
+    rates measured over the bank's replies (typical length, and how often they use a comma, a
+    question, an emoji or a laugh), since the model otherwise writes longer, wordier replies than
+    the person does. See [Building a persona](#-building-a-persona).
+  - `plain` - `AI_MODEL` with neither.
+
+  Fine-tunes run on OpenAI only, so `FINE_TUNED_MODEL_NAME` is a bare `ft:...` id.
+
 - **Locale**: `BOT_LOCALE` (a tag such as `en-NZ`) tells the model to write that region's spelling
   and to use its currency and time zone, in persona and plain modes. It names the region instead of
   listing local slang, since a word list makes the model drop those words into every reply; in
@@ -170,13 +203,19 @@ A persona is built from a person's real Discord messages.
 
    Exchanges only hold messages the person answered, so the builder also walks every channel for
    insults aimed at them while they were in the chat (a reply to them, an @, or the next line after
-   theirs), and notes what they did in the next 5 minutes, saying nothing included. `gpt-6-luna`
-   labels each one (hit back, brushed off, hurt, backed down, ignored, or not really an insult), and
-   the shares go into the draft as `insultReactions` and into the description. The drafting model
-   also gets how often they use a slur (and which) and how often they tell people to sleep or take
-   care, so the description states both.
+   theirs), and notes what they did in the next 5 minutes, saying nothing included. `AI_MODEL` (or
+   `openai:gpt-6-luna` when unset) labels each one (hit back, brushed off, hurt, backed down,
+   ignored, or not really an insult), and the shares go into the draft as `insultReactions` and into
+   the description. The drafting model also gets how often they use a slur (and which) and how often
+   they tell people to sleep or take care, so the description states both.
 
-   It needs `OPENAI_API_KEY` in `.env`. Embedding a few thousand exchanges costs a few cents.
+   The description is drafted by `--model`, else `AI_MODEL`, else `openai:gpt-6.1-terra`. The
+   exchanges are embedded with `EMBEDDING_MODEL` (default `openai:text-embedding-3-small`, cut to
+   `EMBEDDING_DIMENSIONS`, default 512). Claude has no embedding models, so a Claude bot still needs
+   an embedding provider, such as `ollama:nomic-embed-text` locally or `google:` or `mistral:`. The
+   bank records which model built it and the bot embeds its queries with the same one, so changing
+   `EMBEDDING_MODEL` needs a rebuild. Embedding a few thousand exchanges with OpenAI costs a few
+   cents.
 
 3. Review and edit `persona.draft.json`, then save it as `persona.json`. Copy both files into the
    bot's `data/` folder and set `BOT_MODE=persona`.
@@ -227,18 +266,19 @@ persona phrases it overuses, assistant tells, names the person never uses, phras
 thread, and how often a blind judge model takes the bot's reply for the real one. A `!` marks a
 miss. Each person's replies and threads are saved to `fine tuning/audit/<round>/<person>.json`.
 `--persona-name` picks the persona file in each folder (`persona.draft.json` by default), or an
-absolute path to one file. A full run on 14 people costs about 20 cents with gpt-6-luna.
+absolute path to one file. The bot's replies use `AI_MODEL`; the judge is `--judge` (default
+`openai:gpt-6-luna`). A full run on 14 people costs about 20 cents with gpt-6-luna.
 
 ---
 
 ## 🐳 Docker / TrueNAS
 
-Every push to `main` builds an image and publishes it to `ghcr.io/wobkobi/discord-chatgpt-bot`,
-tagged `latest`, the `package.json` version and the commit SHA. The `Build:` line in the boot log
-names the commit the running image came from.
+Every push to `main` builds an image and publishes it to `ghcr.io/wobkobi/discord-ai-bot`, tagged
+`latest`, the `package.json` version and the commit SHA. The `Build:` line in the boot log names the
+commit the running image came from.
 
 ```powershell
-docker run --env-file .env -v ${PWD}/data:/app/data -v ${PWD}/logs:/app/logs ghcr.io/wobkobi/discord-chatgpt-bot:latest
+docker run --env-file .env -v ${PWD}/data:/app/data -v ${PWD}/logs:/app/logs ghcr.io/wobkobi/discord-ai-bot:latest
 ```
 
 - `/app/data` holds memory, conversations, guild config and `persona.json`; `/app/logs` holds the

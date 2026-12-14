@@ -44,3 +44,15 @@ export function getBotMode(): BotMode {
   if (cached?.raw !== raw) cached = { raw, mode: resolveBotMode() };
   return cached.mode;
 }
+
+/**
+ * Whether the reply model can take images and files. A fine-tune has vision only when
+ * FINE_TUNED_SUPPORTS_VISION says so; any other model has it unless AI_SUPPORTS_VISION is
+ * "false", for text-only local models. Without vision, images would only fail the request.
+ * @returns True when images and files may be sent.
+ */
+export function modelHasVision(): boolean {
+  return getBotMode() === "finetune"
+    ? getOptional("FINE_TUNED_SUPPORTS_VISION") === "true"
+    : getOptional("AI_SUPPORTS_VISION").trim().toLowerCase() !== "false";
+}

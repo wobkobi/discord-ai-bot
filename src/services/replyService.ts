@@ -1,9 +1,17 @@
 // src/services/replyService.ts
-// Assembles the AI prompt from conversation history and multimodal blocks, invokes OpenAI
-// for chat completion, renders LaTeX maths to PNG buffers, and returns the cleaned reply
-// text alongside any generated maths images.
+// Assembles the AI prompt from conversation history and multimodal blocks, asks the
+// configured model for a completion, renders LaTeX maths to PNG buffers, and returns the
+// cleaned reply text alongside any generated maths images.
 
-import { getBotMode } from "@/config/botMode";
+import { getBotMode, modelHasVision } from "@/config/botMode";
+import {
+  modelTraits,
+  type AiClient,
+  type ChatResult,
+  type PromptMessage,
+} from "@/services/ai/client";
+import { toApiFailure, type ApiFailure } from "@/services/ai/failure";
+import { providerLabel } from "@/services/ai/providers";
 import {
   cloneDisplayName,
   cloneNameUses,
@@ -20,16 +28,16 @@ import { pickExamples, requireExampleBank } from "@/services/exampleBank";
 import {
   closeTruncatedReply,
   flattenForMemory,
-  type HistoryMessage,
   renderMemory,
   replaceGifUrls,
   sanitiseInput,
   stripTag,
   userLabel,
+  type HistoryMessage,
 } from "@/services/promptFormat";
 import { ensureCloneMemoryLoaded } from "@/store/cloneMemory";
 import { userMemory } from "@/store/userMemory";
-import { Block, ChatCompletionBlockMessage } from "@/types/block";
+import { Block } from "@/types/block";
 import { ChatMessage } from "@/types/chat";
 import { applyDiscordMarkdownFormatting } from "@/utils/discordHelpers";
 import { getOptional, getRequired } from "@/utils/env";
@@ -43,8 +51,6 @@ import {
 } from "@/utils/gifResolver";
 import { renderMathToPng } from "@/utils/latexRenderer";
 import logger from "@/utils/logger";
-import OpenAI from "openai";
-import { ChatCompletionMessageParam } from "openai/resources/chat";
 
 const MAX_MEMORY_ENTRIES = parseInt(getOptional("MAX_MEMORY_ENTRIES") || "50", 10);
 
@@ -56,7 +62,7 @@ const MAX_MEMORY_ENTRIES = parseInt(getOptional("MAX_MEMORY_ENTRIES") || "50", 1
 const MAX_GIF_ATTEMPTS = 3;
 
 /** One entry of the request's messages array, text-only or multimodal. */
-type RequestMessage = ChatCompletionMessageParam | ChatCompletionBlockMessage;
+type RequestMessage = PromptMessage;
 
 /** Thread turns kept when a too-long request is retried, besides the current one. */
 const RECOVERY_KEEP_TURNS = 4;
@@ -66,7 +72,7 @@ const DROPPED_MEDIA_NOTE = "[attachment that could not be loaded]";
 
 /**
  * Copy a request with every image and file part replaced by a text note, for retrying after
- * OpenAI rejected an attachment or the body was too large.
+ * the provider rejected an attachment or the body was too large.
  * @param messages - The request messages.
  * @returns The copy, or null when there was no image or file to drop.
  */
@@ -74,12 +80,12 @@ function withoutMedia(messages: readonly RequestMessage[]): RequestMessage[] | n
   let dropped = false;
   const out = messages.map((message) => {
     if (!Array.isArray(message.content)) return message;
-    const content = (message.content as Block[]).map((block): Block => {
+    const content = message.content.map((block): Block => {
       if (block.type === "text") return block;
       dropped = true;
       return { type: "text", text: DROPPED_MEDIA_NOTE };
     });
-    return { ...message, content } as RequestMessage;
+    return { ...message, content };
   });
   return dropped ? out : null;
 }
@@ -118,15 +124,16 @@ const REACTION_PROMPT =
 /** Cap on sticker names listed in the prompt. A level 3 guild holds 60, so this only guards. */
 const MAX_STICKER_ROSTER = 60;
 
-/** Error codes OpenAI uses when the account cannot pay for the request. */
+/** Error codes providers use when the account cannot pay for the request. */
 const BILLING_ERROR_CODES = new Set([
   "insufficient_quota",
   "billing_hard_limit_reached",
   "billing_not_active",
   "account_deactivated",
+  "payment_required",
 ]);
 
-/** Node/undici socket codes seen when the request never reaches OpenAI. */
+/** Node/undici socket codes seen when the request never reaches the provider. */
 const NETWORK_ERROR_CODES = new Set([
   "ECONNRESET",
   "ECONNREFUSED",
@@ -143,68 +150,43 @@ const EMPTY_RESPONSE = "Empty AI response";
 /** Shown when the failure matches none of the recognised cases. */
 const GENERIC_FAILURE_TEXT = "⚠️ Sorry, I couldn't complete that request right now.";
 
-/** Fields worth reading off a failed request, flattened from the several error shapes. */
-interface ApiFailure {
-  status: number;
-  code: string;
-  type: string;
-  message: string;
-}
-
 /**
- * Flatten a thrown value into the fields used to classify it.
- *
- * The shape is read directly rather than narrowed with `instanceof APIError`, which fails
- * whenever a second copy of the SDK is resolved anywhere in the tree. `cause.code` is
- * picked up as a fallback because undici socket failures carry their code there.
- * @param err - Value thrown by the OpenAI client.
- * @returns Status, code, type and message, zeroed or blank where absent.
- */
-export function toApiFailure(err: unknown): ApiFailure {
-  if (typeof err !== "object" || err === null) {
-    return { status: 0, code: "", type: "", message: String(err) };
-  }
-  const { status, code, type, message, cause } = err as Record<string, unknown>;
-  const causeCode =
-    typeof cause === "object" && cause !== null ? (cause as { code?: unknown }).code : undefined;
-  return {
-    status: typeof status === "number" ? status : 0,
-    code: typeof code === "string" ? code : typeof causeCode === "string" ? causeCode : "",
-    type: typeof type === "string" ? type : "",
-    message: typeof message === "string" ? message : "",
-  };
-}
-
-/**
- * Failures worth explaining to the user, tested in order - the first match wins.
- *
- * Billing sits above rate limiting because a spent balance and an ordinary throttle both
- * arrive as 429 and are told apart only by the code or the wording. Network faults sit
- * near the bottom because they are identified by a missing status rather than a code, so
- * anything carrying a real HTTP status should have been claimed already.
+ * Failures worth explaining to the user, tested in order - the first match wins. The tests
+ * cover OpenAI-style codes, Anthropic error types, Gemini status names and the AI SDK's own
+ * error names. `text` takes the provider's name, so a Claude bot says it is out of
+ * Anthropic credit.
  */
 export const KNOWN_FAILURES: ReadonlyArray<{
   reason: string;
   test: (failure: ApiFailure) => boolean;
-  text: string;
+  text: (provider: string) => string;
 }> = [
   {
     reason: "empty completion",
     test: (f) => f.message === EMPTY_RESPONSE,
-    text: "⚠️ OpenAI kept coming back empty on that one.",
+    text: (p) => `⚠️ ${p} kept coming back empty on that one.`,
   },
+  // Billing sits above rate limiting: a spent balance and an ordinary throttle both arrive as
+  // 429 and are told apart only by the code or the wording
   {
     reason: "out of credit",
     test: (f) =>
+      f.status === 402 ||
       BILLING_ERROR_CODES.has(f.code) ||
       BILLING_ERROR_CODES.has(f.type) ||
-      /insufficient[_ ]quota|exceeded your current quota|billing/i.test(f.message),
-    text: "⚠️ I'm out of OpenAI credit - fill my belly with more money then i might reply again.",
+      /insufficient[_ ]quota|exceeded your current quota|credit balance|billing/i.test(f.message),
+    text: (p) =>
+      `⚠️ I'm out of ${p} credit - fill my belly with more money then i might reply again.`,
   },
   {
     reason: "rejected API key",
-    test: (f) => f.status === 401 || f.code === "invalid_api_key",
-    text: "⚠️ My OpenAI key got rejected - it needs replacing before I can reply.",
+    test: (f) =>
+      f.status === 401 ||
+      f.code === "invalid_api_key" ||
+      f.type === "authentication_error" ||
+      f.type === "AI_LoadAPIKeyError" ||
+      /api key not valid|invalid api key|incorrect api key/i.test(f.message),
+    text: (p) => `⚠️ My ${p} key got rejected - it needs replacing before I can reply.`,
   },
   {
     reason: "model or region not permitted",
@@ -212,24 +194,36 @@ export const KNOWN_FAILURES: ReadonlyArray<{
       f.status === 403 ||
       f.status === 404 ||
       f.code === "model_not_found" ||
-      f.code === "unsupported_country_region_territory",
-    text: "⚠️ My OpenAI account isn't allowed to use that model.",
+      f.code === "unsupported_country_region_territory" ||
+      f.code === "PERMISSION_DENIED" ||
+      f.code === "NOT_FOUND" ||
+      f.type === "not_found_error" ||
+      f.type === "permission_error" ||
+      f.type === "AI_NoSuchModelError",
+    text: (p) => `⚠️ My ${p} account isn't allowed to use that model.`,
   },
   {
     reason: "context too long",
     test: (f) =>
       f.code === "context_length_exceeded" ||
       f.code === "string_above_max_length" ||
-      /maximum context length/i.test(f.message),
-    text: "⚠️ This thread got too long for me to process - start a fresh one and I'll be fine.",
+      /maximum context length|context window|prompt is too long|exceeds the maximum number of tokens/i.test(
+        f.message,
+      ),
+    text: () =>
+      "⚠️ This thread got too long for me to process - start a fresh one and I'll be fine.",
   },
   {
     // 413 is the HTTP body limit, usually hit by several large inlined images. OpenAI also
     // words a request over the tokens-per-minute limit as "Request too large" on a 429;
     // retrying that cannot succeed either, so it is claimed here before rate limiting.
     reason: "request too large",
-    test: (f) => f.status === 413 || /request (?:entity )?too large/i.test(f.message),
-    text: "⚠️ That was too much for me to take in at once - try fewer or smaller attachments, or start a fresh thread.",
+    test: (f) =>
+      f.status === 413 ||
+      f.type === "request_too_large" ||
+      /request (?:entity )?too large/i.test(f.message),
+    text: () =>
+      "⚠️ That was too much for me to take in at once - try fewer or smaller attachments, or start a fresh thread.",
   },
   {
     reason: "content policy",
@@ -237,33 +231,53 @@ export const KNOWN_FAILURES: ReadonlyArray<{
       f.code === "content_policy_violation" ||
       f.code === "content_filter" ||
       /content[_ ]policy|safety system/i.test(f.message),
-    text: "⚠️ OpenAI blocked that one on content policy - try wording it differently.",
+    text: (p) => `⚠️ ${p} blocked that one on content policy - try wording it differently.`,
   },
   {
+    // A model without vision or PDF input is refused by the SDK before any request is made,
+    // and an image the SDK must fetch itself (for providers that take no URLs) can fail to
+    // download
     reason: "unreadable attachment",
     test: (f) =>
       f.code === "invalid_image_url" ||
       f.code === "image_parse_error" ||
       f.code === "invalid_base64_image" ||
-      /invalid image|unsupported image|could not process image/i.test(f.message),
-    text: "⚠️ I couldn't read one of those attachments - try re-uploading it.",
+      f.type === "AI_UnsupportedFunctionalityError" ||
+      f.type === "AI_DownloadError" ||
+      /invalid image|unsupported image|could not process image|does not support (?:image|file|pdf)|unsupported (?:mime|media|file) type/i.test(
+        f.message,
+      ),
+    text: () => "⚠️ I couldn't read one of those attachments - try re-uploading it.",
   },
   {
     reason: "rate limited",
-    test: (f) => f.status === 429 || f.code === "rate_limit_exceeded",
-    text: "⚠️ OpenAI is rate limiting me - give it a moment and ask again.",
+    test: (f) =>
+      f.status === 429 ||
+      f.code === "rate_limit_exceeded" ||
+      f.code === "RESOURCE_EXHAUSTED" ||
+      f.type === "rate_limit_error",
+    text: (p) => `⚠️ ${p} is rate limiting me - give it a moment and ask again.`,
   },
+  // Network faults are known by a missing status rather than a code, so they sit below
+  // everything that carries a real HTTP status
   {
     reason: "network fault",
     test: (f) =>
       NETWORK_ERROR_CODES.has(f.code) ||
-      (f.status === 0 && /connection error|timed out|timeout|fetch failed|socket/i.test(f.message)),
-    text: "⚠️ I couldn't reach OpenAI - the connection dropped. Try again in a bit.",
+      (f.status === 0 &&
+        /connection error|cannot connect|timed out|timeout|fetch failed|socket/i.test(f.message)),
+    text: (p) => `⚠️ I couldn't reach ${p} - the connection dropped. Try again in a bit.`,
   },
   {
-    reason: "OpenAI server error",
-    test: (f) => f.status >= 500 || f.code === "server_error" || /overloaded/i.test(f.message),
-    text: "⚠️ OpenAI is having problems on their end - try again shortly.",
+    reason: "provider server error",
+    test: (f) =>
+      f.status >= 500 ||
+      f.code === "server_error" ||
+      f.code === "UNAVAILABLE" ||
+      f.type === "overloaded_error" ||
+      f.type === "api_error" ||
+      /overloaded/i.test(f.message),
+    text: (p) => `⚠️ ${p} is having problems on their end - try again shortly.`,
   },
 ];
 
@@ -316,23 +330,21 @@ function extractFormulas(reply: string): { text: string; formulas: string[] } {
   return { text: text.trim(), formulas };
 }
 
-/** Model used for persona and plain replies, and as the fallback, when OPENAI_MODEL is unset. */
-export const DEFAULT_MODEL = "gpt-6-luna";
+/** Model used for persona and plain replies, and as the fallback, when AI_MODEL is unset. */
+export const DEFAULT_MODEL = "openai:gpt-6-luna";
 
 /**
- * Reasoning models (o-series, gpt-5, gpt-6) reject the sampling parameters and spend part of
- * the completion budget on hidden reasoning. A fine-tuned model id starts with `ft:` followed
- * by its base model, so the prefix is skipped.
+ * The model replies come from: AI_MODEL, or in fine-tune mode the OpenAI fine-tune.
+ * @returns The model string, and the base model the fine-tune falls back to.
  */
-const REASONING_MODEL_RE = /^(?:ft:)?(?:o\d|gpt-[56])/i;
-
-/**
- * Models that accept `reasoning_effort: "none"`, fine-tunes included. Their default is
- * "medium", which makes a chat reply slower and dearer for no gain, so every request turns
- * reasoning off: a reply cut off at "none" was long, not over-thought, so the expanded retry
- * keeps it off too. o-series and gpt-5 have no "none" and get "low" on the retry instead.
- */
-const NO_REASONING_MODEL_RE = /^(?:ft:)?gpt-6/i;
+export function replyModels(): { model: string; baseModel: string } {
+  const baseModel = getOptional("AI_MODEL", DEFAULT_MODEL);
+  if (getBotMode() !== "finetune") return { model: baseModel, baseModel };
+  // Fine-tunes live on OpenAI, so the name is a bare ft: id; a provider prefix written anyway
+  // is dropped rather than doubled into a model that 404s on every reply
+  const fineTune = getRequired("FINE_TUNED_MODEL_NAME").replace(/^openai:/i, "");
+  return { model: `openai:${fineTune}`, baseModel };
+}
 
 /**
  * Completion cap for ordinary chat models. The prompt asks for under 1800 characters, which
@@ -341,8 +353,8 @@ const NO_REASONING_MODEL_RE = /^(?:ft:)?gpt-6/i;
 const MAX_COMPLETION_TOKENS = 800;
 
 /**
- * Completion cap for reasoning models. Their hidden reasoning counts against the cap, and
- * at a chat-sized cap it can use the whole budget and return empty content.
+ * Completion cap for models that may reason. Their hidden reasoning counts against the cap,
+ * and at a chat-sized cap it can use the whole budget and return empty content.
  */
 const REASONING_MAX_COMPLETION_TOKENS = 4096;
 
@@ -568,7 +580,7 @@ export function exampleQuery(
  * when a missing fine-tune forces the base model.
  * @param convoHistory - Map of message IDs to ChatMessage for the current thread.
  * @param currentId - Discord message ID of the latest user message.
- * @param openai - Initialised OpenAI client instance.
+ * @param ai - Client for the completion and the persona example query.
  * @param userId - Discord user ID, used for memory selection and as the OpenAI user tag.
  * @param options - Bot name, memory scope, channel history, inputs, emotes and interjection flag.
  * @returns Promise resolving to the reply text, any maths images, and whether the completion
@@ -577,7 +589,7 @@ export function exampleQuery(
 export async function generateReply(
   convoHistory: Map<string, ChatMessage>,
   currentId: string,
-  openai: OpenAI,
+  ai: AiClient,
   userId: string,
   options: ReplyOptions,
 ): Promise<GeneratedReply> {
@@ -603,10 +615,8 @@ export async function generateReply(
   }
 
   const mode = getBotMode();
-  const useFT = mode === "finetune";
-  const ftVision = getOptional("FINE_TUNED_SUPPORTS_VISION") === "true";
-  const baseModel = getOptional("OPENAI_MODEL", DEFAULT_MODEL);
-  const modelName = useFT ? getRequired("FINE_TUNED_MODEL_NAME") : baseModel;
+  const { model: modelName, baseModel } = replyModels();
+  const noVision = !modelHasVision();
 
   // Style samples come from the clone user's memory, which is cached only once they speak.
   // Fine-tune mode loads it too, for a fallback to persona mode.
@@ -615,9 +625,9 @@ export async function generateReply(
   const currentTurn = convoHistory.get(currentId);
   const userName = currentTurn ? speakerOf(currentTurn) : "the user";
 
-  const messages: Array<ChatCompletionMessageParam | ChatCompletionBlockMessage> = [];
+  const messages: RequestMessage[] = [];
 
-  // Static first: identical on every call, so OpenAI can prompt-cache it as the prefix
+  // Static first: identical on every call, so providers can prompt-cache it as the prefix
   // Loaded first: the static message measures the bank for its length line
   if (mode === "persona") requireExampleBank(personaExamplesFile);
   messages.push({ role: "system", content: getSystemPrompt(options.botName, mode) });
@@ -702,11 +712,7 @@ export async function generateReply(
       }),
       ...history.filter((m) => m.authorId === cloneUserId).map((m) => m.content),
     ];
-    const examples = formatExampleBlock(
-      await pickExamples(openai, bank, query),
-      cloneName,
-      cloneSaid,
-    );
+    const examples = formatExampleBlock(await pickExamples(ai, bank, query), cloneName, cloneSaid);
     const voice = [examples, getStyleSamples(options.botName, options.scope, shown)]
       .filter(Boolean)
       .join("\n\n");
@@ -747,15 +753,14 @@ export async function generateReply(
 
   let turnsStart = messages.length;
   for (const { role, content } of chain.turns) {
-    messages.push({ role, content } as ChatCompletionMessageParam);
+    messages.push({ role, content });
   }
 
-  // Current turn: multimodal for the base model, text-only for fine-tuned models which may
-  // lack vision. The speaker label goes first even with no text, so an image-only message
-  // is still attributed.
+  // Current turn: multimodal unless the model has no vision. The speaker label goes first
+  // even with no text, so an image-only message is still attributed.
   const currentContent: Block[] = [
     { type: "text" as const, text: currentText ? `${userName}: ${currentText}` : `${userName}:` },
-    ...(useFT && !ftVision ? blocks.filter((b) => b.type === "text") : blocks),
+    ...(noVision ? blocks.filter((b) => b.type === "text") : blocks),
     ...genericUrls.map((url) => ({ type: "text" as const, text: `[link] ${url}` })),
   ];
   messages.push({ role: "user", content: currentContent });
@@ -765,26 +770,22 @@ export async function generateReply(
   );
 
   // Single completion call, parameterised by model so the fallback can retry explicitly.
-  // max_completion_tokens replaces the deprecated max_tokens, which reasoning models reject.
-  // An expanded request doubles the token cap, and for a reasoning model also asks for low
-  // effort, so less of the budget goes on hidden thinking before any text is written.
-  // gpt-6 models always get "none" (see NO_REASONING_MODEL_RE).
+  // An expanded request doubles the token cap and uses the model's retry effort (see
+  // modelTraits), so less of the budget goes on hidden thinking before any text is written.
   const requestCompletion = (
     model: string,
     requestMessages: RequestMessage[],
     expanded: boolean,
-  ): Promise<OpenAI.Chat.Completions.ChatCompletion> => {
-    const reasoning = REASONING_MODEL_RE.test(model);
-    const cap = reasoning ? REASONING_MAX_COMPLETION_TOKENS : MAX_COMPLETION_TOKENS;
-    let effort: OpenAI.ReasoningEffort | undefined;
-    if (NO_REASONING_MODEL_RE.test(model)) effort = "none";
-    else if (reasoning && expanded) effort = "low";
-    return openai.chat.completions.create({
+  ): Promise<ChatResult> => {
+    const traits = modelTraits(model);
+    const cap = traits.reasoning ? REASONING_MAX_COMPLETION_TOKENS : MAX_COMPLETION_TOKENS;
+    const effort = expanded ? traits.retryEffort : traits.defaultEffort;
+    return ai.complete({
       model,
       messages: requestMessages,
-      ...(reasoning ? {} : { temperature: 0.8 }),
-      ...(effort ? { reasoning_effort: effort } : {}),
-      max_completion_tokens: expanded ? cap * 2 : cap,
+      maxTokens: expanded ? cap * 2 : cap,
+      ...(traits.temperature ? { temperature: 0.8 } : {}),
+      ...(effort ? { effort } : {}),
       user: userId,
     });
   };
@@ -796,20 +797,17 @@ export async function generateReply(
 
   // Recoveries tried before a failure reaches the user, each at most once per reply. A
   // degraded request stays degraded for any GIF re-roll, since the same input would fail
-  // the same way. The SDK has already retried transient faults (see openaiClient).
+  // the same way. The SDK has already retried transient faults (see ai/client).
   let requestMessages: RequestMessage[] = messages;
   let retriedEmpty = false;
   let droppedMedia = false;
   let shortened = false;
   let expanded = false;
-  const completeWithRecovery = async (): Promise<{
-    res: OpenAI.Chat.Completions.ChatCompletion;
-    text: string;
-  }> => {
+  const completeWithRecovery = async (): Promise<{ res: ChatResult; text: string }> => {
     // A cut-off reply kept while the bigger-budget retry runs, in case that retry fails
-    let truncated: { res: OpenAI.Chat.Completions.ChatCompletion; text: string } | undefined;
+    let truncated: { res: ChatResult; text: string } | undefined;
     for (;;) {
-      let res: OpenAI.Chat.Completions.ChatCompletion;
+      let res: ChatResult;
       try {
         res = await requestCompletion(activeModel, requestMessages, expanded);
       } catch (err: unknown) {
@@ -840,10 +838,14 @@ export async function generateReply(
           continue;
         }
         const reason = KNOWN_FAILURES.find((entry) => entry.test(failure))?.reason;
-        // An image OpenAI cannot fetch or parse, or several large ones over the body limit:
-        // the text alone still makes a reply
+        // An image the provider cannot fetch or parse, a model with no vision, or several
+        // large ones over the body limit: the text alone still makes a reply. A text-only
+        // model often rejects an image with a 400 in its own words, so an unrecognised 400
+        // on a request with media gets the same retry.
         if (
-          (reason === "unreadable attachment" || reason === "request too large") &&
+          (reason === "unreadable attachment" ||
+            reason === "request too large" ||
+            (reason === undefined && failure.status === 400)) &&
           !droppedMedia
         ) {
           droppedMedia = true;
@@ -868,32 +870,31 @@ export async function generateReply(
         }
         throw err;
       }
-      const choice = res.choices[0];
-      const text = choice?.message.content?.trim() || "";
+      const text = res.text.trim();
       // A reply cut off at the cap, or a reasoning model that spent the whole cap thinking,
       // gets one retry with a bigger budget. If that is cut off too, the text is sent as it
       // stands (the caller closes it off) or, with none, the empty-reply notice is shown.
-      if (choice?.finish_reason === "length" && !expanded) {
+      if (res.finish === "length" && !expanded) {
         expanded = true;
         if (text) truncated = { res, text };
         logger.warn(
-          `[replyService] Reply hit the token cap (${res.usage?.completion_tokens ?? "?"} tokens) - retrying with a larger budget`,
+          `[replyService] Reply hit the token cap (${res.usage.output ?? "?"} tokens) - retrying with a larger budget`,
         );
         continue;
       }
+      // A refusal comes back as text with a content-filter finish; it is the model's real
+      // answer, so any text is sent
       if (text) return { res, text };
-      // Only a plain "stop" with no text is a glitch worth asking again. A refusal is the
-      // model's real answer, and a filtered reply would be filtered again
-      const refusal = choice?.message.refusal?.trim();
-      if (refusal) return { res, text: refusal };
-      if (choice?.finish_reason === "content_filter") {
+      // Only a plain "stop" with no text is a glitch worth asking again; a filtered reply
+      // would be filtered again
+      if (res.finish === "content-filter") {
         throw Object.assign(new Error("Completion stopped by the content filter"), {
           code: "content_filter",
         });
       }
-      if (retriedEmpty || choice?.finish_reason === "length") throw new Error(EMPTY_RESPONSE);
+      if (retriedEmpty || res.finish === "length") throw new Error(EMPTY_RESPONSE);
       retriedEmpty = true;
-      logger.warn("[replyService] OpenAI returned an empty reply - asking again");
+      logger.warn("[replyService] The model returned an empty reply - asking again");
     }
   };
 
@@ -911,26 +912,27 @@ export async function generateReply(
     try {
       const { res, text } = await completeWithRecovery();
       contentText = text;
-      if (res.choices[0]?.finish_reason === "length") {
+      if (res.finish === "length") {
         logger.warn(
-          `[replyService] Reply hit the completion cap (${res.usage?.completion_tokens ?? "?"} tokens) - sending it truncated`,
+          `[replyService] Reply hit the completion cap (${res.usage.output ?? "?"} tokens) - sending it truncated`,
         );
         contentText = closeTruncatedReply(contentText);
       }
 
       logger.info(
-        `📝 Prompt tokens: ${res.usage?.prompt_tokens ?? "?"}, completion tokens: ${res.usage?.completion_tokens ?? "?"}`,
+        `📝 Prompt tokens: ${res.usage.input ?? "?"}, completion tokens: ${res.usage.output ?? "?"}`,
       );
     } catch (err: unknown) {
       const failure = toApiFailure(err);
       const known = KNOWN_FAILURES.find((entry) => entry.test(failure));
       // Winston's printf drops splat args, so the fields have to be in the message itself
       logger.error(
-        `[replyService] OpenAI call failed (${known?.reason ?? "unclassified"}): status=${failure.status || "-"} code=${failure.code || "-"} type=${failure.type || "-"} message=${failure.message}`,
+        `[replyService] ${activeModel} call failed (${known?.reason ?? "unclassified"}): status=${failure.status || "-"} code=${failure.code || "-"} type=${failure.type || "-"} message=${failure.message}`,
       );
       // An unrecognised failure is the only one whose stack is worth the log noise
       if (!known && err instanceof Error && err.stack) logger.error(err.stack);
-      return { text: known?.text ?? GENERIC_FAILURE_TEXT, mathBuffers: [], failed: true };
+      const text = known ? known.text(providerLabel(activeModel)) : GENERIC_FAILURE_TEXT;
+      return { text, mathBuffers: [], failed: true };
     }
 
     const { text: proseText, formulas } = extractFormulas(contentText);

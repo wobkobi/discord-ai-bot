@@ -4,14 +4,15 @@
 // plus a few random ones, so the model sees how the person actually answers that kind of
 // message.
 
+import { normalise, type AiClient } from "@/services/ai/client";
 import type { ExampleBankFile, ExampleExchange } from "@/types/exampleBank";
 import logger from "@/utils/logger";
 import { readFileSync } from "fs";
-import type OpenAI from "openai";
 
 /** A loaded bank, with every vector packed into one row-major matrix. */
 export interface ExampleBank {
   file: string;
+  /** Model string ("provider:model") the vectors came from; see {@link embeddingSpec}. */
   embeddingModel: string;
   dimensions: number;
   name: string;
@@ -38,6 +39,17 @@ export const DEFAULT_EXAMPLE_COUNTS: Readonly<ExampleCounts> = Object.freeze({
 const QUERY_EMBED_TIMEOUT_MS = 3000;
 
 /**
+ * The model string for a bank's `embeddingModel`. Banks built before any provider could be
+ * chosen name a bare OpenAI model ("text-embedding-3-small"), so a name with no provider
+ * prefix is read as OpenAI's and those banks keep working without a rebuild.
+ * @param stored - The bank's embeddingModel field.
+ * @returns A "provider:model" string.
+ */
+export function embeddingSpec(stored: string): string {
+  return stored.includes(":") ? stored : `openai:${stored}`;
+}
+
+/**
  * Scale a vector to unit length and pack it as base64 little-endian Float32, the on-disk form.
  * Unit length lets similarity be a plain dot product.
  * @param vec - Raw embedding.
@@ -49,24 +61,11 @@ export function encodeVector(vec: ArrayLike<number>): string {
 }
 
 /**
- * Scale a vector to unit length in place. A zero vector is left as is.
- * @param vec - Vector to scale.
- * @returns The same array.
- */
-function normalise(vec: Float32Array): Float32Array {
-  let sum = 0;
-  for (const v of vec) sum += v * v;
-  const norm = Math.sqrt(sum);
-  if (norm > 0) for (let i = 0; i < vec.length; i++) vec[i] = vec[i]! / norm;
-  return vec;
-}
-
-/**
  * Check the parsed file and pack its vectors. Every vector must decode to exactly
  * `dimensions` floats, or similarity scores would read across row boundaries, and every
  * reply and context line must be text, so a bad entry fails at startup rather than on the
  * reply that happens to pick it. Half an emoji (a lone surrogate, from banks cut mid-emoji)
- * becomes U+FFFD, since the OpenAI API rejects the whole request over one.
+ * becomes U+FFFD, since provider APIs reject the whole request over one.
  * @param raw - Parsed JSON.
  * @param file - Path named in errors.
  * @returns The bank.
@@ -120,7 +119,7 @@ export function parseExampleBank(raw: unknown, file: string): ExampleBank {
   });
   return {
     file,
-    embeddingModel: data.embeddingModel,
+    embeddingModel: embeddingSpec(data.embeddingModel),
     dimensions: dims,
     name: typeof data.name === "string" ? data.name : "",
     examples,
@@ -254,25 +253,32 @@ export function selectExamples(
 /**
  * Embed the query and pick examples. Any embedding failure (timeout, outage, rate limit) falls
  * back to random picks: a reply never fails because retrieval did.
- * @param openai - Client for the embeddings call.
+ * @param ai - Client for the embeddings call.
  * @param bank - The bank; its model and dimensions are used for the query too.
  * @param queryText - Recent conversation, flattened.
  * @returns The chosen exchanges.
  */
 export async function pickExamples(
-  openai: OpenAI,
+  ai: AiClient,
   bank: ExampleBank,
   queryText: string,
 ): Promise<ExampleExchange[]> {
   let query: Float32Array | null = null;
   if (queryText.trim()) {
     try {
-      const res = await openai.embeddings.create(
-        { model: bank.embeddingModel, input: queryText, dimensions: bank.dimensions },
-        { timeout: QUERY_EMBED_TIMEOUT_MS, maxRetries: 0 },
-      );
-      const vec = res.data[0]?.embedding;
-      if (vec) query = normalise(Float32Array.from(vec));
+      const [vec] = await ai.embed({
+        model: bank.embeddingModel,
+        texts: [queryText],
+        dimensions: bank.dimensions,
+        timeoutMs: QUERY_EMBED_TIMEOUT_MS,
+        maxRetries: 0,
+      });
+      // A vector of another length would score against the wrong columns
+      if (vec?.length === bank.dimensions) query = vec;
+      else
+        logger.warn(
+          `[exampleBank] Query vector has ${vec?.length} dimensions, bank has ${bank.dimensions}; using random examples`,
+        );
     } catch (err) {
       logger.warn("[exampleBank] Query embedding failed; using random examples:", err);
     }

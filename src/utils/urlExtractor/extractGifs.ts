@@ -1,5 +1,5 @@
 // src/utils/urlExtractor/extractGifs.ts
-// Fetches and embeds GIFs from Giphy and Klipy links into ChatGPT Blocks.
+// Fetches and embeds GIFs from Giphy and Klipy links into prompt Blocks.
 
 import { Block } from "@/types/block";
 import { stripQuery } from "@/utils/discordHelpers";

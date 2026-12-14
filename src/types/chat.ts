@@ -5,7 +5,7 @@ export type ChatRole = "user" | "assistant";
 export interface ChatMessage {
   id: string;
   role: ChatRole;
-  /** OpenAI-safe username (letters, digits, _ and -), kept valid for the API `name` field. */
+  /** API-safe username (letters, digits, _ and -), kept valid for the API `name` field. */
   name: string;
   /** Human-readable speaker label for the prompt; absent on threads saved before it existed. */
   displayName?: string;

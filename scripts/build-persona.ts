@@ -8,9 +8,14 @@
 //
 //   npx tsx scripts/build-persona.ts --export <folder> --user <id|name> --out <folder>
 //     [--describe | --describe-only] [--notes "<caricature notes>"] [--name <display name>] [--max 3000]
-//     [--model <chat model>]
+//     [--model <provider:model>]
+//
+// Chat calls use --model, else AI_MODEL, as provider:model (see .env.example); embeddings use
+// EMBEDDING_MODEL and EMBEDDING_DIMENSIONS, and the bank records the model and vector length.
 
 import { botLocale } from "@/config/locale";
+import { type AiClient, createAiClient, modelTraits } from "@/services/ai/client";
+import { checkModelConfig } from "@/services/ai/providers";
 import { encodeVector } from "@/services/exampleBank";
 import type { BankSource, ExampleBankFile } from "@/types/exampleBank";
 import { INSULT_REACTIONS, type InsultReaction, type InsultReactions } from "@/types/persona";
@@ -27,7 +32,7 @@ import {
   typingStats,
   type TypingStats,
 } from "@/utils/dceExchanges";
-import { getOptional, getRequired } from "@/utils/env";
+import { getOptional } from "@/utils/env";
 import { edgeStats } from "./lib/edgeStats";
 import {
   type InsultIncident,
@@ -44,13 +49,17 @@ import {
 } from "./lib/phraseStats";
 
 import { createReadStream, mkdirSync, readdirSync, writeFileSync } from "fs";
-import OpenAI from "openai";
 import path from "path";
 import { parseArgs } from "util";
 
-const EMBEDDING_MODEL = "text-embedding-3-small";
-/** 512 of the model's 1536 dimensions: a third of the file size for little loss in ranking. */
-const EMBEDDING_DIMENSIONS = 512;
+/** Embedding model when EMBEDDING_MODEL is unset; the bank records which one it used. */
+const DEFAULT_EMBEDDING_MODEL = "openai:text-embedding-3-small";
+/**
+ * Vector length asked for when EMBEDDING_DIMENSIONS is unset: 512 of text-embedding-3-small's
+ * 1536, a third of the file size for little loss in ranking. Only models that can shorten
+ * their vectors honour it; the bank records the length that came back.
+ */
+const DEFAULT_EMBEDDING_DIMENSIONS = 512;
 /** Inputs per embeddings request; far under the API's 2048-input and 300k-token caps. */
 const EMBED_BATCH = 256;
 /**
@@ -67,9 +76,15 @@ const SUBSTANTIVE_REPLY_CHARS = 25;
 const QUOTE_MIN_USES = 3;
 /** Most pushback exchanges shown when drafting: enough to show a pattern, not every argument. */
 const DESCRIBE_PUSHBACK = 40;
-const DEFAULT_DRAFT_MODEL = "gpt-6.1-terra";
-/** Labels each insult's reaction: a short judgement, so the cheap model does it. */
-const LABEL_MODEL = "gpt-6-luna";
+/** Drafts the description when neither --model nor AI_MODEL is given. */
+const DEFAULT_DRAFT_MODEL = "openai:gpt-6.1-terra";
+/**
+ * Labels each insult's reaction: a short judgement, so AI_MODEL (the bot's own chat model) or
+ * else OpenAI's cheap model does it.
+ */
+const LABEL_MODEL = getOptional("AI_MODEL", "openai:gpt-6-luna");
+/** Per-try timeout for the script's model calls. */
+const SCRIPT_TIMEOUT_MS = 10 * 60 * 1000;
 /** Insults per labelling request. */
 const LABEL_BATCH = 40;
 /** Fewest labelled death wishes before they get rates of their own. */
@@ -145,25 +160,34 @@ function* phraseMessages(exports: readonly DceExport[]): Generator<PhraseMessage
 
 /**
  * Embed every exchange in batches, logging progress.
- * @param openai - Client.
+ * @param ai - Client.
+ * @param model - Embedding model string.
+ * @param requested - Vector length to ask for, where the model can shorten its vectors.
  * @param texts - Text per exchange.
- * @returns base64 vectors in input order.
+ * @returns base64 vectors in input order, and their length.
+ * @throws {Error} If the vectors do not all have one length, which no bank can hold.
  */
-async function embedAll(openai: OpenAI, texts: string[]): Promise<string[]> {
-  const out: string[] = [];
+async function embedAll(
+  ai: AiClient,
+  model: string,
+  requested: number,
+  texts: string[],
+): Promise<{ vectors: string[]; dimensions: number }> {
+  const vectors: string[] = [];
+  let dimensions = 0;
   for (let start = 0; start < texts.length; start += EMBED_BATCH) {
     const batch = texts.slice(start, start + EMBED_BATCH);
-    const res = await openai.embeddings.create({
-      model: EMBEDDING_MODEL,
-      input: batch,
-      dimensions: EMBEDDING_DIMENSIONS,
-    });
-    // The API returns one entry per input with its index; order by it rather than trusting position
-    const sorted = [...res.data].sort((a, b) => a.index - b.index);
-    out.push(...sorted.map((d) => encodeVector(d.embedding)));
+    const embedded = await ai.embed({ model, texts: batch, dimensions: requested });
+    for (const vec of embedded) {
+      dimensions ||= vec.length;
+      if (vec.length !== dimensions) {
+        throw new Error(`${model} returned vectors of ${dimensions} and ${vec.length} dimensions`);
+      }
+      vectors.push(encodeVector(vec));
+    }
     console.log(`  embedded ${Math.min(start + EMBED_BATCH, texts.length)}/${texts.length}`);
   }
-  return out;
+  return { vectors, dimensions };
 }
 
 /**
@@ -224,13 +248,13 @@ function incidentText(incident: InsultIncident, name: string): string {
 /**
  * Label how the person reacted to each insult. The finder works on words, so a "cunt" aimed
  * at a client or a friendly "shut up" also turns up; the model marks those null.
- * @param openai - Client.
+ * @param ai - Client.
  * @param name - The person's username.
  * @param incidents - The insults found.
  * @returns One label per incident, null where it wasn't really an insult at them.
  */
 async function labelIncidents(
-  openai: OpenAI,
+  ai: AiClient,
   name: string,
   incidents: readonly InsultIncident[],
 ): Promise<Array<InsultReaction | null>> {
@@ -249,28 +273,29 @@ async function labelIncidents(
     // left unlabelled rather than misaligning the rest
     let got: unknown[] = [];
     for (let attempt = 1; attempt <= 2 && got.length !== batch.length; attempt++) {
-      const res = await openai.chat.completions.create({
+      const res = await ai.complete({
         model: LABEL_MODEL,
         messages: [
           { role: "system", content: system },
           { role: "user", content: user },
         ],
-        response_format: { type: "json_object" },
-        reasoning_effort: "low",
-        max_completion_tokens: 4000,
+        json: true,
+        effort: "low",
+        maxTokens: 4000,
       });
-      const choice = res.choices[0];
       let parsed: unknown;
       try {
-        parsed = JSON.parse(choice?.message.content ?? "null");
+        parsed = JSON.parse(res.text || "null");
       } catch {
         parsed = null;
       }
       const list = (parsed as { labels?: unknown } | null)?.labels;
       got = Array.isArray(list) ? list : [];
       if (got.length !== batch.length) {
+        // A refusal comes back as text with a content-filter finish, so the text says why
+        const said = res.finish === "content-filter" ? `, refused: ${res.text.slice(0, 200)}` : "";
         console.warn(
-          `Labelling batch ${i / LABEL_BATCH + 1} (attempt ${attempt}): got ${got.length} labels for ${batch.length} items, finish ${choice?.finish_reason ?? "none"}${choice?.message.refusal ? `, refused: ${choice.message.refusal}` : ""}`,
+          `Labelling batch ${i / LABEL_BATCH + 1} (attempt ${attempt}): got ${got.length} labels for ${batch.length} items, finish ${res.finish}${said}`,
         );
       }
     }
@@ -323,7 +348,8 @@ function shareText(share: number): string {
  * Ask the chat model for a persona description and a caricature. The evidence covers what a
  * sample can't show: habits they never have, and how they take an insult, since the bot's
  * model otherwise falls back on laughing along, apologising and conceding.
- * @param openai - Client.
+ * @param ai - Client.
+ * @param model - Chat model string.
  * @param name - The person's display name.
  * @param exchanges - Their exchanges.
  * @param evidence - Measured habits, repeated phrases and pushback exchanges.
@@ -332,7 +358,8 @@ function shareText(share: number): string {
  * @returns The drafted fields.
  */
 async function draftDescription(
-  openai: OpenAI,
+  ai: AiClient,
+  model: string,
   name: string,
   exchanges: TimedExchange[],
   evidence: DraftEvidence,
@@ -341,7 +368,6 @@ async function draftDescription(
 ): Promise<{ baseDescription: string; caricature?: string }> {
   const { stats, phrases, pushback, reactions, insults } = evidence;
   const edge = edgeStats(exchanges.map((ex) => ex.reply));
-  const model = args.model ?? getOptional("OPENAI_MODEL", DEFAULT_DRAFT_MODEL);
   const substantive = exchanges.filter(
     (ex) => ex.context.length && ex.reply.length >= SUBSTANTIVE_REPLY_CHARS,
   );
@@ -407,21 +433,24 @@ async function draftDescription(
     .join("\n\n");
 
   console.log(`Drafting the description with ${model}...`);
-  const reasoning = /^(?:o\d|gpt-[56])/i.test(model);
-  const res = await openai.chat.completions.create({
+  const res = await ai.complete({
     model,
     messages: [
       { role: "system", content: system },
       { role: "user", content: user },
     ],
-    response_format: { type: "json_object" },
-    ...(reasoning ? { reasoning_effort: "medium" as const } : { temperature: 0.8 }),
-    max_completion_tokens: 8000,
+    json: true,
+    ...(modelTraits(model).reasoning ? { effort: "medium" as const } : { temperature: 0.8 }),
+    maxTokens: 8000,
   });
-  const parsed = JSON.parse(res.choices[0]?.message.content ?? "{}") as {
-    baseDescription?: string;
-    caricature?: string;
-  };
+  let parsed: { baseDescription?: string; caricature?: string };
+  try {
+    parsed = JSON.parse(res.text || "{}") as typeof parsed;
+  } catch {
+    throw new Error(
+      `${model} did not return JSON (finish ${res.finish}); it began: ${res.text.slice(0, 300)}`,
+    );
+  }
   if (!parsed.baseDescription) throw new Error("The model returned no baseDescription");
   return { baseDescription: parsed.baseDescription, caricature: parsed.caricature };
 }
@@ -459,27 +488,37 @@ function bankSources(exports: DceExport[]): BankSource[] {
 
 /**
  * Embed every exchange and write persona-examples.json.
- * @param openai - Client.
+ * @param ai - Client.
  * @param name - Name the clone's replies are labelled with, in the bank and its embeddings.
  * @param exchanges - The exchanges.
  * @param outDir - Folder to write into.
  * @param sources - Each exported channel and its newest message, where the bot resumes reading.
  */
 async function writeBank(
-  openai: OpenAI,
+  ai: AiClient,
   name: string,
   exchanges: TimedExchange[],
   outDir: string,
   sources: BankSource[],
 ): Promise<void> {
-  const vectors = await embedAll(
-    openai,
+  const embeddingModel = getOptional("EMBEDDING_MODEL", DEFAULT_EMBEDDING_MODEL);
+  const requested = Number(
+    getOptional("EMBEDDING_DIMENSIONS", String(DEFAULT_EMBEDDING_DIMENSIONS)),
+  );
+  if (!Number.isInteger(requested) || requested < 1) {
+    throw new Error("EMBEDDING_DIMENSIONS must be a positive whole number");
+  }
+  console.log(`Embedding with ${embeddingModel}...`);
+  const { vectors, dimensions } = await embedAll(
+    ai,
+    embeddingModel,
+    requested,
     exchanges.map((ex) => exchangeText(ex, name)),
   );
   const bank: ExampleBankFile = {
     version: 1,
-    embeddingModel: EMBEDDING_MODEL,
-    dimensions: EMBEDDING_DIMENSIONS,
+    embeddingModel,
+    dimensions,
     builtAt: new Date().toISOString(),
     name,
     sources,
@@ -493,7 +532,7 @@ async function writeBank(
 void (async () => {
   if (!args.export || !args.user || !args.out) {
     console.error(
-      "Usage: npx tsx scripts/build-persona.ts --export <folder> --user <id|name> --out <folder> [--describe | --describe-only] [--notes <text>] [--name <name>] [--max 3000] [--model <model>]",
+      "Usage: npx tsx scripts/build-persona.ts --export <folder> --user <id|name> --out <folder> [--describe | --describe-only] [--notes <text>] [--name <name>] [--max 3000] [--model <provider:model>]",
     );
     process.exit(1);
   }
@@ -524,13 +563,29 @@ void (async () => {
   for (const ex of sample(exchanges, 5)) console.log(`\n${exchangeText(ex, name)}`);
   console.log("");
 
-  const openai = new OpenAI({ apiKey: getRequired("OPENAI_API_KEY") });
+  const describeOnly = args["describe-only"];
+  const describing = args.describe || describeOnly;
+  const draftModel = args.model ?? getOptional("AI_MODEL", DEFAULT_DRAFT_MODEL);
+  // Fail on a missing key or unknown provider before any paid call
+  if (!describeOnly) {
+    checkModelConfig(
+      getOptional("EMBEDDING_MODEL", DEFAULT_EMBEDDING_MODEL),
+      "EMBEDDING_MODEL",
+      "embed",
+    );
+  }
+  if (describing) {
+    checkModelConfig(LABEL_MODEL, "AI_MODEL");
+    checkModelConfig(draftModel, args.model ? "--model" : "AI_MODEL");
+  }
+  // Drafting is one long JSON answer that only arrives when it is finished, which can take
+  // minutes, so the bot's one-minute per-try timeout would abort it and pay for each retry
+  const ai = createAiClient({ timeoutMs: SCRIPT_TIMEOUT_MS });
   mkdirSync(args.out, { recursive: true });
 
-  const describeOnly = args["describe-only"];
-  if (!describeOnly) await writeBank(openai, name, exchanges, args.out, bankSources(exports));
+  if (!describeOnly) await writeBank(ai, name, exchanges, args.out, bankSources(exports));
 
-  if (args.describe || describeOnly) {
+  if (describing) {
     const phrases = repeatedPhrases(() => phraseMessages(exports), target.id);
     console.log(
       `Repeated phrases: ${phrases
@@ -544,7 +599,7 @@ void (async () => {
     // Every insult aimed at them, unanswered ones too, which exchanges never hold
     const incidents = exports.flatMap((e) => insultIncidents(e, target.id));
     console.log(`Insults aimed at ${name}: ${incidents.length}; labelling with ${LABEL_MODEL}...`);
-    const labels = await labelIncidents(openai, target.name, incidents);
+    const labels = await labelIncidents(ai, target.name, incidents);
     const reactions = measureReactions(incidents, labels);
     if (reactions) console.log(`Reactions ${sharesText(reactions)}`);
     if (reactions?.kys) console.log(`kys ${sharesText(reactions.kys)}`);
@@ -560,7 +615,8 @@ void (async () => {
       ),
     ).sort((a, b) => a.incident.at - b.incident.at);
     const drafted = await draftDescription(
-      openai,
+      ai,
+      draftModel,
       name,
       exchanges,
       {

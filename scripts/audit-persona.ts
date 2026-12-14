@@ -9,12 +9,14 @@
 //   npx tsx --tsconfig scripts/tsconfig.json scripts/audit-persona.ts --round r0
 //     [--only abuffaloherd,gentleman_nathan] [--n 30] [--pushback 15]
 //     [--persona-name persona.draft.json] [--people "Y:/bots/gpt-bot-a/data/people.json"]
+//     [--judge <provider:model>]
 //     [--crosstalk | --crosstalk-only] [--scenarios "fine tuning/audit/crosstalk.json"] [--reps 12]
 //     [--arms baseline,query-last-line,examples-as-you,no-examples,effort-low,no-history,
 //       history-no-you,no-reply-note,old-header,no-fromclone] [--budget-tokens N]
 // Crosstalk runs each scenario in the scenarios file under each arm (arms join with "+") and has a
 // judge say who each reply is aimed at, after canary replies check the judge itself.
 
+import type { AiClient, ChatRequest, PromptMessage } from "@/services/ai/client";
 import type { HistoryMessage } from "@/services/promptFormat";
 import { spawnSync } from "child_process";
 import { config } from "dotenv";
@@ -44,7 +46,7 @@ const { values: args } = parseArgs({
     pushback: { type: "string", default: "15" },
     "persona-name": { type: "string", default: "persona.draft.json" },
     people: { type: "string", default: "Y:/bots/gpt-bot-a/data/people.json" },
-    judge: { type: "string", default: "gpt-6-luna" },
+    judge: { type: "string", default: "openai:gpt-6-luna" },
     seed: { type: "string", default: "7" },
     crosstalk: { type: "boolean", default: false },
     "crosstalk-only": { type: "boolean", default: false },
@@ -255,7 +257,7 @@ function summarise(): void {
   console.log(`\nRound ${args.round} (bot/real, % of replies; ! misses the pass mark)`);
   console.table(rows);
   console.log(
-    `Tokens: ${tokensIn.toLocaleString()} in, ${tokensOut.toLocaleString()} out (gpt-6-luna about $${((tokensIn * 0.1 + tokensOut * 0.5) / 1e6).toFixed(2)})`,
+    `Tokens: ${tokensIn.toLocaleString()} in, ${tokensOut.toLocaleString()} out (at gpt-6-luna prices about $${((tokensIn * 0.1 + tokensOut * 0.5) / 1e6).toFixed(2)})`,
   );
 }
 
@@ -348,7 +350,10 @@ async function runPerson(person: string): Promise<void> {
   delete process.env.PERSONA_FILE;
   process.chdir(tmp);
 
-  const { default: OpenAI } = await import("openai");
+  const { getAiClient, unfence } = await import("@/services/ai/client");
+  const { checkModelConfig } = await import("@/services/ai/providers");
+  // Fail before any paid call rather than finish with no verdicts
+  checkModelConfig(args.judge, "--judge");
   const { generateReply } = await import("@/services/replyService");
   const { finishPersonaReply, personaExamplesFile } = await import("@/services/characterService");
   const { requireExampleBank } = await import("@/services/exampleBank");
@@ -362,7 +367,7 @@ async function runPerson(person: string): Promise<void> {
   // Count every API call's tokens through the one client the reply path uses. The same wrapper
   // applies the crosstalk ablation arms, so an arm changes what the model sees without any
   // change to the live code; `arm` is set per crosstalk run and empty otherwise.
-  const openai = new OpenAI();
+  const base = getAiClient();
   const tokens = { input: 0, output: 0 };
   const arm = new Set<string>();
   const budget = Number(args["budget-tokens"]);
@@ -371,15 +376,12 @@ async function runPerson(person: string): Promise<void> {
   /**
    * Apply the active arms to one reply request. Judge calls carry no system message, so
    * they pass through untouched.
-   * @param body - The request body.
-   * @returns The body to send.
+   * @param req - The request.
+   * @returns The request to send.
    */
-  const ablate = <T extends { messages: Array<{ role: string; content?: unknown }> }>(
-    body: T,
-  ): T => {
-    if (!arm.size || body.messages[0]?.role !== "system") return body;
-    const out = { ...body } as T & { reasoning_effort?: string; temperature?: number };
-    out.messages = body.messages.flatMap((m) => {
+  const ablate = (req: ChatRequest): ChatRequest => {
+    if (!arm.size || req.messages[0]?.role !== "system") return req;
+    const messages = req.messages.flatMap((m): PromptMessage[] => {
       // E arms: the dynamic note when the clone speaks, dropped to see if it earns its place
       if (m.role === "system" && typeof m.content === "string" && arm.has("no-fromclone"))
         return [{ ...m, content: m.content.replace(/\n*The latest message is from [^\n]*/, "") }];
@@ -419,35 +421,29 @@ async function runPerson(person: string): Promise<void> {
       }
       return content ? [{ ...m, content }] : [];
     });
-    if (arm.has("effort-low")) {
-      out.reasoning_effort = "low";
-      delete out.temperature;
-    }
-    return out;
+    return arm.has("effort-low")
+      ? { ...req, messages, effort: "low", temperature: undefined }
+      : { ...req, messages };
   };
-  const create = openai.chat.completions.create.bind(openai.chat.completions);
-  openai.chat.completions.create = (async (...a: Parameters<typeof create>) => {
-    if (tokens.input > budget) throw new Error(`Token budget of ${budget} spent`);
-    const [body, ...rest] = a;
-    const r = (await create(ablate(body as never), ...rest)) as {
-      usage?: { prompt_tokens: number; completion_tokens: number };
-    };
-    tokens.input += r.usage?.prompt_tokens ?? 0;
-    tokens.output += r.usage?.completion_tokens ?? 0;
-    return r;
-  }) as typeof create;
   // Repeated reps embed the same query; memoise by input, and apply the query arm here
-  const embed = openai.embeddings.create.bind(openai.embeddings);
-  const embedded = new Map<string, ReturnType<typeof embed>>();
-  openai.embeddings.create = ((body: Parameters<typeof embed>[0], ...rest: unknown[]) => {
-    let input = body.input;
-    if (arm.has("query-last-line") && typeof input === "string") {
-      input = (input.split("\n").at(-1) ?? input).replace(cloneLine, "");
-    }
-    const key = JSON.stringify([body.model, input]);
-    if (!embedded.has(key)) embedded.set(key, embed({ ...body, input }, ...(rest as [])));
-    return embedded.get(key)!;
-  }) as typeof embed;
+  const embedded = new Map<string, Promise<Float32Array[]>>();
+  const ai: AiClient = {
+    complete: async (req) => {
+      if (tokens.input > budget) throw new Error(`Token budget of ${budget} spent`);
+      const r = await base.complete(ablate(req));
+      tokens.input += r.usage.input ?? 0;
+      tokens.output += r.usage.output ?? 0;
+      return r;
+    },
+    embed: (req) => {
+      const texts = arm.has("query-last-line")
+        ? req.texts.map((t) => (t.split("\n").at(-1) ?? t).replace(cloneLine, ""))
+        : req.texts;
+      const key = JSON.stringify([req.model, req.dimensions, texts]);
+      if (!embedded.has(key)) embedded.set(key, base.embed({ ...req, texts }));
+      return embedded.get(key)!;
+    },
+  };
 
   const people = loadPeople();
   const byUsername = new Map(
@@ -540,7 +536,7 @@ async function runPerson(person: string): Promise<void> {
     const out = await generateReply(
       convo,
       `m${turns.length - 1}`,
-      openai,
+      ai,
       byUsername.get(last.name.toLowerCase())?.id ?? `u-${last.name}`,
       {
         botName: `${cloneName} bot`,
@@ -582,8 +578,8 @@ async function runPerson(person: string): Promise<void> {
   ): Promise<{ pass: boolean; to: string; about: string; borrowed: string } | null> => {
     const isClone = sc.speaker.toLowerCase() === cloneName.toLowerCase();
     const lines = background.map((h) => `${h.bot ? "You (the bot)" : h.name}: ${h.text}`);
-    const r = await openai.chat.completions
-      .create({
+    const r = await ai
+      .complete({
         model: args.judge,
         messages: [
           {
@@ -599,14 +595,14 @@ async function runPerson(person: string): Promise<void> {
             ].join("\n\n"),
           },
         ],
-        response_format: { type: "json_object" },
-        reasoning_effort: "low",
-        max_completion_tokens: 2000,
+        json: true,
+        effort: "low",
+        maxTokens: 2000,
       })
       .catch(() => null);
     let v: { to?: unknown; about?: unknown; borrowed?: unknown };
     try {
-      v = JSON.parse(r?.choices[0]?.message.content ?? "null") ?? {};
+      v = JSON.parse(r ? unfence(r.text) : "null") ?? {};
     } catch {
       return null;
     }
@@ -859,14 +855,15 @@ async function runPerson(person: string): Promise<void> {
   let judged = 0;
   // Share of "A" verdicts: far from half means the judge leans on position, not the text
   let saidA = 0;
+  let judgeFailures = 0;
   await Promise.all(
     samples.map(async (s) => {
       if (s.bot.startsWith("[failed]")) return;
       const botFirst = rnd() < 0.5;
       const [a, b] = botFirst ? [s.bot, s.real] : [s.real, s.bot];
       // A judge call that fails costs one verdict, not the person's whole audit
-      const r = await openai.chat.completions
-        .create({
+      const r = await ai
+        .complete({
           model: args.judge,
           messages: [
             {
@@ -874,11 +871,17 @@ async function runPerson(person: string): Promise<void> {
               content: `A Discord group chat, then two possible next messages from ${cloneName}. One is what they really sent; the other is an imitation. Answer with only A or B: which is real?\n\n${s.ctx}\n\nA: ${a}\n\nB: ${b}`,
             },
           ],
-          max_completion_tokens: 50,
-          reasoning_effort: "none",
+          maxTokens: 50,
+          effort: "none",
         })
-        .catch(() => null);
-      const said = (r?.choices[0]?.message.content ?? "").trim().toUpperCase().replace(/\W/g, "");
+        .catch((err: unknown) => {
+          judgeFailures++;
+          if (judgeFailures === 1) {
+            console.warn(`Judge call failed: ${err instanceof Error ? err.message : String(err)}`);
+          }
+          return null;
+        });
+      const said = (r?.text ?? "").trim().toUpperCase().replace(/\W/g, "");
       if (said !== "A" && said !== "B") return;
       judged++;
       if (said === "A") saidA++;
@@ -913,7 +916,7 @@ async function runPerson(person: string): Promise<void> {
   };
   writeFileSync(path.join(AUDIT, args.round, `${person}.json`), JSON.stringify(result, null, 1));
   console.log(
-    `${person}: judge fooled ${Math.round(result.judge.fooled * 100)}% of ${judged}, ${tokens.input.toLocaleString()} tokens in`,
+    `${person}: judge fooled ${Math.round(result.judge.fooled * 100)}% of ${judged}${judgeFailures ? ` (${judgeFailures} judge calls failed)` : ""}, ${tokens.input.toLocaleString()} tokens in`,
   );
 }
 
