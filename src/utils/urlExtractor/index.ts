@@ -1,5 +1,5 @@
 // src/utils/urlExtractor/index.ts
-// Parses and normalises Discord message contents into structured ChatGPT Blocks.
+// Parses and normalises Discord message contents into structured prompt Blocks.
 
 import { modelHasVision } from "@/config/botMode";
 import { Block } from "@/types/block";

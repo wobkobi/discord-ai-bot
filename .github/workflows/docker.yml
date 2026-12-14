@@ -48,9 +48,12 @@ jobs:
           # emulation is slow enough to not be worth it until something needs it.
           platforms: linux/amd64
           tags: |
-            ghcr.io/${{ github.repository_owner }}/discord-chatgpt-bot:latest
-            ghcr.io/${{ github.repository_owner }}/discord-chatgpt-bot:${{ steps.pkg.outputs.version }}
-            ghcr.io/${{ github.repository_owner }}/discord-chatgpt-bot:${{ github.sha }}
+            ghcr.io/${{ github.repository_owner }}/discord-ai-bot:latest
+            ghcr.io/${{ github.repository_owner }}/discord-ai-bot:${{ steps.pkg.outputs.version }}
+            ghcr.io/${{ github.repository_owner }}/discord-ai-bot:${{ github.sha }}
+          # Links the package to this repo, so it shows on the repo page and takes its access
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
           build-args: |
             GIT_SHA=${{ github.sha }}
           cache-from: type=gha

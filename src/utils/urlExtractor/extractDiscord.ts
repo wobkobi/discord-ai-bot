@@ -1,5 +1,5 @@
 // src/utils/urlExtractor/extractDiscord.ts
-// Captures Discord stickers and attachments, converting them into ChatGPT Blocks.
+// Captures Discord stickers and attachments, converting them into prompt Blocks.
 
 import { Block } from "@/types/block";
 import { stripQuery } from "@/utils/discordHelpers";

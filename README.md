@@ -1,4 +1,4 @@
-# Discord ChatGPT Bot
+# Discord AI Bot
 
 A lightweight Discord bot using Discord.js that runs on any AI model: OpenAI, Claude, Gemini,
 Mistral, Grok, DeepSeek, OpenRouter, a local model through Ollama, or any OpenAI-compatible server.
@@ -26,8 +26,8 @@ src/
 1. **Clone & install**
 
    ```bash
-   git clone https://github.com/wobkobi/discord-chatgpt-bot.git
-   cd discord-chatgpt-bot
+   git clone https://github.com/wobkobi/discord-ai-bot.git
+   cd discord-ai-bot
    npm install
    ```
 
@@ -273,12 +273,12 @@ absolute path to one file. The bot's replies use `AI_MODEL`; the judge is `--jud
 
 ## 🐳 Docker / TrueNAS
 
-Every push to `main` builds an image and publishes it to `ghcr.io/wobkobi/discord-chatgpt-bot`,
-tagged `latest`, the `package.json` version and the commit SHA. The `Build:` line in the boot log
-names the commit the running image came from.
+Every push to `main` builds an image and publishes it to `ghcr.io/wobkobi/discord-ai-bot`, tagged
+`latest`, the `package.json` version and the commit SHA. The `Build:` line in the boot log names the
+commit the running image came from.
 
 ```powershell
-docker run --env-file .env -v ${PWD}/data:/app/data -v ${PWD}/logs:/app/logs ghcr.io/wobkobi/discord-chatgpt-bot:latest
+docker run --env-file .env -v ${PWD}/data:/app/data -v ${PWD}/logs:/app/logs ghcr.io/wobkobi/discord-ai-bot:latest
 ```
 
 - `/app/data` holds memory, conversations, guild config and `persona.json`; `/app/logs` holds the
