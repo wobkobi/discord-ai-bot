@@ -133,6 +133,9 @@ server only.
 | `caricature`      | What to turn up (see [The caricature](#the-caricature)); omit for a faithful clone                           |
 | `styleRules`      | `lowercase`, `stripTrailingPeriod`, `stripDashes`, `stripCommas`, `straightQuotes`                           |
 | `insultReactions` | Written by the builder: `hitBack`, `brushOff`, `hurt`, `concede`, `ignore` shares, plus `kys` and `slurBack` |
+| `mediaRates`      | Written by the builder: GIF, sticker, reaction and emote counts with the days each was used                  |
+| `nameAddress`     | Written by the builder: share of replies that call someone by name                                           |
+| `typingStats`     | Written by the builder: lengths, commas, caps and line splits over every reply the person wrote              |
 
 `styleRules` apply outside code. In persona mode `stripCommas` defaults on when under 3% of the
 person's replies have a comma (set it to `false` to turn it off), and curly quotes, line starts and
@@ -164,10 +167,13 @@ description and caricature are cleaned at load with a warning.
    | `--name`          | Display name (optional)                                                  |
    | `--max`           | Most exchanges to keep (default 3000)                                    |
    | `--model`         | Drafting model (default `AI_MODEL`)                                      |
+   | `--label-model`   | Insult labelling model (default `openai:gpt-6-luna`)                     |
+   | `--label-cache`   | Insult label cache (default `insult-labels.json` in `--out`)             |
+   | `--seed`          | Seed for every random sample (default the person's user ID)              |
 
    It writes `persona-examples.json` and `persona.draft.json` (plain quotes and dashes) and prints
-   five sample exchanges. Quotes the person said fewer than 3 times are listed in the draft's
-   `comment`.
+   five sample exchanges. Samples are seeded, so the same export gives the same draft prompt. Quotes
+   the person said fewer than 3 times are listed in the draft's `comment`.
 
    The description is drafted by `--model`, else `AI_MODEL`, else `openai:gpt-6.1-terra`. The
    exchanges are embedded with `EMBEDDING_MODEL`, cut to `EMBEDDING_DIMENSIONS` (default 512).
@@ -183,11 +189,22 @@ they go quiet). It needs Read Message History in those channels.
 
 ### The caricature
 
-Personas are the person turned up to 11. The `caricature` makes their edges come more often and go
-further than in life: hitting back at insults, crudeness, bluntness, hot takes, bits, roasting, and
+Personas are the person turned up to 11. The `caricature` makes their edges go further than in life,
+never more often: hitting back at insults, crudeness, bluntness, hot takes, bits, roasting, and
 slurs they already use. Typing (spelling, length, caps), catchphrases, pet topics and emotes stay at
-their measured rates. Measured `insultReactions` are a floor: the bot hits back more often, and
-throws a slur back at least as often as they did. It never adds slurs they don't use.
+their measured rates. Measured `insultReactions` set the insult rule: the bot hits back a little
+more often than they did (1.5 times their share, at most 15 points more), and when it hits back at a
+slur it throws one back as often as they did, never more. It never adds slurs they don't use. The
+`kys` shares come from few replies, so the builder pulls them towards the person's shares for other
+insults by a weight measured from how much their reactions differ between insulters, and stores the
+raw count.
+
+Each insult is labelled in two passes, three votes each with the items shuffled, and the majority
+kept: first whether the line really insults them (without their answer), then how they reacted. An
+insult they never answered is `ignore` with no call. Labels are cached in `insult-labels.json` by a
+hash of what the model was shown, so a redraft with the same model reuses them; a cache from another
+model or prompt version is started afresh. If any labelling call fails, no draft is written and the
+build exits with an error.
 
 ### People and names
 
@@ -201,7 +218,7 @@ the group, written to this bot). The bot rereads the file on change.
     "username": "sam_99",
     "nickname": "Sammy",
     "names": ["Sam"],
-    "about": "erin's partner; you only ever say Sam"
+    "about": "emma's partner; you only ever say Sam"
   }
 }
 ```
@@ -216,9 +233,46 @@ the person's own names, slang and spelling.
 npx tsx scripts/build-gifs.ts --export "fine tuning/exports/alice" --user alice --out "fine tuning/built/alice"
 ```
 
-Collects the person's Tenor, Klipy, Giphy and fxtwitter GIFs and `.gif`/`.webp` attachments, drops
-dead links and writes `persona-gifs.json`. Copy it beside `persona-examples.json`; for
-`[GIF: keywords]` the bot posts the person's closest match, else searches Giphy. Optional.
+Collects the person's Tenor, Klipy, Giphy and fxtwitter GIFs and `.gif` attachments, drops dead
+links and Discord CDN links (they expire within a day) and writes `persona-gifs.json`. A GIF inside
+a tweet they shared (an x.com, vxtwitter, fixupx or fxtwitter link, or a link-fixer bot's
+`from @Name` repost of one) appears only in the message's embed; it is stored once per GIF as its
+`gif.fxtwitter.com` link, with the person's own words as keywords, else the tweet's text. A tweet's
+photos and videos are skipped. Copy it beside `persona-examples.json`; for `[GIF: keywords]` the bot
+posts the person's closest match, else searches Giphy. Optional.
+
+Each GIF is captioned once by a vision model from three frames and the lines before its newest use
+(text only, names and mentions dropped): what it shows and the situation it answered. The caption
+goes into the GIF's embedding and into the favourites line, so `[GIF: facepalm]` finds a GIF whose
+link says nothing about facepalms. Captions are cached in `gif-captions.json` beside the `--out`
+folder: what a GIF shows once per URL for everyone, the situation it answered per person, so a
+rebuild only captions new GIFs and another person's build only asks the cheap text-only situation
+question. The build prints a cost estimate first and stops captioning at `--max-usd` (default 1);
+`--caption-model` picks the model (default `openai:gpt-6-luna`) and `--skip-captions` builds from
+the cache alone. Klipy GIFs need a valid `KLIPY_API_KEY`; a GIF whose frames can't be fetched is
+left uncaptioned and tried again next run.
+
+`--describe` also measures how often the person sends GIFs, stickers, reactions and custom emotes
+and saves the counts as `mediaRates` in the draft. A GIF inside a shared tweet counts as a GIF and a
+`.webp` attachment as an image. In persona mode the GIF, sticker, reaction and emote lines then say
+"about 1 in N of your replies" and name their usual ones; without it they keep the fixed wording.
+Something counts as a habit only when it was used on at least the square root of the person's active
+days (minimum 2), so a one-night spam doesn't qualify and a steady weekly habit does. It also
+measures how often their replies call someone by name (a name at the start or end of a reply, or set
+off by a comma, counted over replies to someone else) and saves it as `nameAddress`; the bot then
+drops a leading or trailing name of the person it answers once it is over that share.
+
+### Emote and sticker labels
+
+```powershell
+npx tsx --tsconfig scripts/tsconfig.json scripts/build-media-labels.ts --export "fine tuning/exports/alice" --out "fine tuning/built"
+```
+
+Captions every custom emote and sticker used in the export in a few words with a cheap vision model
+(`--model`, default `openai:gpt-6-luna`; `--max-usd`, default 1; `--dry-run` prints the estimate
+only) and writes `media-labels.json`. Re-runs only caption new IDs; an image is marked unavailable
+only on a 404 or 410, and anything else is tried again next run. Copy it beside the persona file or
+into `data/`; the rosters then show `pog2 (frog with open mouth)`. Optional.
 
 ### Auditing a persona
 
@@ -233,7 +287,10 @@ npx tsx --tsconfig scripts/tsconfig.json scripts/audit-persona.ts --round r1 --o
 | ---------------------------------- | ----------------------------------------------------------------- |
 | `--round`                          | Results go to `fine tuning/audit/<round>/<person>.json`           |
 | `--only`                           | Comma-separated people                                            |
-| `--n` / `--pushback`               | Real and insult exchanges per person (default 30 / 15)            |
+| `--n` / `--pushback`               | Ordinary and pushback exchanges per person (default 30 / 15)      |
+| `--insults`                        | Insults drawn from the export for `hitback` (default 60, 0 skips) |
+| `--export`                         | Export folder those come from (default `fine tuning/data`)        |
+| `--label-cache`                    | The builder's `insult-labels.json` (default: the person's folder) |
 | `--persona-name`                   | Persona file per folder (default `persona.draft.json`) or path    |
 | `--people`                         | A `people.json` to use                                            |
 | `--crosstalk` / `--crosstalk-only` | Add (or run only) the crosstalk check                             |
@@ -245,9 +302,17 @@ npx tsx --tsconfig scripts/tsconfig.json scripts/audit-persona.ts --round r1 --o
 | `--judge`                          | Judge model (default `openai:gpt-6-luna`); replies use `AI_MODEL` |
 
 It prints bot vs real rates, backing down, overused phrases, assistant tells, names the person never
-uses and thread drift, plus `known` (a judge sees 8 real lines each from the person and 3 decoy
-friends and picks whose caricature the reply is; pass 70%) and `hitback` (bot hit-back share on the
-insult set vs the persona's `hitBack`; pass when higher). `!` marks a miss.
+uses, thread drift and empty replies. The real side uses the persona's stored `typingStats` when it
+has them. `!` marks a miss. Four columns need a word:
+
+- `lines`: share of replies with a line break, against the measured multi-line share.
+- `named`: share of replies naming the person answered, against the measured name share.
+- `known`: a judge sees real lines from the person and 3 decoy friends, then says who a message
+  sounds most like. The bot's replies and the real replies get the same question; pass when the bot
+  is picked no more than 10 points less often than the real person.
+- `hitback`: the bot answers insults the builder already labelled, and the same labeller judges both
+  the bot's answer and the real one. Pass when the hit-back shares are within 15 points. Only the
+  bot's side costs anything, and the label cache is never written back.
 
 `--crosstalk` checks the bot answers whoever spoke. `fine tuning/audit/crosstalk.json` is
 gitignored:

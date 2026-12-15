@@ -22,10 +22,13 @@ import {
   getStyleSamples,
   getSystemPrompt,
   personaExamplesFile,
+  personaMediaRates,
   recentCloneMessages,
+  serverMediaLabels,
 } from "@/services/characterService";
 import { pickExamples, requireExampleBank } from "@/services/exampleBank";
 import { gifLibraryFor, librarySource } from "@/services/gifLibrary";
+import { emoteRoster, reactionPrompt, stickerRoster } from "@/services/mediaPrompts";
 import {
   closeTruncatedReply,
   flattenForMemory,
@@ -41,7 +44,7 @@ import { ensureCloneMemoryLoaded } from "@/store/cloneMemory";
 import { userMemory } from "@/store/userMemory";
 import { Block } from "@/types/block";
 import { ChatMessage } from "@/types/chat";
-import { applyDiscordMarkdownFormatting } from "@/utils/discordHelpers";
+import { applyDiscordMarkdownFormatting, hasSendable } from "@/utils/discordHelpers";
 import { getOptional, getRequired } from "@/utils/env";
 import { loadUserMemory } from "@/utils/fileUtils";
 import {
@@ -63,8 +66,25 @@ const MAX_MEMORY_ENTRIES = parseInt(getOptional("MAX_MEMORY_ENTRIES") || "50", 1
  */
 const MAX_GIF_ATTEMPTS = 3;
 
+/** Added to the request when a reply came out as nothing that could be sent. */
+const WORDS_ONLY_NOTE =
+  "Your last attempt was only a GIF, sticker or reaction that could not be sent. Answer in words this time: no [GIF: ...], [STICKER: ...] or [REACT: ...].";
+
 /** One entry of the request's messages array, text-only or multimodal. */
 type RequestMessage = PromptMessage;
+
+/**
+ * The log line for one completion's token counts. Cache counts show whether the fixed prefix
+ * is being reused: a write on the first reply after a restart or a quiet spell, reads after.
+ * @param usage - Token counts from the completion.
+ * @returns The line, with the cache counts in brackets when the provider reported any.
+ */
+export function tokenLogLine(usage: ChatResult["usage"]): string {
+  const { cacheRead, cacheWrite } = usage;
+  const cached =
+    cacheRead || cacheWrite ? ` (${cacheRead ?? 0} cached, ${cacheWrite ?? 0} cache write)` : "";
+  return `📝 Prompt tokens: ${usage.input ?? "?"}${cached}, completion tokens: ${usage.output ?? "?"}`;
+}
 
 /** Thread turns kept when a too-long request is retried, besides the current one. */
 const RECOVERY_KEEP_TURNS = 4;
@@ -118,10 +138,6 @@ function shortenRequest(
  * roster ships on every request, so the tail is dropped rather than paid for each time.
  */
 const MAX_EMOTE_ROSTER = 200;
-
-/** How the model reacts to the message it is answering, the way a person would. */
-const REACTION_PROMPT =
-  "To react to the latest message, write [REACT: x] on its own line at the end, where x is one emoji character (not a :shortcode:) or one :name: from this server's emote list. It is removed and added as a reaction. At most one per reply; most replies need none.";
 
 /** Cap on sticker names listed in the prompt. A level 3 guild holds 60, so this only guards. */
 const MAX_STICKER_ROSTER = 60;
@@ -417,7 +433,8 @@ const MAX_NICKNAMES = 30;
  * written by members, so the block is user content and the closing tag is stripped.
  * With `usesOf` (persona mode) each line also says which forms the clone really writes, since
  * offered every name the bot picks ones the person never uses; the full list stays so names
- * others say are still recognised. A hand-written `about` note follows the names.
+ * others say are still recognised. A hand-written `about` note follows the names. How to use
+ * the names is a rule in the system prompt, as instructions inside a quoted block are ignored.
  * @param nicknames - Each person's username and other names.
  * @param usesOf - Counts the clone's real replies using each form, most used first.
  * @returns The block, or null when there is nothing to list.
@@ -433,20 +450,16 @@ export function formatNicknames(
       if (n.nickname && n.nickname !== n.username) parts.push(`is shown as "${clean(n.nickname)}"`);
       if (n.called?.length) parts.push(`is called ${n.called.map(clean).join(" or ")}`);
       const own = usesOf && ownNameForms(n, usesOf);
-      if (own) parts.push(own);
       const about = n.about ? clean(n.about) : "";
-      if (!parts.length && !about) return "";
-      const line = `- ${userLabel(n.username)}${parts.length ? ` ${parts.join(" and ")}` : ""}`;
-      return about ? `${line}; ${about}` : line;
+      if (!parts.length && !own && !about) return "";
+      const names = `- ${userLabel(n.username)}${parts.length ? ` ${parts.join(" and ")}` : ""}`;
+      return [names, own, about].filter(Boolean).join("; ");
     })
     .filter(Boolean)
     .slice(0, MAX_NICKNAMES);
   if (!lines.length) return null;
-  const how = usesOf
-    ? "When you name someone, use only the forms you write for them below, and most replies name nobody."
-    : "When you name someone, use their nickname, a short form of it, their name, or whatever the chat calls them, the way friends do, rather than the raw username.";
   return (
-    `<nicknames>\nWhat the server shows for people here (nicknames can be set by the person or by friends and change often) and what friends call them. ${how}\n` +
+    "<nicknames>\nWhat the server shows for people here (nicknames can be set by the person or by friends and change often) and what friends call them.\n" +
     lines.join("\n") +
     "\n</nicknames>"
   );
@@ -458,7 +471,7 @@ export function formatNicknames(
  * to judge, and the line is left out.
  * @param n - The person.
  * @param usesOf - Counts the clone's real replies using each form.
- * @returns Text such as "you usually @ them, otherwise call them Harrison, never Harry", or null.
+ * @returns Text such as "if you name them at all: \@tom_w, else Thomas; never Tommy", or null.
  */
 function ownNameForms(
   n: Nickname,
@@ -474,13 +487,10 @@ function ownNameForms(
   const used = counts.filter((c) => c.uses / total >= 0.05).map((c) => c.form);
   const never = names.filter((name) => !used.includes(name));
   const clean = (name: string): string => stripTag(name, "nicknames");
-  const say = (form: string): string =>
-    form.startsWith("@") ? `@ them (${clean(form)})` : `call them ${clean(form)}`;
-  const [first, ...rest] = used;
-  if (!first) return null;
-  const text = [`you usually ${say(first)}`, ...rest.map((f) => `otherwise ${say(f)}`)];
-  if (never.length) text.push(`never ${never.map(clean).join(" or ")}`);
-  return text.join(", ");
+  if (!used.length) return null;
+  // Says which form, never how often: a rate here reads as a push to name people
+  const forms = `if you name them at all: ${used.map(clean).join(", else ")}`;
+  return never.length ? `${forms}; never ${never.map(clean).join(" or ")}` : forms;
 }
 
 /**
@@ -652,19 +662,30 @@ export async function generateReply(
   if (mode === "persona") requireExampleBank(personaExamplesFile);
   messages.push({ role: "system", content: getSystemPrompt(options.botName, mode) });
 
-  // Fixed text, so it extends the cacheable prefix; resolveReactTag acts on the tag
-  if (options.reactions) messages.push({ role: "system", content: REACTION_PROMPT });
+  // Measured rates apply in persona mode only; labels say what an emote or sticker shows
+  const mediaRates = personaMediaRates();
+  const labels = serverMediaLabels();
+
+  // Fixed per bot and guild, so it extends the cacheable prefix; resolveReactTag acts on the tag
+  if (options.reactions) {
+    messages.push({ role: "system", content: reactionPrompt(mediaRates, emoteNames, labels) });
+  }
 
   // Listed by name only: the model never sees IDs, so it cannot copy a stale one, and
   // replaceEmojiShortcodes resolves the shortcode against the live cache on the way out.
   // The roster differs per guild, so it sits after the static message to keep that cacheable.
   if (emoteNames.length) {
+    // Their usual emotes go first, so a big server's cap never cuts the ones they actually use
+    const usual = new Set(
+      mediaRates?.emotes.map((e) => e.name.replace(/^:|:$/g, "").toLowerCase()),
+    );
+    const ordered = [
+      ...emoteNames.filter((n) => usual.has(n.toLowerCase())),
+      ...emoteNames.filter((n) => !usual.has(n.toLowerCase())),
+    ];
     messages.push({
       role: "system",
-      content:
-        "Custom emotes on this server (write them as :name:):\n" +
-        emoteNames.slice(0, MAX_EMOTE_ROSTER).join(", ") +
-        "\nOnly these exist. Never invent a name or write a numeric ID; anything else is removed. Most replies need none; never more than one or two.",
+      content: emoteRoster(ordered.slice(0, MAX_EMOTE_ROSTER), mediaRates, labels),
     });
   }
 
@@ -672,18 +693,25 @@ export async function generateReply(
   if (stickerNames.length) {
     messages.push({
       role: "system",
-      content:
-        "Stickers on this server:\n" +
-        stickerNames.slice(0, MAX_STICKER_ROSTER).join(", ") +
-        "\nTo send one, write [STICKER: name] on its own line at the end; it is removed from the text and sent as the sticker. Only these exist. At most one per reply, and most replies should have none.",
+      content: stickerRoster(stickerNames.slice(0, MAX_STICKER_ROSTER), mediaRates, labels),
     });
   }
+
+  // Everything so far is the same for every reply in this server, so the request caches up to here
+  const fixedSystemCount = messages.length;
 
   // Dynamic: changes every call, so last among the system messages
   messages.push({
     role: "system",
     content: getDynamicSystemPrompt({
       interject: options.interject === true,
+      // Without this the model carried on whatever exchange ended the history at the new
+      // sender: in the crosstalk audit a bare "FUCK YOU" from a new person borrowed the last
+      // speaker's topic in about 9 of 12 replies, and 2 of 30 with it
+      newExchange:
+        channelHistory && convoHistory.size <= 1 && options.historyReplyTo === null
+          ? { from: userName, botSpoke: history.some((m) => m.speaker === "You") }
+          : undefined,
       fromClone:
         mode === "persona" && cloneUserId && currentTurn?.userId === cloneUserId
           ? userName
@@ -755,14 +783,12 @@ export async function generateReply(
   );
   if (nicknameBlock) messages.push({ role: "user", content: nicknameBlock });
 
-  // Channel history is only useful as orientation on a fresh thread. Without the closing
-  // note the model carried on whatever exchange ended the history at the new sender: in the
-  // crosstalk audit a bare "FUCK YOU" from a new person borrowed the last speaker's topic in
-  // about 9 of 12 replies, and 2 of 30 with the note.
+  // Channel history is only useful as orientation on a fresh thread. The line a reply points
+  // at is a fact about the chat and stays in the block; what to do with a message that
+  // replies to nothing is an instruction, so it goes in the dynamic system message.
   if (channelHistory && convoHistory.size <= 1) {
     let replyNote = "";
-    if (options.historyReplyTo === null)
-      replyNote = `\nThe message you answer next replies to none of these: it starts a new exchange with ${userName}, so answer only what they say.${history.some((m) => m.speaker === "You") ? " Your own lines above went to whoever you were answering then, not to them." : ""}`;
+    if (options.historyReplyTo === null) replyNote = "\nThe next message replies to none of these.";
     else if (options.historyReplyTo)
       replyNote = `\nThe message you answer next replies to this line: ${stripTag(options.historyReplyTo, "channel_history")}`;
     messages.push({
@@ -807,6 +833,10 @@ export async function generateReply(
       ...(traits.temperature ? { temperature: 0.8 } : {}),
       ...(effort ? { effort } : {}),
       user: userId,
+      // The first system message is the same for every reply in this bot and mode, and the
+      // reaction prompt and rosters after it for every reply in this server
+      cachePrefix: true,
+      cacheSystemCount: fixedSystemCount,
     });
   };
 
@@ -921,6 +951,23 @@ export async function generateReply(
     }
   };
 
+  // Pull the formulas out of a reply and render each to an image; one that fails is dropped
+  const renderFormulas = async (
+    contentText: string,
+  ): Promise<{ text: string; buffers: Buffer[] }> => {
+    const { text, formulas } = extractFormulas(contentText);
+    const buffers: Buffer[] = [];
+    for (const tex of formulas) {
+      try {
+        const { buffer } = await renderMathToPng(tex);
+        buffers.push(buffer);
+      } catch (err) {
+        logger.warn("[replyService] Math→PNG failed for:", tex, err);
+      }
+    }
+    return { text, buffers };
+  };
+
   let replyText = "";
   let mathBuffers: Buffer[] = [];
 
@@ -942,9 +989,7 @@ export async function generateReply(
         contentText = closeTruncatedReply(contentText);
       }
 
-      logger.info(
-        `📝 Prompt tokens: ${res.usage.input ?? "?"}, completion tokens: ${res.usage.output ?? "?"}`,
-      );
+      logger.info(tokenLogLine(res.usage));
     } catch (err: unknown) {
       const failure = toApiFailure(err);
       const known = KNOWN_FAILURES.find((entry) => entry.test(failure));
@@ -960,16 +1005,7 @@ export async function generateReply(
       return { text, mathBuffers: [], failed: true };
     }
 
-    const { text: proseText, formulas } = extractFormulas(contentText);
-    const buffers: Buffer[] = [];
-    for (const tex of formulas) {
-      try {
-        const { buffer } = await renderMathToPng(tex);
-        buffers.push(buffer);
-      } catch (err) {
-        logger.warn("[replyService] Math→PNG failed for:", tex, err);
-      }
-    }
+    const { text: proseText, buffers } = await renderFormulas(contentText);
 
     let text = proseText;
     try {
@@ -997,6 +1033,33 @@ export async function generateReply(
     logger.warn(
       `[replyService] Unverified GIF in reply - re-rolling (attempt ${attempt}/${MAX_GIF_ATTEMPTS})`,
     );
+  }
+
+  // A GIF with no match or a sticker the server lacks leaves nothing to send, and someone who
+  // spoke to the bot gets an answer: one more completion, told to use words
+  if (
+    !options.interject &&
+    !mathBuffers.length &&
+    !hasSendable(replyText, options.stickerNames ?? [], options.emoteNames ?? [])
+  ) {
+    logger.warn("[replyService] The reply had nothing sendable - asking again for words");
+    const noteAt = requestMessages.slice(0, historyStart).findLastIndex((m) => m.role === "system");
+    requestMessages = requestMessages.map((m, i): RequestMessage =>
+      i === noteAt && typeof m.content === "string"
+        ? { ...m, content: `${m.content}\n\n${WORDS_ONLY_NOTE}` }
+        : m,
+    );
+    try {
+      const { res, text } = await completeWithRecovery();
+      logger.info(tokenLogLine(res.usage));
+      const rendered = await renderFormulas(
+        res.finish === "length" ? closeTruncatedReply(text) : text,
+      );
+      replyText = stripGifReferences(rendered.text, gifSource);
+      mathBuffers = rendered.buffers;
+    } catch (err) {
+      logger.warn("[replyService] The words-only retry failed:", err);
+    }
   }
 
   return { text: replyText, mathBuffers, failed: false };

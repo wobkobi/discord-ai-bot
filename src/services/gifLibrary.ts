@@ -6,6 +6,7 @@
 
 import type { AiClient } from "@/services/ai/client";
 import { embeddingSpec } from "@/services/exampleBank";
+import { inlineLabel } from "@/services/promptFormat";
 import type { GifLibraryFile } from "@/types/gifLibrary";
 import { type GifSource, gifUrlKey } from "@/utils/gifResolver";
 import logger from "@/utils/logger";
@@ -35,11 +36,18 @@ const PICK_MARGIN = 0.04;
 /** Cap on the query embedding call; a slow one costs the reply its library pick, not seconds. */
 const QUERY_EMBED_TIMEOUT_MS = 3000;
 
+/** Longest keywords or caption kept per GIF; both come from pages and images anyone can post. */
+const MAX_GIF_TEXT_CHARS = 120;
+
 /** One GIF as the bot uses it. */
 export interface LibraryGif {
   url: string;
   keywords: string;
   uses: number;
+  /** What happens in it; "" for a GIF built before captions or that couldn't be captioned. */
+  shows: string;
+  /** The situation it answered; "" when unknown. */
+  usedFor: string;
 }
 
 /** A loaded library, with every vector packed into one row-major matrix. */
@@ -94,8 +102,12 @@ export function parseGifLibrary(raw: unknown, file: string): GifLibrary {
     for (let i = 0; i < dims; i++) matrix[row * dims + i] = bytes.readFloatLE(i * 4);
     return {
       url: gif.url,
-      keywords: typeof gif.keywords === "string" ? gif.keywords : "",
+      keywords:
+        typeof gif.keywords === "string" ? inlineLabel(gif.keywords, MAX_GIF_TEXT_CHARS) : "",
       uses: Number.isFinite(gif.uses) && gif.uses > 0 ? gif.uses : 1,
+      // Optional, so a library built before captions still loads
+      shows: typeof gif.shows === "string" ? inlineLabel(gif.shows, MAX_GIF_TEXT_CHARS) : "",
+      usedFor: typeof gif.usedFor === "string" ? inlineLabel(gif.usedFor, MAX_GIF_TEXT_CHARS) : "",
     };
   });
   return {
@@ -235,29 +247,52 @@ export function librarySource(library: GifLibrary, ai: AiClient): GifSource {
   };
 }
 
+/** One favourite as the prompt names it. */
+export interface FavouriteGif {
+  /** Words for its placeholder: its keywords, else the start of its caption. */
+  phrase: string;
+  shows: string;
+  usedFor: string;
+}
+
+/** Caption words used as a placeholder phrase for a GIF without keywords. */
+const CAPTION_PHRASE_WORDS = 5;
+
 /**
- * Keyword phrases of the person's most used GIFs, most used first, skipping GIFs with none.
+ * The person's most used GIFs, most used first, as placeholder phrases with their captions.
+ * A GIF with neither keywords nor a caption is skipped, and a phrase is named once.
  * @param library - The library.
- * @param count - Most phrases to return.
- * @returns The phrases, without repeats.
+ * @param count - Most favourites to return.
+ * @returns The favourites.
  */
-export function favouriteGifs(library: GifLibrary, count = 10): string[] {
-  const phrases = [...library.gifs]
-    .sort((a, b) => b.uses - a.uses)
-    .map((g) => g.keywords.trim())
-    .filter(Boolean);
-  return [...new Set(phrases)].slice(0, count);
+export function favouriteGifs(library: GifLibrary, count = 10): FavouriteGif[] {
+  const out: FavouriteGif[] = [];
+  const seen = new Set<string>();
+  for (const g of [...library.gifs].sort((a, b) => b.uses - a.uses)) {
+    const phrase =
+      g.keywords.trim() || g.shows.split(/\s+/).slice(0, CAPTION_PHRASE_WORDS).join(" ");
+    if (!phrase || seen.has(phrase.toLowerCase())) continue;
+    seen.add(phrase.toLowerCase());
+    out.push({ phrase, shows: g.shows, usedFor: g.usedFor });
+    if (out.length >= count) break;
+  }
+  return out;
 }
 
 /**
- * A prompt line naming the person's favourite GIFs as placeholders the model can copy, so the
- * keywords it writes land on a GIF they really send.
+ * A prompt line naming the person's favourite GIFs as placeholders the model can copy, each
+ * with what it shows and what they sent it for, so the model picks one that fits the moment
+ * and the keywords it writes land on a GIF they really send.
  * @param library - The library.
  * @param count - Most favourites to name.
- * @returns The line, or null when no GIF has keywords.
+ * @returns The line, or null when no GIF has keywords or a caption.
  */
 export function favouriteGifsLine(library: GifLibrary, count = 10): string | null {
-  const phrases = favouriteGifs(library, count);
-  if (!phrases.length) return null;
-  return `GIFs you often send, most used first: ${phrases.map((p) => `[GIF: ${p}]`).join(", ")}. When a GIF fits, prefer one of these.`;
+  const favourites = favouriteGifs(library, count);
+  if (!favourites.length) return null;
+  const named = favourites.map((f) => {
+    const about = [f.shows, f.usedFor ? `for: ${f.usedFor}` : ""].filter(Boolean).join("; ");
+    return about ? `[GIF: ${f.phrase}] (${about})` : `[GIF: ${f.phrase}]`;
+  });
+  return `GIFs you often send, most used first: ${named.join(", ")}. When a GIF fits what was said, prefer one of these; only send one whose "for" matches the moment.`;
 }

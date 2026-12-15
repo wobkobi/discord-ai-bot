@@ -180,6 +180,84 @@ export function repeatedPhrases(
     .map((p) => ({ ...p, lift: Math.round(p.lift * 10) / 10 }));
 }
 
+/** A word the rest of the group uses often that the person all but never does. */
+export interface GroupTopic {
+  word: string;
+  /** Distinct days other people used it. */
+  otherDays: number;
+  /** Messages from others per use: it turns up in 1 of this many. */
+  otherOneIn: number;
+  /** Messages of the person's it appears in. */
+  own: number;
+}
+
+/** Tuning for {@link groupTopics}. */
+export interface TopicOptions {
+  /** Fewest distinct days others used a word, so a one-week craze doesn't count. */
+  minDays: number;
+  /** Highest rate of the person's own use, as a share of the group's per-message rate. */
+  maxShare: number;
+  /** Words returned. */
+  limit: number;
+}
+
+export const DEFAULT_TOPIC_OPTIONS: TopicOptions = { minDays: 20, maxShare: 0.15, limit: 100 };
+
+/**
+ * Single words the rest of the group keeps coming back to (on at least `minDays` days) while the
+ * person uses them at under `maxShare` of the group's per-message rate: the group's games, shows
+ * and running topics they stay out of, mixed with names and slang of other people's that the
+ * drafting model sorts out. Ranked by others' days, weighted by how completely the person
+ * avoids the word. Words under 3 letters and plain numbers are skipped.
+ * @param messages - Returns a pass over every message in the export, from everyone.
+ * @param targetId - The person's user ID.
+ * @param options - Thresholds; {@link DEFAULT_TOPIC_OPTIONS} by default.
+ * @returns Words, most avoided group topic first.
+ */
+export function groupTopics(
+  messages: () => Iterable<PhraseMessage>,
+  targetId: string,
+  options: TopicOptions = DEFAULT_TOPIC_OPTIONS,
+): GroupTopic[] {
+  const own = new Map<string, number>();
+  const other = new Map<string, { uses: number; days: Set<string> }>();
+  let ownTotal = 0;
+  let otherTotal = 0;
+  for (const m of messages()) {
+    const words = new Set(phraseWords(m.text).filter((w) => w.length >= 3 && !/^\d+$/.test(w)));
+    if (m.authorId === targetId) {
+      ownTotal++;
+      for (const w of words) own.set(w, (own.get(w) ?? 0) + 1);
+      continue;
+    }
+    otherTotal++;
+    for (const w of words) {
+      const entry = other.get(w) ?? { uses: 0, days: new Set<string>() };
+      entry.uses++;
+      entry.days.add(m.day);
+      other.set(w, entry);
+    }
+  }
+  if (!ownTotal || !otherTotal) return [];
+  return [...other]
+    .filter(([, e]) => e.days.size >= options.minDays)
+    .map(([word, e]) => {
+      const ownUses = own.get(word) ?? 0;
+      const share = ownUses / ownTotal / (e.uses / otherTotal);
+      return {
+        word,
+        otherDays: e.days.size,
+        otherOneIn: Math.round(otherTotal / e.uses),
+        own: ownUses,
+        share,
+      };
+    })
+    .filter((t) => t.share <= options.maxShare)
+    .sort((a, b) => b.otherDays * (1 - b.share) - a.otherDays * (1 - a.share))
+    .slice(0, options.limit)
+    .map((t) => ({ word: t.word, otherDays: t.otherDays, otherOneIn: t.otherOneIn, own: t.own }));
+}
+
 /**
  * Rejoin a catchphrase longer than `maxWords`, which the counts split into overlapping
  * full-length pieces ("bro what are you", "what are you on"). Two pieces join when one ends

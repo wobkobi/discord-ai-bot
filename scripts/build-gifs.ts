@@ -1,44 +1,49 @@
 // scripts/build-gifs.ts
-// Builds a persona's GIF library from DiscordChatExporter JSON exports: every GIF link or GIF
-// attachment the person sent, with keywords, the lines before it, how often and when they last
-// sent it, and an embedding. Each URL is checked and dead ones dropped (Discord CDN attachment
-// links are signed and expire, so most of those go). Writes persona-gifs.json into --out, which
-// belongs beside persona-examples.json.
+// Builds a persona's GIF library from DiscordChatExporter JSON exports: every GIF link, GIF
+// attachment or shared tweet's GIF the person sent (found by scripts/lib/gifUses.ts), with
+// keywords, the lines before it, how often and when they last sent it, and an embedding. Discord
+// CDN links are left out, as they are signed and expire within a day; every other URL is checked
+// and dead ones dropped. A vision model captions each GIF once (what it shows, shared by everyone)
+// and each person's use of it (the situation it answered); both go into its embedding and are
+// cached in gif-captions.json beside the person folders. Writes persona-gifs.json into --out,
+// which belongs beside persona-examples.json.
 //
-//   npx tsx scripts/build-gifs.ts --export <folder> --user <id|name> --out <folder>
+//   npx tsx --tsconfig scripts/tsconfig.json scripts/build-gifs.ts --export <folder>
+//     --user <id|name> --out <folder> [--captions <file>] [--caption-model <provider:model>]
+//     [--max-usd 1] [--skip-captions]
 
-import { getAiClient } from "@/services/ai/client";
+import { createAiClient, getAiClient } from "@/services/ai/client";
 import { checkModelConfig } from "@/services/ai/providers";
-import type { ExampleLine } from "@/types/exampleBank";
-import type { GifLibraryFile, StoredGif } from "@/types/gifLibrary";
-import {
-  CHAT_TYPES,
-  RELAY_RE,
-  cleanContent,
-  resolveTarget,
-  type DceExport,
-  type DceMessage,
-} from "@/utils/dceExchanges";
+import type { GifCaption, GifLibraryFile, StoredGif } from "@/types/gifLibrary";
+import { resolveTarget } from "@/utils/dceExchanges";
 import { getOptional } from "@/utils/env";
-import { gifUrlKey, slugToQuery } from "@/utils/gifResolver";
+import { gifUrlKey } from "@/utils/gifResolver";
 import {
   DEFAULT_EMBEDDING_DIMENSIONS,
   DEFAULT_EMBEDDING_MODEL,
   embedAll,
   readExports,
 } from "./lib/exportFiles";
+import {
+  cachedCaption,
+  captionContext,
+  captionUsedFor,
+  GIF_CAPTION_SYSTEM,
+  GIF_CAPTIONS_FILE,
+  gifEmbedText,
+  gifStrip,
+  parseGifCaption,
+  readCaptionCache,
+  storeCaption,
+} from "./lib/gifCaptions";
+import { isDiscordCdnLink, tweetGifId, tweetGifThumb } from "./lib/gifLinks";
+import { channelGifUses, type GifUse } from "./lib/gifUses";
+import { DEFAULT_VISION_MODEL, labelImages, mapLimit, spendUsd } from "./lib/vision";
 
 import { mkdirSync, writeFileSync } from "fs";
 import path from "path";
 import { parseArgs } from "util";
 
-/** Lines kept before each GIF, matching the example bank's context. */
-const MAX_CONTEXT = 3;
-/** How far back a line still counts as what the GIF answered. */
-const CONTEXT_WINDOW_MS = 10 * 60_000;
-const MAX_CONTEXT_CHARS = 300;
-/** Longest text kept as keywords when the GIF came with words of its own. */
-const MAX_KEYWORD_CHARS = 100;
 const CHECK_TIMEOUT_MS = 8_000;
 const CHECK_CONCURRENCY = 8;
 
@@ -47,178 +52,21 @@ const { values: args } = parseArgs({
     export: { type: "string" },
     user: { type: "string" },
     out: { type: "string" },
+    captions: { type: "string" },
+    "caption-model": { type: "string", default: DEFAULT_VISION_MODEL },
+    "max-usd": { type: "string", default: "1" },
+    "skip-captions": { type: "boolean", default: false },
   },
 });
 
 /**
- * Links with any trailing punctuation or markdown cut off. Discord's `<url>` (no embed) and
- * `||url||` (spoiler) wrappers end in characters a GIF URL never does.
+ * Rough tokens per GIF for the caption estimate: a strip of three small frames, a few context
+ * lines and the answer. The real spend comes from the reported usage as it runs.
  */
-const URL_RE = /https?:\/\/[^\s<>|]+/g;
-const TRAILING_RE = /[)\].,!?*_~'"]+$/;
-/** A markdown link, `[label](url)`; the export writes stickers this way. */
-const MARKDOWN_LINK_RE = /\[([^\]]*)\]\((https?:\/\/[^)\s]+)\)/g;
-/** Signed Discord CDN links last about a day; one expiring sooner than this is dropped. */
-const MIN_SIGNED_LIFE_MS = 7 * 24 * 60 * 60_000;
-
-/**
- * Whether a URL is a GIF the person could send again, and what kind.
- * @param url - A link from a message.
- * @returns "page" for a Tenor, Klipy or Giphy page (keywords in its slug), "media" for a direct
- *   GIF file, or null for anything else.
- */
-function gifLinkKind(url: string): "page" | "media" | null {
-  let u: URL;
-  try {
-    u = new URL(url);
-  } catch {
-    return null;
-  }
-  const host = u.hostname.toLowerCase().replace(/^www\./, "");
-  const file = /\.(?:gif|webp)$/i.test(u.pathname);
-  // Tenor pages may carry a locale segment: tenor.com/en-GB/view/...
-  if (host === "tenor.com" && /^\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?view\//i.test(u.pathname)) {
-    return "page";
-  }
-  if ((host === "klipy.com" || host === "giphy.com") && u.pathname.startsWith("/gifs/")) {
-    return "page";
-  }
-  if (host === "media.tenor.com" || host === "gif.fxtwitter.com" || host === "i.giphy.com") {
-    return "media";
-  }
-  if (/^media\d*\.giphy\.com$/.test(host)) return "media";
-  // Attachments only: server stickers also sit on the CDN, and the bot sends those as stickers
-  const discord = host === "cdn.discordapp.com" || host === "media.discordapp.net";
-  if (discord && file && u.pathname.startsWith("/attachments/")) return "media";
-  return null;
-}
-
-/**
- * Keywords carried in a GIF page's slug. A Giphy slug ends in an alphanumeric ID rather than a
- * number, so that segment is dropped by hand; a slug that is only an ID has no keywords.
- * @param url - A page link.
- * @returns Space-separated keywords, possibly empty.
- */
-function pageKeywords(url: string): string {
-  const u = new URL(url);
-  const slug = u.pathname.replace(/\/+$/, "").split("/").at(-1) ?? "";
-  // Exact host or a subdomain, so a host such as notgiphy.com does not match
-  const host = u.hostname.toLowerCase();
-  if (host === "giphy.com" || host.endsWith(".giphy.com")) {
-    const parts = slug.split("-");
-    return parts.length > 1 ? slugToQuery(parts.slice(0, -1).join("-")) : "";
-  }
-  return slugToQuery(slug);
-}
-
-/** File names that say nothing about the GIF. */
-const GENERIC_FILE_RE = /^(?:image|unknown|tenor|giphy|gif|video|ezgif|img|untitled)\d*$/i;
-
-/**
- * Keywords from an attachment's file name, when it names something.
- * @param fileName - Attachment file name.
- * @returns Space-separated keywords, possibly empty.
- */
-function fileKeywords(fileName: string): string {
-  const stem = fileName.replace(/\.[^.]+$/, "");
-  if (GENERIC_FILE_RE.test(stem.replace(/[-_ ]/g, ""))) return "";
-  return slugToQuery(stem.replace(/[_ .]+/g, "-"));
-}
-
-/** One sending of one GIF. */
-interface GifUse {
-  url: string;
-  keywords: string;
-  context: ExampleLine[];
-  at: number;
-}
-
-/** A chat message read in channel order, with a link bot's relay credited to the sharer. */
-interface ChannelLine {
-  message: DceMessage;
-  authorId: string;
-  name: string;
-  isBot: boolean;
-  text: string;
-  at: number;
-  /** True for a link bot's repost; its attachments are the bot's, not the person's. */
-  relayed: boolean;
-}
-
-/**
- * Every GIF the person sent in one channel. Relays by a link-fixing bot (`from @Name`) count
- * as theirs when the name is one of theirs.
- * @param channel - One parsed export.
- * @param targetId - The person's user ID.
- * @param targetNames - Their usernames and nicknames, lower-cased.
- * @returns Each use, in channel order.
- */
-function channelGifUses(
-  channel: DceExport,
-  targetId: string,
-  targetNames: ReadonlySet<string>,
-): GifUse[] {
-  const lines: ChannelLine[] = channel.messages
-    .filter((m) => CHAT_TYPES.has(m.type))
-    .map((m) => {
-      const text = cleanContent(m);
-      const relay = m.author.isBot ? RELAY_RE.exec(text) : null;
-      const base = { message: m, at: Date.parse(m.timestamp), relayed: false };
-      if (relay && targetNames.has(relay[1]!.trim().toLowerCase())) {
-        return {
-          ...base,
-          authorId: targetId,
-          name: m.author.name,
-          isBot: false,
-          text: relay[2]!.trim(),
-          relayed: true,
-        };
-      }
-      return {
-        ...base,
-        authorId: m.author.id,
-        name: m.author.name,
-        isBot: m.author.isBot === true,
-        text,
-      };
-    })
-    .sort((a, b) => a.at - b.at);
-
-  const uses: GifUse[] = [];
-  lines.forEach((line, i) => {
-    if (line.authorId !== targetId) return;
-    const text = line.text.replace(MARKDOWN_LINK_RE, "$2");
-    const links = (text.match(URL_RE) ?? []).map((u) => u.replace(TRAILING_RE, ""));
-    const said = text.replace(URL_RE, " ").replace(/\s+/g, " ").trim().slice(0, MAX_KEYWORD_CHARS);
-    const found: Array<{ url: string; keywords: string }> = [];
-    for (const url of links) {
-      const kind = gifLinkKind(url);
-      if (kind) found.push({ url, keywords: (kind === "page" && pageKeywords(url)) || said });
-    }
-    if (!line.relayed) {
-      for (const a of line.message.attachments ?? []) {
-        // A --media export rewrites the URL to a local path, which gifLinkKind rejects
-        if (/\.(?:gif|webp)$/i.test(a.fileName) && gifLinkKind(a.url) === "media") {
-          found.push({ url: a.url, keywords: said || fileKeywords(a.fileName) });
-        }
-      }
-    }
-    if (!found.length) return;
-
-    const context: ExampleLine[] = [];
-    for (let j = i - 1; j >= 0 && context.length < MAX_CONTEXT; j--) {
-      const prev = lines[j]!;
-      if (line.at - prev.at > CONTEXT_WINDOW_MS) break;
-      const said = prev.text.replace(MARKDOWN_LINK_RE, "$1").replace(URL_RE, "").trim();
-      if (prev.isBot || !said) continue;
-      // A cut through an emoji would leave half of it, which the embeddings API rejects
-      const cut = said.slice(0, MAX_CONTEXT_CHARS).replace(/[\uD800-\uDBFF]$/, "");
-      context.unshift({ name: prev.name, text: cut });
-    }
-    for (const gif of found) uses.push({ ...gif, context, at: line.at });
-  });
-  return uses;
-}
+const EST_IN_PER_GIF = 400;
+const EST_OUT_PER_GIF = 30;
+/** GIFs per captioning request. */
+const CAPTION_BATCH = 8;
 
 /**
  * Fold uses of the same GIF into one entry. The newest use supplies the URL (a Discord CDN
@@ -253,17 +101,15 @@ type Liveness = "live" | "dead" | "unverified";
 /**
  * Check that a GIF URL still serves. HEAD first, then GET for hosts that refuse HEAD. Only a
  * definite answer (404, 410 or another plain 4xx, or an unknown host) counts as dead: Klipy
- * answers every scripted request 403, and a timeout says nothing, so those are kept. A signed
- * Discord CDN link (its `ex` parameter is the expiry, in hex seconds) that would die within
- * {@link MIN_SIGNED_LIFE_MS} counts as dead without a request, since the bot can't renew it.
+ * answers every scripted request 403, and a timeout says nothing, so those are kept. fxtwitter
+ * answers a 5xx for a deleted tweet's GIF, so a Twitter GIF is then judged by its
+ * thumbnail on Twitter, which answers a plain 4xx once the tweet is gone.
  * @param url - GIF URL.
  * @returns What the check found.
  */
 async function checkUrl(url: string): Promise<Liveness> {
-  const expiry = new URL(url).searchParams.get("ex");
-  if (expiry && parseInt(expiry, 16) * 1000 < Date.now() + MIN_SIGNED_LIFE_MS) return "dead";
-  const attempt = async (method: "HEAD" | "GET"): Promise<number> => {
-    const res = await fetch(url, {
+  const attempt = async (method: "HEAD" | "GET", target = url): Promise<number> => {
+    const res = await fetch(target, {
       method,
       redirect: "follow",
       signal: AbortSignal.timeout(CHECK_TIMEOUT_MS),
@@ -274,6 +120,8 @@ async function checkUrl(url: string): Promise<Liveness> {
   try {
     let status = await attempt("HEAD");
     if (status === 405 || status === 501) status = await attempt("GET");
+    const tweetId = status >= 500 ? tweetGifId(url) : null;
+    if (tweetId) status = await attempt("GET", tweetGifThumb(tweetId));
     if (status < 400) return "live";
     if ([401, 403, 429].includes(status) || status >= 500) return "unverified";
     return "dead";
@@ -314,22 +162,84 @@ async function dropDead<T extends { url: string }>(gifs: T[]): Promise<T[]> {
 }
 
 /**
- * The text embedded for one GIF: its keywords, then the lines before it.
- * @param gif - The GIF.
- * @param gif.keywords - Its keywords.
- * @param gif.context - The lines before it.
- * @returns The text.
+ * Caption every GIF the cache can't answer for this person, saving the cache after each batch.
+ * A GIF nobody captioned yet goes to the vision model, which says what it shows and what it
+ * answered; one already captioned for someone else needs only this person's situation, from a
+ * text-only call.
+ * @param gifs - Live GIFs.
+ * @param file - Path of the caption cache.
+ * @param userId - The person whose library this is.
+ * @returns The caption for each GIF, in input order, undefined where it has none.
  */
-function gifText(gif: { keywords: string; context: ExampleLine[] }): string {
-  return [gif.keywords, ...gif.context.map((l) => `${l.name}: ${l.text}`)]
-    .filter(Boolean)
-    .join("\n");
+async function captionGifs(
+  gifs: ReadonlyArray<Omit<StoredGif, "vec">>,
+  file: string,
+  userId: string,
+): Promise<Array<GifCaption | undefined>> {
+  const model = args["caption-model"] ?? DEFAULT_VISION_MODEL;
+  const maxUsd = Number(args["max-usd"]);
+  if (!(maxUsd > 0)) throw new Error("--max-usd must be a positive number");
+  const cache = readCaptionCache(file, model);
+  const fresh = gifs.filter((g) => !cachedCaption(cache, g.url, userId));
+  const situations = gifs.filter((g) => {
+    const c = cachedCaption(cache, g.url, userId);
+    return c && c.usedFor === undefined;
+  });
+  console.log(
+    `\n${gifs.length - fresh.length - situations.length} GIFs already captioned, ${fresh.length} new, ${situations.length} captioned for someone else. Estimate with ${model} at gpt-6-luna list prices: about US$${spendUsd(fresh.length * EST_IN_PER_GIF, fresh.length * EST_OUT_PER_GIF).toFixed(3)} (cap US$${maxUsd})`,
+  );
+  const save = (): void => writeFileSync(file, `${JSON.stringify(cache, null, 2)}\n`);
+  if ((fresh.length || situations.length) && !args["skip-captions"]) {
+    checkModelConfig(model, "--caption-model");
+    const ai = createAiClient();
+    console.log("Fetching frames...");
+    const klipyKey = getOptional("KLIPY_API_KEY");
+    const strips = await mapLimit(fresh, CHECK_CONCURRENCY, (g) => gifStrip(g.url, klipyKey));
+    const ready = fresh.flatMap((g, i) => {
+      const image = strips[i];
+      return image ? [{ key: gifUrlKey(g.url), image, text: captionContext(g.context) }] : [];
+    });
+    // Not cached as failures: a page that timed out today may load next run, at no model cost
+    console.log(`${ready.length} fetched, ${fresh.length - ready.length} could not be read`);
+    const spent = await labelImages({
+      ai,
+      model,
+      system: GIF_CAPTION_SYSTEM,
+      items: ready,
+      batch: CAPTION_BATCH,
+      parse: parseGifCaption,
+      maxUsd,
+      onLabel: (key, caption) => storeCaption(cache, key, userId, caption),
+      onReject: () => undefined,
+      onBatch: save,
+    });
+    const text = await captionUsedFor(
+      ai,
+      model,
+      situations.map((g) => ({
+        key: gifUrlKey(g.url),
+        shows: cachedCaption(cache, g.url, userId)!.shows,
+        context: captionContext(g.context),
+      })),
+    );
+    for (const [key, usedFor] of text.usedFor) storeCaption(cache, key, userId, { usedFor });
+    save();
+    const input = spent.input + text.input;
+    const output = spent.output + text.output;
+    console.log(
+      `Caption tokens: ${input.toLocaleString()} in, ${output.toLocaleString()} out, about US$${spendUsd(input, output).toFixed(4)} at gpt-6-luna list prices`,
+    );
+  }
+  return gifs.map((g) => {
+    const c = cachedCaption(cache, g.url, userId);
+    return c && { shows: c.shows, usedFor: c.usedFor ?? "" };
+  });
 }
 
 void (async () => {
   if (!args.export || !args.user || !args.out) {
     console.error(
-      "Usage: npx tsx scripts/build-gifs.ts --export <folder> --user <id|name> --out <folder>",
+      "Usage: npx tsx scripts/build-gifs.ts --export <folder> --user <id|name> --out <folder> [--captions <file>] [--caption-model <provider:model>] [--max-usd 1] [--skip-captions]",
     );
     process.exit(1);
   }
@@ -355,21 +265,31 @@ void (async () => {
 
   const uses = exports.flatMap((e) => channelGifUses(e, target.id, targetNames));
   const merged = mergeUses(uses);
-  console.log(`\n${target.name} (${target.id}): ${uses.length} GIF sends, ${merged.length} unique`);
-  // Nothing to embed for a GIF with neither keywords nor lines before it
-  const described = merged.filter((g) => gifText(g));
-  if (described.length < merged.length) {
-    console.log(`Skipped ${merged.length - described.length} with no keywords or context`);
+  const lasting = merged.filter((g) => !isDiscordCdnLink(g.url));
+  console.log(
+    `\n${target.name} (${target.id}): ${uses.length} GIF sends, ${merged.length} unique, ${merged.length - lasting.length} left out as expiring Discord CDN links`,
+  );
+  const live = await dropDead(lasting);
+  mkdirSync(args.out, { recursive: true });
+  const captionFile = args.captions ?? path.join(path.dirname(args.out), GIF_CAPTIONS_FILE);
+  const captions = await captionGifs(live, captionFile, target.id);
+  const captioned = live.map((g, i) => {
+    const c = captions[i];
+    return c ? { ...g, shows: c.shows, ...(c.usedFor ? { usedFor: c.usedFor } : {}) } : g;
+  });
+  console.log(`${captions.filter(Boolean).length} of ${live.length} GIFs captioned`);
+  // Nothing to embed for a GIF with no caption, keywords or lines before it
+  const alive = captioned.filter((g) => gifEmbedText(g));
+  if (alive.length < captioned.length) {
+    console.log(`Skipped ${captioned.length - alive.length} with no caption, keywords or context`);
   }
-
-  const alive = await dropDead(described);
   if (!alive.length) throw new Error(`No live GIFs from ${target.name} in the export`);
 
   const { vectors, dimensions } = await embedAll(
     getAiClient(),
     embeddingModel,
     requested,
-    alive.map(gifText),
+    alive.map(gifEmbedText),
   );
   const library: GifLibraryFile = {
     version: 1,
@@ -379,13 +299,14 @@ void (async () => {
     name: target.name,
     gifs: alive.map((g, i) => ({ ...g, vec: vectors[i]! })),
   };
-  mkdirSync(args.out, { recursive: true });
   const file = path.join(args.out, "persona-gifs.json");
   writeFileSync(file, JSON.stringify(library));
 
   console.log(`\nKept ${alive.length} GIFs. Most used:`);
   for (const g of alive.slice(0, 10)) {
-    console.log(`  ${String(g.uses).padStart(3)}x  ${g.keywords || "(no keywords)"}  ${g.url}`);
+    console.log(
+      `  ${String(g.uses).padStart(3)}x  ${g.keywords || "(no keywords)"}  ${g.shows ?? ""}  ${g.url}`,
+    );
   }
   console.log(`Wrote ${file}`);
 })().catch((err: unknown) => {

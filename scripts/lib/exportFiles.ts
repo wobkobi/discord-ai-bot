@@ -4,7 +4,7 @@
 
 import type { AiClient } from "@/services/ai/client";
 import { encodeVector } from "@/services/exampleBank";
-import { type DceExport, DceExportParser } from "@/utils/dceExchanges";
+import { type DceExport, DceExportParser, type DceParserOptions } from "@/utils/dceExchanges";
 import { createReadStream, readdirSync } from "fs";
 import path from "path";
 
@@ -20,18 +20,24 @@ export const DEFAULT_EMBEDDING_DIMENSIONS = 512;
 const EMBED_BATCH = 256;
 
 /**
+ * The export files in a folder listing, sorted by code point so every machine reads them in the
+ * same order.
+ * @param names - File names in the folder.
+ * @returns The .json names, sorted.
+ */
+export function exportFileNames(names: readonly string[]): string[] {
+  return names.filter((f) => f.toLowerCase().endsWith(".json")).sort();
+}
+
+/**
  * Stream one export file through {@link DceExportParser}. The stream's utf-8 decoding keeps a
  * character split across chunks whole.
  * @param file - Path to the export.
- * @param options - Parser options.
- * @param options.keepAttachments - Keep attachment URLs and file names.
+ * @param options - Which optional message fields to keep.
  * @returns The parsed export.
  * @throws {Error} Naming the file, when it is unreadable or not an export.
  */
-async function readExport(
-  file: string,
-  options: { keepAttachments?: boolean },
-): Promise<DceExport> {
+async function readExport(file: string, options: DceParserOptions): Promise<DceExport> {
   const parser = new DceExportParser(options);
   try {
     for await (const chunk of createReadStream(file, { encoding: "utf-8" })) {
@@ -44,18 +50,18 @@ async function readExport(
 }
 
 /**
- * Read every .json file in the export folder (not recursive).
+ * Read every .json file in the export folder (not recursive), in file-name order: the directory
+ * listing's order varies by file system, and the builders' samples depend on message order.
  * @param folder - Folder holding DiscordChatExporter JSON files.
- * @param options - Parser options.
- * @param options.keepAttachments - Keep attachment URLs and file names.
+ * @param options - Which optional message fields to keep.
  * @returns The parsed exports.
  * @throws {Error} When the folder has no export files, or one cannot be read.
  */
 export async function readExports(
   folder: string,
-  options: { keepAttachments?: boolean } = {},
+  options: DceParserOptions = {},
 ): Promise<DceExport[]> {
-  const files = readdirSync(folder).filter((f) => f.toLowerCase().endsWith(".json"));
+  const files = exportFileNames(readdirSync(folder));
   const exports: DceExport[] = [];
   for (const f of files) {
     const parsed = await readExport(path.join(folder, f), options);

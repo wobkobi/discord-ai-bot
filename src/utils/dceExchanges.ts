@@ -17,6 +17,74 @@ export interface DceMessage {
   reference?: { messageId?: string | null } | null;
   /** Kept only when the parser is asked for them; see {@link DceExportParser}. */
   attachments?: Array<{ url: string; fileName: string }>;
+  /** Kept only with `keepAttachments`, as {@link DceEmbed}; a link preview's media sits here. */
+  embeds?: DceEmbed[];
+  /** Kept only with `keepMedia`; `format` says whether an image of it can be fetched. */
+  stickers?: Array<{ id: string; name: string; format?: string }>;
+  /** Kept only with `keepMedia`, as the emoji and who added it; `id` is empty for a unicode one. */
+  reactions?: Array<{ emoji: { id: string; name: string }; users: Array<{ id: string }> }>;
+  /**
+   * Kept only with `keepMedia`, custom emotes only. The export writes a custom emote in
+   * `content` as plain ":name:", so this is the only place its ID appears.
+   */
+  inlineEmojis?: Array<{ id: string; name: string }>;
+}
+
+/**
+ * One embed, slimmed to its media links and text. A tweet's GIF appears only here, never in the
+ * message text, so the GIF builder reads it from these.
+ */
+export interface DceEmbed {
+  /** Every link under the embed's url, thumbnail, image, images and video. */
+  urls: string[];
+  /** The embed's text (a tweet's words), cut to {@link EMBED_DESCRIPTION_CHARS}. */
+  description?: string;
+}
+
+/** Longest embed description kept; enough for a tweet's words, small enough for a full export. */
+export const EMBED_DESCRIPTION_CHARS = 200;
+
+/** An embed as DiscordChatExporter writes it, for the fields {@link slimEmbed} reads. */
+interface RawEmbed {
+  url?: string | null;
+  description?: string | null;
+  thumbnail?: { url?: string } | null;
+  image?: { url?: string } | null;
+  images?: Array<{ url?: string }> | null;
+  video?: { url?: string } | null;
+}
+
+/**
+ * Keep an embed's media links and its text, cut short.
+ * @param raw - One embed as exported.
+ * @returns The slim embed, or null when it has no links.
+ */
+function slimEmbed(raw: RawEmbed): DceEmbed | null {
+  const urls = [
+    raw.url,
+    raw.thumbnail?.url,
+    raw.image?.url,
+    ...(raw.images ?? []).map((i) => i.url),
+    raw.video?.url,
+  ].filter((u): u is string => typeof u === "string" && u.length > 0);
+  if (!urls.length) return null;
+  // A cut through an emoji would leave half of it, which the embeddings API rejects
+  const description = raw.description
+    ?.slice(0, EMBED_DESCRIPTION_CHARS)
+    .replace(/[\uD800-\uDBFF]$/, "")
+    .trim();
+  return { urls: [...new Set(urls)], ...(description ? { description } : {}) };
+}
+
+/** What each message keeps beyond the text fields; everything else is dropped as it is read. */
+export interface DceParserOptions {
+  /** Keep each attachment's URL and file name, and each embed's media links and text. */
+  keepAttachments?: boolean;
+  /**
+   * Keep stickers (ID, name, format), reactions (emoji ID and name, reacting user IDs) and the
+   * custom emotes in the text (ID and name).
+   */
+  keepMedia?: boolean;
 }
 
 /** One exported channel. */
@@ -112,17 +180,37 @@ export function cleanContent(message: DceMessage): string {
 
 /**
  * Keep only the fields this module reads. Attachments, embeds and reactions make up most of an
- * export's size, so dropping them keeps a 400k-message channel within a normal heap.
+ * export's size, so dropping them keeps a 400k-message channel within a normal heap; the opt-in
+ * media fields keep only IDs and names.
  * @param raw - One message as exported.
- * @param keepAttachments - Keep each attachment's URL and file name, for the GIF builder.
+ * @param options - Which optional fields to keep.
  * @returns The slimmed message.
  */
-function slimMessage(raw: DceMessage, keepAttachments: boolean): DceMessage {
-  const attachments = keepAttachments
+function slimMessage(raw: DceMessage, options: DceParserOptions): DceMessage {
+  const attachments = options.keepAttachments
     ? raw.attachments?.map((a) => ({ url: a.url, fileName: a.fileName }))
+    : undefined;
+  const embeds = options.keepAttachments
+    ? ((raw as { embeds?: RawEmbed[] }).embeds ?? []).flatMap((e) => slimEmbed(e) ?? [])
+    : undefined;
+  const stickers = options.keepMedia
+    ? raw.stickers?.map((s) => ({ id: s.id, name: s.name, format: s.format }))
+    : undefined;
+  const reactions = options.keepMedia
+    ? raw.reactions?.map((r) => ({
+        emoji: { id: r.emoji.id ?? "", name: r.emoji.name },
+        users: (r.users ?? []).map((u) => ({ id: u.id })),
+      }))
+    : undefined;
+  const inlineEmojis = options.keepMedia
+    ? raw.inlineEmojis?.filter((e) => e.id).map((e) => ({ id: e.id, name: e.name }))
     : undefined;
   return {
     ...(attachments?.length ? { attachments } : {}),
+    ...(embeds?.length ? { embeds } : {}),
+    ...(stickers?.length ? { stickers } : {}),
+    ...(reactions?.length ? { reactions } : {}),
+    ...(inlineEmojis?.length ? { inlineEmojis } : {}),
     id: raw.id,
     type: raw.type,
     timestamp: raw.timestamp,
@@ -143,16 +231,15 @@ function slimMessage(raw: DceMessage, keepAttachments: boolean): DceMessage {
  * export passes 1 GB, beyond V8's longest string (~512M chars), so JSON.parse can't take it whole.
  * It tracks depth and string state per character (strings are skipped whole, so braces in text
  * never count) and parses each object directly inside the root "messages" array, plus the root
- * "channel" object, on its own. Other root keys are skipped. Attachments are dropped unless
- * `keepAttachments` is set.
+ * "channel" object, on its own. Other root keys are skipped. Attachments, embeds, stickers and
+ * reactions are dropped unless {@link DceParserOptions} asks for them.
  */
 export class DceExportParser {
   /**
    * Set what each message keeps.
-   * @param options - Reader options.
-   * @param options.keepAttachments - Keep attachment URLs and file names on each message.
+   * @param options - Which optional fields each message keeps.
    */
-  constructor(private readonly options: { keepAttachments?: boolean } = {}) {}
+  constructor(private readonly options: DceParserOptions = {}) {}
 
   private readonly messages: DceMessage[] = [];
   private depth = 0;
@@ -215,9 +302,7 @@ export class DceExportParser {
         if (this.pending !== null && this.depth === 2) {
           const text = this.pending + chunk.slice(start, i + 1);
           this.pending = null;
-          this.messages.push(
-            slimMessage(JSON.parse(text) as DceMessage, this.options.keepAttachments === true),
-          );
+          this.messages.push(slimMessage(JSON.parse(text) as DceMessage, this.options));
         } else if (this.channelText !== null && this.depth === 1) {
           const raw = JSON.parse(this.channelText + chunk.slice(start, i + 1)) as {
             id?: unknown;
