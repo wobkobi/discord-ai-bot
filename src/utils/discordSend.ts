@@ -123,8 +123,25 @@ export function splitMessage(text: string, max = DISCORD_MESSAGE_LIMIT): string[
   return chunks;
 }
 
-/** Most lines a reply may hold and still go out a message per line; more reads as spam. */
-const MAX_LINE_MESSAGES = 5;
+/** Most messages a reply's lines go out as when the person's own bursts are unknown. */
+export const DEFAULT_LINE_MESSAGES = 5;
+
+/** Bounds on the burst cap: two keeps a burst a burst, ten stops a long one reading as spam. */
+const MIN_LINE_MESSAGES = 2;
+const MAX_LINE_MESSAGES = 10;
+
+/**
+ * Most messages one reply's lines may go out as: the line count 9 in 10 of the person's bursts
+ * stay under, rounded and kept between {@link MIN_LINE_MESSAGES} and {@link MAX_LINE_MESSAGES}.
+ * @param p90Lines - Their 90th percentile of lines per multi-line reply, if measured.
+ * @returns The cap; {@link DEFAULT_LINE_MESSAGES} when unknown.
+ */
+export function burstCap(p90Lines: number | undefined): number {
+  if (p90Lines === undefined || !Number.isFinite(p90Lines) || p90Lines <= 0) {
+    return DEFAULT_LINE_MESSAGES;
+  }
+  return Math.min(MAX_LINE_MESSAGES, Math.max(MIN_LINE_MESSAGES, Math.round(p90Lines)));
+}
 
 /** A line that is one link and nothing else; alone in a message Discord shows only its embed. */
 const LINK_LINE_RE = /^https?:\/\/\S+$/;
@@ -150,17 +167,19 @@ function burstLines(text: string): string[] | null {
 /**
  * Split a reply into a message per line, the way a person sends a burst: in the chat exports
  * about 3 in 10 replies are several messages and under 1 in 100 one message with a line break.
- * Past {@link MAX_LINE_MESSAGES} lines the rest ride in the last message as one long line.
+ * Past `maxLines` lines the rest ride in the last message as one long line.
  * @param text - Full reply text.
+ * @param maxLines - Most messages, from {@link burstCap}.
  * @returns One string per message, or null when the reply should stay one message.
  */
-export function splitLines(text: string): string[] | null {
+export function splitLines(text: string, maxLines = DEFAULT_LINE_MESSAGES): string[] | null {
   const lines = burstLines(text);
   if (!lines) return null;
-  if (lines.length <= MAX_LINE_MESSAGES) return lines;
-  const tail = lines.slice(MAX_LINE_MESSAGES - 1).join(" ");
+  const cap = Math.max(1, maxLines);
+  if (lines.length <= cap) return lines;
+  const tail = lines.slice(cap - 1).join(" ");
   if (tail.length > DISCORD_MESSAGE_LIMIT) return null;
-  return [...lines.slice(0, MAX_LINE_MESSAGES - 1), tail];
+  return [...lines.slice(0, cap - 1), tail];
 }
 
 /**
@@ -194,16 +213,17 @@ export function joinLines(text: string): string {
  * @param text - Full reply text.
  * @param files - Files to attach.
  * @param stickerId - Sticker to send with the reply, if any.
- * @param byLine - Send each line as its own message where {@link splitLines} allows.
+ * @param byLine - Most messages the lines may go out as, where {@link splitLines} allows; false
+ *   keeps the reply whole.
  * @returns Payloads in send order; empty when there is no text, no files and no sticker.
  */
 export function planPayloads(
   text: string,
   files: OutgoingFile[],
   stickerId?: string,
-  byLine = false,
+  byLine: number | false = false,
 ): SendPayload[] {
-  const chunks = (byLine && splitLines(text)) || splitMessage(text);
+  const chunks = (byLine !== false && splitLines(text, byLine)) || splitMessage(text);
   const batches: OutgoingFile[][] = [];
   for (let i = 0; i < files.length; i += DISCORD_FILE_LIMIT) {
     batches.push(files.slice(i, i + DISCORD_FILE_LIMIT));
@@ -275,7 +295,8 @@ async function sendWithStickerFallback(
  * @param first - Sends the first payload (a reply, or an interaction's editReply).
  * @param rest - Sends each follow-up payload.
  * @param stickerId - Sticker to send with the last message, if any.
- * @param byLine - Send each line as its own message, pausing before each as if typing it.
+ * @param byLine - Most messages the lines may go out as, pausing before each as if typing it;
+ *   false keeps the reply whole.
  * @param typing - Shows the typing indicator; called before each by-line follow-up's pause.
  * @returns Every message sent, in order; empty when there was nothing to send, and short
  *   of the full plan when a follow-up failed.
@@ -286,7 +307,7 @@ export async function sendChunked(
   first: (payload: SendPayload) => Promise<Message>,
   rest: (payload: SendPayload) => Promise<Message>,
   stickerId?: string,
-  byLine = false,
+  byLine: number | false = false,
   typing?: () => Promise<unknown>,
 ): Promise<Message[]> {
   const payloads = planPayloads(text, files, stickerId, byLine);
@@ -299,7 +320,7 @@ export async function sendChunked(
     }
     try {
       // A typing pause for the line, capped so a burst lands within a few seconds
-      if (byLine) {
+      if (byLine !== false) {
         // The indicator clears on each sent message; a failure to show it costs nothing
         await typing?.().catch(() => {});
         const ms = Math.min(2500, 400 + 30 * (payload.content?.length ?? 0));
@@ -343,11 +364,14 @@ export function inChannelTurn<T>(channelId: string, task: () => Promise<T>): Pro
  * Reply to a message, splitting the text and files across as many messages as Discord's
  * limits require. Only the first message is a reply (and pings the author); the rest are
  * sent to the channel. A reply to a message deleted meanwhile goes out as a plain message.
+ * With `plainIfNewest`, the first goes out plain too while the message answered is still the
+ * channel's newest when its turn comes, as nothing then sits between the two.
  * @param message - Message being answered.
  * @param text - Full reply text.
  * @param files - Files to attach.
  * @param stickerId - Sticker to send with the last message, if any.
- * @param byLine - Send each line as its own message.
+ * @param byLine - Most messages the lines may go out as; false keeps the reply whole.
+ * @param plainIfNewest - Send the first message plain when nothing came after the one answered.
  * @returns Every message sent, in order; see {@link sendChunked} for partial failures.
  */
 export function replyChunked(
@@ -355,20 +379,36 @@ export function replyChunked(
   text: string,
   files: OutgoingFile[],
   stickerId?: string,
-  byLine = false,
+  byLine: number | false = false,
+  plainIfNewest = false,
 ): Promise<Message[]> {
   const channel = message.channel;
   const reply = (payload: SendPayload): Promise<Message> =>
     message.reply({ ...payload, failIfNotExists: false });
-  return inChannelTurn(channel.id, () =>
-    sendChunked(
-      text,
-      files,
-      reply,
-      (payload) => (channel.isSendable() ? channel.send(payload) : reply(payload)),
-      stickerId,
-      byLine,
-      () => (channel.isSendable() ? channel.sendTyping() : Promise.resolve()),
-    ),
-  );
+  const plain = (payload: SendPayload): Promise<Message> =>
+    channel.isSendable() ? channel.send(payload) : reply(payload);
+  return inChannelTurn(channel.id, () => {
+    // Read at send time, inside the turn, so a message that arrived meanwhile is seen
+    const first = sendsPlain(plainIfNewest, channel.lastMessageId, message.id) ? plain : reply;
+    return sendChunked(text, files, first, plain, stickerId, byLine, () =>
+      channel.isSendable() ? channel.sendTyping() : Promise.resolve(),
+    );
+  });
+}
+
+/**
+ * Whether an answer goes out as a plain message rather than a Discord reply: only when wanted
+ * and the message answered is still the newest in the channel, so the answer can't read as
+ * aimed at whatever came after it.
+ * @param wanted - Whether the roll chose a plain message.
+ * @param newestId - ID of the channel's newest message, if known.
+ * @param answeredId - ID of the message answered.
+ * @returns True to send plain.
+ */
+export function sendsPlain(
+  wanted: boolean,
+  newestId: string | null | undefined,
+  answeredId: string,
+): boolean {
+  return wanted && newestId === answeredId;
 }

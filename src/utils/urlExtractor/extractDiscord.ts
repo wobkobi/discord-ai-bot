@@ -4,6 +4,7 @@
 import { Block } from "@/types/block";
 import { stripQuery } from "@/utils/discordHelpers";
 import logger from "@/utils/logger";
+import { animatedImageBlocks } from "@/utils/urlExtractor/extractInlineImages";
 import { Message, StickerFormatType } from "discord.js";
 
 /** Abort attachment downloads that take longer than this. */
@@ -50,7 +51,8 @@ export function extractStickers(message: Message, blocks: Block[], seen: Set<str
 
 /**
  * Processes message attachments, embedding or skipping based on type: PNG/JPEG/WebP/GIF
- * images become image_url blocks and other image types a text note, PDFs become base64
+ * images become image_url blocks (an animated GIF or WebP its frame strip, with a note) and
+ * other image types a text note, PDFs become base64
  * file blocks, text becomes code blocks (truncated at 8000 chars).
  * @param message - The incoming Discord.js Message.
  * @param blocks - Array to append Block objects.
@@ -70,7 +72,9 @@ export async function extractAttachments(
     const mime = ct.split(";")[0]?.trim().toLowerCase() ?? "";
 
     if (VISION_IMAGE_TYPES.has(mime)) {
-      blocks.push({ type: "image_url", image_url: { url } });
+      const strip =
+        mime === "image/gif" || mime === "image/webp" ? await animatedImageBlocks(url) : null;
+      blocks.push(...(strip ?? [{ type: "image_url" as const, image_url: { url } }]));
       seen.add(key);
     } else if (mime.startsWith("image/")) {
       blocks.push({ type: "text", text: `[attachment: ${name} (type not supported)]` });

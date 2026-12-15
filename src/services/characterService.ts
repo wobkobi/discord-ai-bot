@@ -6,28 +6,35 @@ import { botLocale } from "@/config/locale";
 import { DATA_DIR } from "@/config/paths";
 import { activeExampleBank, type ExampleBank } from "@/services/exampleBank";
 import { favouriteGifsLine, gifLibraryFor } from "@/services/gifLibrary";
-import { mediaLabelsFor, type MediaLabels } from "@/services/mediaLabels";
+import { type MediaLabels, mediaLabelsFor } from "@/services/mediaLabels";
 import { gifGuide, personaEmoteLine } from "@/services/mediaPrompts";
 import { loadPeople, namesFor, usernameOf } from "@/services/peopleService";
 import {
   applyStyleRules,
   comparableLines,
+  drawStyleRules,
   flattenForMemory,
   formatCurrentTime,
+  hasGifLink,
   inlineLabel,
   matchCapitalStart,
   matchCommaShare,
   matchCurlyQuotes,
   matchLineBreaks,
+  ShareWindow,
   stripSpeakerLabel,
   stripTag,
   truncateForMemory,
-  type ShareTally,
 } from "@/services/promptFormat";
+import { type PlannedHabit, renderPlan, type ReplyPlan, rollReply } from "@/services/replyRoll";
 import { cloneMemory } from "@/store/cloneMemory";
 import type { ExampleExchange } from "@/types/exampleBank";
 import type { GeneralMemoryEntry } from "@/types/memory";
 import {
+  type CountedShare,
+  FOLLOW_UP_DEPTHS,
+  FOLLOW_UP_OUTCOMES,
+  type FollowUps,
   INSULT_REACTIONS,
   type InsultReaction,
   type InsultReactions,
@@ -36,14 +43,20 @@ import {
   type MediaUse,
   type NameAddress,
   type PersonaConfig,
+  type PictureReplies,
+  RE_PING_REACTIONS,
+  type ReactionSamples,
+  type RePingReaction,
+  SAMPLED_REACTIONS,
+  type Shares,
   type StyleRules,
 } from "@/types/persona";
-import { typingStats, type TypingStats } from "@/utils/dceExchanges";
-import { joinLines } from "@/utils/discordSend";
+import { isAllCaps, replyHas, typingStats, type TypingStats } from "@/utils/dceExchanges";
+import { burstCap, joinLines } from "@/utils/discordSend";
 import { getOptional } from "@/utils/env";
 import logger from "@/utils/logger";
-import { addressesByName, matchNameShare } from "@/utils/nameAddress";
-import { existsSync, readFileSync } from "fs";
+import { addressesByName, matchNameShare, readsAsWord } from "@/utils/nameAddress";
+import { existsSync, readFileSync, statSync } from "fs";
 import path from "path";
 
 /** Repo-local config folder, kept as a fallback so a plain checkout still runs. */
@@ -85,6 +98,10 @@ const KNOWN_PERSONA_KEYS = new Set([
   "mediaRates",
   "nameAddress",
   "typingStats",
+  "followUps",
+  "rePing",
+  "replyShare",
+  "pictureReplies",
   "comment",
 ]);
 
@@ -241,11 +258,33 @@ export function validatePersona(
   else if (record.typingStats != null) {
     logger.warn(`[characterService] Persona file ${file}: "typingStats" is malformed; ignoring it`);
   }
+  // Optional measured habits: a malformed one is dropped with a warning, the rest still load
+  const measured = {
+    followUps: validateFollowUps(record.followUps),
+    rePing: validateShares(record.rePing, RE_PING_REACTIONS),
+    replyShare: validateCountedShare(record.replyShare),
+    pictureReplies: validatePictureReplies(record.pictureReplies),
+  };
+  for (const [key, value] of Object.entries(measured)) {
+    if (value) Object.assign(persona, { [key]: value });
+    else if (record[key] != null) {
+      logger.warn(`[characterService] Persona file ${file}: "${key}" is malformed; ignoring it`);
+    }
+  }
   return persona;
 }
 
-/** Each {@link TypingStats} field: a whole count or length, or a share from 0 to 1. */
-const TYPING_FIELDS: Record<keyof TypingStats, "count" | "share"> = {
+/** {@link TypingStats} fields a stored record may lack; each is checked and kept on its own. */
+type OptionalTypingKey =
+  | "lengthDeciles"
+  | "medianLinesPerMulti"
+  | "p90LinesPerMulti"
+  | "allCaps"
+  | "stretched"
+  | "repeatedMarks";
+
+/** Each required {@link TypingStats} field: a whole count or length, or a share from 0 to 1. */
+const TYPING_FIELDS: Record<Exclude<keyof TypingStats, OptionalTypingKey>, "count" | "share"> = {
   lines: "count",
   replies: "count",
   medianReplyChars: "count",
@@ -265,10 +304,46 @@ const TYPING_FIELDS: Record<keyof TypingStats, "count" | "share"> = {
   apology: "share",
 };
 
+/** The optional number fields, checked like {@link TYPING_FIELDS}. */
+const OPTIONAL_TYPING_FIELDS: Record<
+  Exclude<OptionalTypingKey, "lengthDeciles">,
+  "count" | "share"
+> = {
+  medianLinesPerMulti: "count",
+  p90LinesPerMulti: "count",
+  allCaps: "share",
+  stretched: "share",
+  repeatedMarks: "share",
+};
+
+/**
+ * Whether a value is a whole count or length, or a share from 0 to 1.
+ * @param v - The value.
+ * @param kind - Which it should be.
+ * @returns True when it fits.
+ */
+function fitsField(v: unknown, kind: "count" | "share"): boolean {
+  if (typeof v !== "number" || !(v >= 0)) return false;
+  return kind === "count" ? Number.isInteger(v) : v <= 1;
+}
+
+/**
+ * Whether a value is nine length cut points: whole numbers, never negative, never falling.
+ * @param v - The value.
+ * @returns True when it is.
+ */
+function isDeciles(v: unknown): v is number[] {
+  return (
+    Array.isArray(v) &&
+    v.length === 9 &&
+    v.every((x, i) => Number.isInteger(x) && x >= 0 && (i === 0 || x >= (v[i - 1] as number)))
+  );
+}
+
 /**
  * Check the measured typing stats: whole counts that are never negative with at least one
- * reply, and every share between 0 and 1. Any bad part drops the whole record, as the reply
- * finishing reads the fields together.
+ * reply, and every share between 0 and 1. Any bad required part drops the whole record, as the
+ * reply finishing reads the fields together; a bad optional one is dropped on its own.
  * @param raw - The value from the file.
  * @returns The stats, or undefined when absent or malformed.
  */
@@ -276,13 +351,15 @@ function validateTypingStats(raw: unknown): TypingStats | undefined {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
   const r = raw as Record<string, unknown>;
   const fields = Object.entries(TYPING_FIELDS);
-  const valid = fields.every(([k, kind]) => {
-    const v = r[k];
-    if (typeof v !== "number" || !(v >= 0)) return false;
-    return kind === "count" ? Number.isInteger(v) : v <= 1;
-  });
+  const valid = fields.every(([k, kind]) => fitsField(r[k], kind));
   if (!valid || (r.replies as number) < 1) return undefined;
-  return Object.fromEntries(fields.map(([k]) => [k, r[k]])) as unknown as TypingStats;
+  const optional = Object.entries(OPTIONAL_TYPING_FIELDS).filter(([k, kind]) =>
+    fitsField(r[k], kind),
+  );
+  return Object.fromEntries([
+    ...[...fields, ...optional].map(([k]) => [k, r[k]]),
+    ...(isDeciles(r.lengthDeciles) ? [["lengthDeciles", r.lengthDeciles]] : []),
+  ]);
 }
 
 /**
@@ -352,20 +429,84 @@ function validateNameAddress(raw: unknown): NameAddress | undefined {
 }
 
 /**
- * Check one count-and-shares record: a positive count and a share for every reaction.
+ * Check one count-and-shares record: a positive count and a share for every outcome.
  * @param raw - The value from the file.
- * @returns The record, or undefined when malformed.
+ * @param keys - Every outcome the record must give a share for.
+ * @returns The record with only those outcomes, or undefined when absent or malformed.
  */
-function validateShares(
-  raw: unknown,
-): { n: number; shares: Record<InsultReaction, number> } | undefined {
+function validateShares<K extends string>(raw: unknown, keys: readonly K[]): Shares<K> | undefined {
   if (typeof raw !== "object" || raw === null) return undefined;
   const { n, shares } = raw as { n?: unknown; shares?: Record<string, unknown> };
   if (typeof n !== "number" || n < 1 || typeof shares !== "object" || shares === null) {
     return undefined;
   }
-  if (!INSULT_REACTIONS.every((r) => typeof shares[r] === "number")) return undefined;
-  return { n, shares: shares as Record<InsultReaction, number> };
+  if (!keys.every((r) => typeof shares[r] === "number")) return undefined;
+  return { n, shares: Object.fromEntries(keys.map((k) => [k, shares[k]])) as Record<K, number> };
+}
+
+/**
+ * Check the measured follow-ups; a malformed depth bucket is dropped on its own.
+ * @param raw - The value from the file.
+ * @returns The follow-ups, or undefined when absent or malformed.
+ */
+function validateFollowUps(raw: unknown): FollowUps | undefined {
+  const all = validateShares(raw, FOLLOW_UP_OUTCOMES);
+  if (!all) return undefined;
+  const rawDepths = (raw as { byDepth?: Record<string, unknown> }).byDepth;
+  const byDepth: FollowUps["byDepth"] = {};
+  for (const bucket of FOLLOW_UP_DEPTHS) {
+    const shares = validateShares(rawDepths?.[bucket], FOLLOW_UP_OUTCOMES);
+    if (shares) byDepth[bucket] = shares;
+  }
+  return { ...all, byDepth };
+}
+
+/**
+ * Check a count and a share: at least one counted and a share between 0 and 1.
+ * @param raw - The value from the file.
+ * @returns The record, or undefined when absent or malformed.
+ */
+function validateCountedShare(raw: unknown): CountedShare | undefined {
+  const r = raw as Partial<CountedShare> | null;
+  return Number.isInteger(r?.n) && r!.n! >= 1 && fitsField(r!.share, "share")
+    ? { n: r!.n!, share: r!.share! }
+    : undefined;
+}
+
+/**
+ * Check the measured picture replies: at least one counted and nine length cut points.
+ * @param raw - The value from the file.
+ * @returns The record, or undefined when absent or malformed.
+ */
+function validatePictureReplies(raw: unknown): PictureReplies | undefined {
+  const r = raw as Partial<PictureReplies> | null;
+  return Number.isInteger(r?.n) && r!.n! >= 1 && isDeciles(r!.deciles)
+    ? { n: r!.n!, deciles: r!.deciles }
+    : undefined;
+}
+
+/**
+ * Check the real answers kept per insult reaction: each needs a count and at least one line;
+ * non-text lines are dropped, and so are deciles that aren't nine cut points.
+ * @param raw - The `samples` value from the file.
+ * @returns The samples that hold, or undefined when none does.
+ */
+function validateSamples(raw: unknown): InsultReactions["samples"] {
+  if (typeof raw !== "object" || raw === null) return undefined;
+  const out: NonNullable<InsultReactions["samples"]> = {};
+  for (const r of SAMPLED_REACTIONS) {
+    const entry = (raw as Record<string, unknown>)[r] as Partial<ReactionSamples> | undefined;
+    const lines = Array.isArray(entry?.lines)
+      ? entry.lines.filter((l): l is string => typeof l === "string" && l.trim() !== "")
+      : [];
+    if (!Number.isInteger(entry?.n) || entry!.n! < 1 || !lines.length) continue;
+    out[r] = {
+      n: entry!.n!,
+      lines,
+      ...(isDeciles(entry!.deciles) ? { deciles: entry!.deciles } : {}),
+    };
+  }
+  return Object.keys(out).length ? out : undefined;
 }
 
 /**
@@ -374,15 +515,21 @@ function validateShares(
  * @returns The reactions, or undefined when absent or malformed.
  */
 function validateInsultReactions(raw: unknown): InsultReactions | undefined {
-  const all = validateShares(raw);
+  const all = validateShares(raw, INSULT_REACTIONS);
   if (!all) return undefined;
-  const kys = validateShares((raw as { kys?: unknown }).kys);
+  const kys = validateShares((raw as { kys?: unknown }).kys, INSULT_REACTIONS);
+  const samples = validateSamples((raw as { samples?: unknown }).samples);
   const sb = (raw as { slurBack?: { n?: unknown; share?: unknown } }).slurBack;
   const slurBack =
     typeof sb?.n === "number" && sb.n >= 1 && typeof sb.share === "number" && sb.share >= 0
       ? { n: sb.n, share: Math.min(sb.share, 1) }
       : undefined;
-  return { ...all, ...(kys ? { kys } : {}), ...(slurBack ? { slurBack } : {}) };
+  return {
+    ...all,
+    ...(kys ? { kys } : {}),
+    ...(slurBack ? { slurBack } : {}),
+    ...(samples ? { samples } : {}),
+  };
 }
 
 /**
@@ -421,6 +568,44 @@ export function normalisePersonaText(text: string): { text: string; fixes: strin
 }
 
 /**
+ * Read, validate and tidy one persona file.
+ * @param file - The file.
+ * @returns The persona.
+ * @throws {Error} When the file is unreadable, not valid JSON, or fails {@link validatePersona}.
+ */
+function readPersonaFile(file: string): PersonaConfig {
+  const persona = validatePersona(JSON.parse(readFileSync(file, "utf-8")), file);
+  const tidy = (field: "baseDescription" | "caricature"): void => {
+    const value = persona[field];
+    if (value === undefined) return;
+    const { text, fixes } = normalisePersonaText(value);
+    if (fixes.length) {
+      logger.warn(
+        `[characterService] Persona file ${file}: cleaned ${fixes.join(", ")} in ${field}; fix the file to silence this`,
+      );
+    }
+    persona[field] = text;
+  };
+  tidy("baseDescription");
+  tidy("caricature");
+  return persona;
+}
+
+/**
+ * The file's modified time, for spotting an edit.
+ * @param file - The file, or null.
+ * @returns The time in ms, or null when there is no file or it can't be read.
+ */
+function mtimeOf(file: string | null): number | null {
+  if (!file) return null;
+  try {
+    return statSync(file).mtimeMs;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Loads the persona config, falling back to an empty persona when no file exists.
  * @returns The parsed persona config and the file it came from (null when none exists).
  * @throws {Error} When the file is unreadable, not valid JSON, or fails {@link validatePersona}.
@@ -432,20 +617,7 @@ function loadPersona(): { persona: PersonaConfig; file: string | null } {
     return { persona: { cloneUserId: "", baseDescription: "" }, file: null };
   }
   try {
-    const persona = validatePersona(JSON.parse(readFileSync(file, "utf-8")), file);
-    const tidy = (field: "baseDescription" | "caricature"): void => {
-      const value = persona[field];
-      if (value === undefined) return;
-      const { text, fixes } = normalisePersonaText(value);
-      if (fixes.length) {
-        logger.warn(
-          `[characterService] Persona file ${file}: cleaned ${fixes.join(", ")} in ${field}; fix the file to silence this`,
-        );
-      }
-      persona[field] = text;
-    };
-    tidy("baseDescription");
-    tidy("caricature");
+    const persona = readPersonaFile(file);
     logger.info(`[characterService] Persona loaded from ${file}`);
     return { persona, file };
   } catch (err: unknown) {
@@ -455,7 +627,10 @@ function loadPersona(): { persona: PersonaConfig; file: string | null } {
 }
 
 const loaded = loadPersona();
-const persona = loaded.persona;
+/** The persona in use; {@link refreshPersona} swaps in an edited file. */
+let persona = loaded.persona;
+/** The file the persona in use came from, and its modified time then. */
+let personaRead = { file: loaded.file, mtimeMs: mtimeOf(loaded.file) };
 
 /** ID of the clone user, whose recent messages are the style samples in persona mode. */
 export const cloneUserId = persona.cloneUserId;
@@ -468,6 +643,94 @@ export const personaExamplesFile = path.resolve(
   loaded.file ? path.dirname(loaded.file) : DATA_DIR,
   persona.examplesFile ?? "persona-examples.json",
 );
+
+/** What {@link refreshPersona} did. */
+export interface PersonaRefresh {
+  /** Unchanged file, a new persona in use, or an edit that failed and kept the old one. */
+  status: "unchanged" | "reloaded" | "failed";
+  /** Fields the edit changed that only take effect after a restart. */
+  needsRestart: Array<"cloneUserId" | "examplesFile">;
+}
+
+/** The file and modified time of the last failed load, so it is logged once and not per reply. */
+let failedRead: { file: string; mtimeMs: number } | null = null;
+
+/**
+ * Re-read the persona file when its modified time has changed, so an edit to the description,
+ * caricature, style rules or measured fields applies from the next reply; the windows carry on,
+ * resized to the new shares. `cloneUserId` and `examplesFile` stay as loaded at startup, since the
+ * bank, catch-up and clone memory were set up from them. A file that fails to load keeps the
+ * persona in use and is tried again on the next reply, as it may have been caught half-written.
+ * @param file - The persona file; the one loaded at startup by default.
+ * @returns What happened.
+ */
+export function refreshPersona(file: string | null = loaded.file): PersonaRefresh {
+  const mtimeMs = mtimeOf(file);
+  if (!file || mtimeMs === null || (file === personaRead.file && mtimeMs === personaRead.mtimeMs)) {
+    return { status: "unchanged", needsRestart: [] };
+  }
+  let next: PersonaConfig;
+  try {
+    next = readPersonaFile(file);
+  } catch (err) {
+    if (failedRead?.file !== file || failedRead.mtimeMs !== mtimeMs) {
+      failedRead = { file, mtimeMs };
+      logger.warn(
+        `[characterService] Persona file ${file} changed but could not be loaded; keeping the persona in use:`,
+        err,
+      );
+    }
+    return { status: "failed", needsRestart: [] };
+  }
+  failedRead = null;
+  personaRead = { file, mtimeMs };
+  const needsRestart: PersonaRefresh["needsRestart"] = [];
+  if (next.cloneUserId !== loaded.persona.cloneUserId) needsRestart.push("cloneUserId");
+  if (next.examplesFile !== loaded.persona.examplesFile) needsRestart.push("examplesFile");
+  if (needsRestart.length) {
+    logger.warn(
+      `[characterService] Persona file ${file}: ${needsRestart.join(" and ")} changed; restart the bot for that to apply`,
+    );
+  }
+  next.cloneUserId = loaded.persona.cloneUserId;
+  if (loaded.persona.examplesFile === undefined) delete next.examplesFile;
+  else next.examplesFile = loaded.persona.examplesFile;
+  persona = next;
+  logger.info(`[characterService] Persona reloaded from ${file}`);
+  return { status: "reloaded", needsRestart };
+}
+
+/**
+ * The persona's measured follow-ups, in persona mode only.
+ * @returns The follow-ups, or undefined outside persona mode or when the file has none.
+ */
+export function personaFollowUps(): FollowUps | undefined {
+  return getBotMode() === "persona" ? persona.followUps : undefined;
+}
+
+/**
+ * How the persona answers a chase after leaving someone, in persona mode only.
+ * @returns The shares, or undefined outside persona mode or when the file has none.
+ */
+export function personaRePing(): Shares<RePingReaction> | undefined {
+  return getBotMode() === "persona" ? persona.rePing : undefined;
+}
+
+/**
+ * The persona's share of answers sent as a Discord reply, in persona mode only.
+ * @returns The share, or undefined outside persona mode or when the file has none.
+ */
+export function personaReplyShare(): CountedShare | undefined {
+  return getBotMode() === "persona" ? persona.replyShare : undefined;
+}
+
+/**
+ * Most messages one persona reply's lines may go out as, from the person's own bursts.
+ * @returns The cap, by {@link burstCap}.
+ */
+export function personaLineCap(): number {
+  return burstCap(activeBankStats()?.p90LinesPerMulti);
+}
 
 /**
  * The loaded persona's measured media rates, in persona mode only: other modes keep the fixed
@@ -495,12 +758,136 @@ export function getStyleRules(): StyleRules | undefined {
   return getBotMode() === "persona" ? persona.styleRules : undefined;
 }
 
-/** Replies sent and replies sent with a comma, since start, for {@link matchCommaShare}. */
-const commaTally: ShareTally = { replies: 0, kept: 0 };
-/** Replies sent so far on more than one line, held to the measured multi-line share. */
-const lineTally: ShareTally = { replies: 0, kept: 0 };
-/** Replies sent so far calling the person answered by name, held to the measured share. */
-const nameTally: ShareTally = { replies: 0, kept: 0 };
+/** Habits held to the person's share by a window over the persona's recently sent replies. */
+type WindowedHabit = PlannedHabit | "comma" | "name";
+
+/** One {@link ShareWindow} per held habit, filled only by replies that were sent. */
+let windows = freshWindows();
+
+/**
+ * A window per held habit, each not yet primed.
+ * @param rng - Random source in [0, 1) for where each window's primed marks sit.
+ * @returns The windows.
+ */
+function freshWindows(rng: () => number = Math.random): Record<WindowedHabit, ShareWindow> {
+  const window = (): ShareWindow => new ShareWindow(undefined, rng);
+  return {
+    multiLine: window(),
+    question: window(),
+    emoji: window(),
+    laugh: window(),
+    gif: window(),
+    sticker: window(),
+    caps: window(),
+    comma: window(),
+    name: window(),
+  };
+}
+
+/**
+ * Start every window afresh, as a restart does, so the smoke test sees a fresh start.
+ * @param rng - Random source in [0, 1) for priming, seeded in tests.
+ */
+export function resetPersonaWindows(rng?: () => number): void {
+  windows = freshWindows(rng);
+}
+
+/**
+ * The person's share of replies with each held habit, from the loaded persona. A habit with
+ * no measure is absent and never held.
+ * @returns The shares.
+ */
+function habitShares(): Partial<Record<WindowedHabit, number>> {
+  const stats = activeBankStats();
+  const rates = persona.mediaRates;
+  const perReply = (uses: number): number | undefined =>
+    rates && rates.replies > 0 ? Math.min(1, uses / rates.replies) : undefined;
+  const shares: Partial<Record<WindowedHabit, number | undefined>> = {
+    ...(stats
+      ? {
+          multiLine: stats.multiLine,
+          question: stats.question,
+          emoji: stats.emoji,
+          laugh: stats.laugh,
+          comma: stats.comma,
+          caps: stats.allCaps,
+        }
+      : {}),
+    gif: rates && perReply(rates.gif.uses),
+    sticker: rates && perReply(rates.sticker.uses),
+    name: persona.nameAddress?.share,
+  };
+  return Object.fromEntries(Object.entries(shares).filter(([, v]) => v !== undefined));
+}
+
+/** What {@link rollPersonaReply} is told about the message and the caller's choices. */
+export interface PersonaRollOptions {
+  /** The message answered holds a picture. */
+  picture?: boolean;
+  /** Joining in unprompted. */
+  interject?: boolean;
+  /** How to answer a chase after a message left unanswered. */
+  rePing?: RePingReaction;
+  /** A GIF can be sent: a GIPHY key or the person's GIF library. */
+  gif?: boolean;
+  /** A sticker can be sent: the server has some. */
+  sticker?: boolean;
+}
+
+/**
+ * Roll the plan for one persona reply ({@link rollReply}) from the loaded persona and the
+ * windows of what it sent lately.
+ * @param options - The message and the caller's choices.
+ * @param rng - Random source in [0, 1), swappable for tests.
+ * @returns The plan, or undefined outside persona mode or with no typing stats to roll from.
+ */
+export function rollPersonaReply(
+  options: PersonaRollOptions = {},
+  rng: () => number = Math.random,
+): ReplyPlan | undefined {
+  const stats = activeBankStats();
+  if (getBotMode() !== "persona" || !stats) return undefined;
+  const shares = habitShares();
+  const under = (habit: PlannedHabit): boolean => {
+    const share = shares[habit];
+    return share === undefined || windows[habit].under(share);
+  };
+  return rollReply(
+    {
+      stats,
+      ...(options.picture && persona.pictureReplies
+        ? { pictureDeciles: persona.pictureReplies.deciles }
+        : {}),
+      under: {
+        multiLine: shares.multiLine !== undefined && under("multiLine"),
+        question: under("question"),
+        emoji: under("emoji"),
+        laugh: under("laugh"),
+        gif: !!options.gif && under("gif"),
+        sticker: !!options.sticker && under("sticker"),
+        caps: shares.caps !== undefined && under("caps"),
+      },
+      ...(persona.insultReactions ? { insult: persona.insultReactions } : {}),
+      ...(options.interject && persona.mediaRates
+        ? { reactionShare: reactionShareOf(persona.mediaRates) }
+        : {}),
+      ...(options.rePing ? { rePing: options.rePing } : {}),
+      interject: !!options.interject,
+    },
+    rng,
+  );
+}
+
+/**
+ * Share of the person's messages that are reactions: reactions added over reactions and
+ * messages sent, both counted by the builder over the same export.
+ * @param rates - Their measured media rates.
+ * @returns The share, 0 with nothing counted.
+ */
+function reactionShareOf(rates: MediaRates): number {
+  const total = rates.reactions.uses + rates.messages;
+  return total ? rates.reactions.uses / total : 0;
+}
 
 /** What {@link finishPersonaReply} knows about the reply beyond its text. */
 export interface PersonaReplyContext {
@@ -509,10 +896,21 @@ export interface PersonaReplyContext {
    * the measured share can be taken off. None skips the check.
    */
   answeredNames?: readonly string[];
+  /** The reply's plan, from {@link rollPersonaReply}; none keeps the running line hold. */
+  plan?: ReplyPlan;
 }
 
-/** Bank replies to other people that must open or close with a display name to call it a word. */
-const WORD_NAME_MIN_REPLIES = 2;
+/** A finished reply and how to count it once it is sent. */
+export interface FinishedReply {
+  text: string;
+  /**
+   * Count the reply in every window, by what its text holds; call only once it was sent.
+   * Calls after the first do nothing.
+   * @param sent - What went out with the text.
+   * @param sent.sticker - Whether a sticker was sent with it.
+   */
+  commit: (sent?: { sticker?: boolean }) => void;
+}
 
 /** Whether each display-name form reads as the clone's own word, per loaded bank. */
 const bankWordNames = new WeakMap<ExampleBank, Map<string, boolean>>();
@@ -543,12 +941,10 @@ export function answeredNameForms(
     const key = `${user}\n${name.toLowerCase()}`;
     let word = known.get(key);
     if (word === undefined) {
-      let edges = 0;
-      for (const ex of bank.examples) {
-        if (ex.context.at(-1)?.name.toLowerCase() === user) continue;
-        if (addressesByName(ex.reply, [], [name]) && ++edges >= WORD_NAME_MIN_REPLIES) break;
-      }
-      word = edges >= WORD_NAME_MIN_REPLIES;
+      const toOthers = bank.examples
+        .filter((ex) => ex.context.at(-1)?.name.toLowerCase() !== user)
+        .map((ex) => ex.reply);
+      word = readsAsWord(name, toOthers);
       known.set(key, word);
     }
     return !word;
@@ -559,58 +955,88 @@ export function answeredNameForms(
 /**
  * Finish a reply in persona mode: drop a "name:" label the model copied from the examples, then
  * hold names, line breaks, commas, curly quotes and line starts to the person's measured rates,
- * which the model ignores when only told them. styleRules overrides commas and quotes. Other
- * modes are unchanged.
+ * which the model ignores when only told them. styleRules overrides the drawn style, except that a
+ * planned shout is never lowercased. Other modes are unchanged. Nothing is counted until `commit`
+ * is called after the send.
  * @param text - The reply about to be sent.
- * @param context - Who the reply answers, for holding names to the measured share.
- * @returns The reply as it should go out.
+ * @param context - Who the reply answers, and the reply's plan.
+ * @returns The reply as it should go out, and its commit.
  */
-export function finishPersonaReply(text: string, context: PersonaReplyContext = {}): string {
-  if (getBotMode() !== "persona") return text;
+export function finishPersonaReply(text: string, context: PersonaReplyContext = {}): FinishedReply {
+  if (getBotMode() !== "persona") return { text, commit: () => {} };
   const labels = [persona.name, cloneUsername(persona.cloneUserId), activeExampleBank()?.name];
   const stats = activeBankStats();
-  const measured: StyleRules = stats ? { stripCommas: stats.comma < 0.03 } : {};
-  const rules = { ...measured, ...persona.styleRules };
+  const shares = habitShares();
+  const answered =
+    persona.nameAddress && context.answeredNames?.length ? context.answeredNames : [];
   let out = stripSpeakerLabel(
     text,
     labels.filter((n): n is string => !!n),
   );
   // Before the comma step, so the comma that set a stripped name off is not counted as kept
-  if (persona.nameAddress && context.answeredNames?.length) {
-    out = matchNameShare(out, context.answeredNames, persona.nameAddress.share, nameTally);
-  }
+  if (answered.length) out = matchNameShare(out, answered, shares.name ?? 0, windows.name);
+  let capitalShare: number | undefined;
+  let rules = persona.styleRules;
   if (stats) {
+    const drawn = drawStyleRules(stats, persona.styleRules);
+    rules = drawn.rules;
+    capitalShare = drawn.capitalShare;
+    // A planned shout keeps its capitals: no lowercase draw and no line-start matching
+    if (context.plan?.caps) {
+      rules = { ...rules, lowercase: false };
+      capitalShare = undefined;
+    }
     // Curly quotes go at the measured rate unless styleRules sets straightQuotes either way
     if (rules.straightQuotes === undefined) out = matchCurlyQuotes(out, stats.curlyOfQuoted);
-    // Before the style rules, so a full stop left at a new line end is stripped with the rest.
-    // The model writes several lines or sentences far more often than they do, so both ways
-    // are held to the running share of multi-line replies: under it a one-liner may split at
-    // their rate, at or over it a burst the model wrote is joined into one line
-    lineTally.replies++;
-    const under = lineTally.kept < stats.multiLine * lineTally.replies;
-    if (!out.includes("\n")) {
-      if (under) out = matchLineBreaks(out, stats.splitOfMulti);
-    } else if (!under) {
-      out = joinLines(out);
+    // Before the style rules, so a full stop left at a new line end is stripped with the rest
+    const lines = context.plan?.lines;
+    if (lines === 1) out = joinLines(out);
+    else if (lines === undefined) {
+      // No plan for lines: the model writes several lines or sentences far more often than
+      // they do, so both ways are held to the window: under it a one-liner may split at their
+      // rate, at or over it a burst the model wrote is joined into one line
+      const under = windows.multiLine.under(stats.multiLine);
+      if (!out.includes("\n")) {
+        if (under) out = matchLineBreaks(out, stats.splitOfMulti);
+      } else if (!under) {
+        out = joinLines(out);
+      }
     }
-    if (out.includes("\n")) lineTally.kept++;
     if (!rules.stripCommas && persona.styleRules?.stripCommas === undefined) {
-      out = matchCommaShare(out, stats.comma, commaTally);
+      out = matchCommaShare(out, stats.comma, windows.comma);
     }
   }
   const styled = applyStyleRules(out, rules);
-  // Someone who capitalises almost always or almost never is left to the prompt and rules
-  return stats && !rules.lowercase && stats.capitalStart > 0.05 && stats.capitalStart < 0.95
-    ? matchCapitalStart(styled, stats.capitalStart)
-    : styled;
+  const final = capitalShare === undefined ? styled : matchCapitalStart(styled, capitalShare);
+  let committed = false;
+  const commit = (sent: { sticker?: boolean } = {}): void => {
+    if (committed) return;
+    committed = true;
+    const holds: Partial<Record<WindowedHabit, boolean>> = {
+      multiLine: replyHas(final, "multiLine"),
+      question: replyHas(final, "question"),
+      emoji: replyHas(final, "emoji"),
+      laugh: replyHas(final, "laugh"),
+      comma: replyHas(final, "comma"),
+      caps: isAllCaps(final),
+      gif: hasGifLink(final),
+      sticker: !!sent.sticker,
+      ...(answered.length ? { name: addressesByName(final, answered, answered) } : {}),
+    };
+    for (const [habit, had] of Object.entries(holds) as Array<[WindowedHabit, boolean]>) {
+      const share = shares[habit];
+      if (share !== undefined) windows[habit].push(had, share);
+    }
+  };
+  return { text: final, commit };
 }
 
 /**
  * The insult line for persona mode, from the reactions the builder measured. The model judges
  * whether a message is an insult; the shares are the real person's floor, since its own reflex
- * is to apologise or laugh along. The caricature hits back a little more often than they did,
- * capped at 15 points over, since at "twice as often" the model answered nearly every jab with a
- * crafted roast. The bot always answers, so ignoring one becomes letting it slide.
+ * is to apologise or laugh along. Which way a reply takes one is rolled per reply by
+ * {@link rollPersonaReply} and said in the last system message. The bot always answers, so
+ * ignoring one becomes letting it slide.
  * @param reactions - Measured reactions.
  * @param cloneName - Name the clone goes by in the prompt.
  * @returns The line.
@@ -630,24 +1056,9 @@ export function insultRule(reactions: InsultReactions, cloneName: string): strin
   const slur = slurBack
     ? `Of the ${slurBack.n} real ${slurBack.n === 1 ? "time" : "times"} they hit back at someone who called them a slur, they threw one back ${Math.round(slurBack.share * slurBack.n)}; when you hit back at one, match that, and never do it more often than they did.`
     : "Called a slur, a hit back can throw one back if the persona says you use them.";
-  // Tenths read better to the model than a percentage target; never every time
-  const hitBackTenths = Math.min(
-    9,
-    Math.max(
-      1,
-      Math.round(10 * Math.min(reactions.shares.hitBack * 1.5, reactions.shares.hitBack + 0.15)),
-    ),
-  );
-  // The rest split by their own brush-off to ignore ratio; left unsplit, the model always picks
-  // the brush-off and turns it into a quip
-  const { brushOff, ignore } = reactions.shares;
-  const restTenths = 10 - hitBackTenths;
-  const brushOffTenths =
-    brushOff + ignore > 0 ? Math.round((restTenths * brushOff) / (brushOff + ignore)) : restTenths;
-  const ignoreTenths = restTenths - brushOffTenths;
   return [
     `For reference, how the real ${cloneName} takes an insult, measured over ${reactions.n} real times someone insulted them: they ${rates(reactions)}.${kys} This rule overrides anything the persona or caricature says about how often or how hard they hit back, whoever the insult comes from.`,
-    `When someone insults you, hit back about ${hitBackTenths} times in 10, brush it off about ${brushOffTenths} in 10 and let about ${ignoreTenths} in 10 slide, and never back down or get hurt more often than they did.${reactions.kys ? " Treat a kys the same way." : ""} A comeback is blunt and quick like theirs, never a crafted punchline, wordplay or a roast written to impress. Friends here call each other names in passing: when a jab rides along with a real question or point, answer that point the way they would, and let the jab slide or add a short one; only a message that is just an insult can get a hit back, and a hit back is one short line. Hitting back is as mean as what they said; brushing it off is flat or deadpan; hurt is short and put out, never a lecture. ${slur} You always reply, and always to the person who said it: where they ignored it, don't mention the insult at all: reply to anything else in their message, or with a short line no longer than your usual reply, as if the jab wasn't there, never carrying on a conversation you were having with someone else.`,
+    `When someone insults you, the last system message says how to take it this time: hit back, brush it off or let it slide. Never back down or get hurt more often than they did.${reactions.kys ? " Treat a kys the same way." : ""} A comeback is blunt and quick like theirs, never a crafted punchline, wordplay or a roast written to impress. Friends here call each other names in passing: when a jab rides along with a real question or point, answer that point the way they would, and let the jab slide or add a short one; only a message that is just an insult can get a hit back, and a hit back is one short line. Hitting back is as mean as what they said; brushing it off is flat or deadpan; hurt is short and put out, never a lecture. ${slur} You always reply, and always to the person who said it: where they ignored it, don't mention the insult at all: reply to anything else in their message, or with a short line no longer than your usual reply, as if the jab wasn't there, never carrying on a conversation you were having with someone else.`,
   ].join(" ");
 }
 
@@ -775,7 +1186,7 @@ export function voiceRule(
   return `Length and habits, measured over ${stats.replies} of ${cloneName}'s real replies: half are under ${stats.medianReplyChars} characters and 9 in 10 under ${stats.p90ReplyChars}; ${pct(stats.multiLine)} run to more than one line and ${pct(stats.capitalStart)} start with a capital letter; ${list(
     habits.map(([text]) => text),
     "and",
-  )}. Keep your replies at these rates${most}. Most real replies make one point, an answer or a reaction or a jab, not one followed by another. Go longer only when asked for detail, code or steps, and stay under 1800 characters.`;
+  )}. Keep your replies at these rates${most}. The last system message says what this one reply holds (its length, its lines, and whether it may ask, laugh or use an emoji); that wins over these rates. Most real replies make one point, an answer or a reaction or a jab, not one followed by another. Go longer only when asked for detail, code or steps, and stay under 1800 characters.`;
 }
 
 /** Measured stats per loaded bank; catch-up swaps in a new bank object, which is measured afresh. */
@@ -960,7 +1371,7 @@ export function getSystemPrompt(
       // Every trait in the sheet otherwise turns up in nearly every reply: a catchphrase the
       // person uses in under 1% of messages came out in about half of them
       sections.push(
-        `The persona sums up months of ${cloneName}'s chat. Most single messages show none of its catchphrases, emotes or pet topics, so use each only where it fits and rarely twice in one conversation. Never repeat a demand, insult or bit your own earlier messages in the chat already made; say something new or drop it. You are the caricature: when a moment comes up that the real person would react to, you go further than they would (ruder, cruder, more opinionated), as the caricature says, in their own words and message length; you never react more often than they do. How often you hit back at an insult is set by the insult rule below, not the caricature. When a message is unclear, react, guess or move on as they would; don't ask what someone means. You are one of the friends, not an assistant. A question about the people here (who they are, what they're like, even their gender) gets a friend's answer: straight only if the persona, <nicknames> or chat says it, otherwise a shrug or a joke, never a line about what you have been told, what you know or what you will or won't guess or assume. Caught out on something you said, don't explain yourself or walk it back, and apologise no more often than they do: mostly let it go flat or shrug, sometimes double down, the way they react when told they're wrong.`,
+        `The persona sums up months of ${cloneName}'s chat. Most single messages show none of its catchphrases, emotes or pet topics, so use each only where it fits and rarely twice in one conversation. Never repeat a demand, insult or bit your own earlier messages in the chat already made; say something new or drop it. You are the caricature: when a moment comes up that the real person would react to, you go further than they would (ruder, cruder, more opinionated), as the caricature says, in their own words and message length; you never react more often than they do. How often you hit back at an insult is set by the insult rule below, not the caricature. When a message is unclear, guess or shrug it off as they would; don't ask what someone means. You are one of the friends, not an assistant. A question about the people here (who they are, what they're like, even their gender) gets a friend's answer: straight only if the persona, <nicknames> or chat says it, otherwise a shrug or a joke, never a line about what you have been told, what you know or what you will or won't guess or assume. Caught out on something you said, don't explain yourself or walk it back, and apologise no more often than they do: mostly let it go flat or shrug, sometimes double down, the way they react when told they're wrong.`,
       );
     }
     const caricature = p.caricature?.trim();
@@ -1066,6 +1477,8 @@ export interface DynamicPromptOptions {
    * whether the history holds the bot's own lines to someone else.
    */
   newExchange?: { from: string; botSpoke: boolean };
+  /** What this reply holds, from {@link rollPersonaReply}; said last. */
+  plan?: ReplyPlan;
 }
 
 /** Longest name of a person or bot written into a system message. */
@@ -1075,8 +1488,10 @@ const MAX_NAME_CHARS = 40;
  * Build the dynamic system message, sent last among the system messages because it changes
  * on every call: the current time, the instruction to join in when interjecting, a note when
  * the real person the persona imitates is the one talking, and one when the message starts a
- * new exchange. The only interjecting caller always enables reactions, so the line offers one.
- * @param options - Interjection flag, the clone's label when speaking, and the new-exchange note.
+ * new exchange, then what this reply holds. The only interjecting caller always enables
+ * reactions, so the line offers one.
+ * @param options - Interjection flag, the clone's label when speaking, the new-exchange note
+ *   and the reply's plan.
  * @returns The system message text.
  */
 export function getDynamicSystemPrompt(options: DynamicPromptOptions): string {
@@ -1097,6 +1512,7 @@ export function getDynamicSystemPrompt(options: DynamicPromptOptions): string {
       `The message you answer replies to nothing in <channel_history>: it starts a new exchange with ${from}, so answer only what they say.${options.newExchange.botSpoke ? " Your own lines there went to whoever you were answering then, not to them." : ""}`,
     );
   }
+  if (options.plan) sections.push(renderPlan(options.plan));
   return sections.join("\n\n");
 }
 

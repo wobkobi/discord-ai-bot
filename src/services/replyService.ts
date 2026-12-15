@@ -24,6 +24,8 @@ import {
   personaExamplesFile,
   personaMediaRates,
   recentCloneMessages,
+  refreshPersona,
+  rollPersonaReply,
   serverMediaLabels,
 } from "@/services/characterService";
 import { pickExamples, requireExampleBank } from "@/services/exampleBank";
@@ -40,11 +42,17 @@ import {
   withoutBotExchange,
   type HistoryMessage,
 } from "@/services/promptFormat";
+import { enforcePlan, exampleFits, reAskFor, type ReplyPlan } from "@/services/replyRoll";
 import { ensureCloneMemoryLoaded } from "@/store/cloneMemory";
 import { userMemory } from "@/store/userMemory";
 import { Block } from "@/types/block";
 import { ChatMessage } from "@/types/chat";
-import { applyDiscordMarkdownFormatting, hasSendable } from "@/utils/discordHelpers";
+import type { RePingReaction } from "@/types/persona";
+import {
+  applyDiscordMarkdownFormatting,
+  hasSendable,
+  resolveReactTag,
+} from "@/utils/discordHelpers";
 import { getOptional, getRequired } from "@/utils/env";
 import { loadUserMemory } from "@/utils/fileUtils";
 import {
@@ -66,9 +74,31 @@ const MAX_MEMORY_ENTRIES = parseInt(getOptional("MAX_MEMORY_ENTRIES") || "50", 1
  */
 const MAX_GIF_ATTEMPTS = 3;
 
-/** Added to the request when a reply came out as nothing that could be sent. */
+/**
+ * Added to the request when a reply to someone who spoke to the bot came out as nothing that
+ * could be sent. It names no reaction tag, as those replies are never offered one.
+ */
 const WORDS_ONLY_NOTE =
-  "Your last attempt was only a GIF, sticker or reaction that could not be sent. Answer in words this time: no [GIF: ...], [STICKER: ...] or [REACT: ...].";
+  "Your last attempt had nothing that could be sent. Answer in words this time: no [GIF: ...] or [STICKER: ...], and no reaction.";
+
+/**
+ * Added to the request when a reply repeats a run of words from one of the bot's recent
+ * messages in the channel.
+ * @param run - The repeated words.
+ * @returns The note.
+ */
+function repeatNote(run: string): string {
+  return `You already said "${run}" in this chat. Say something else this time, not those words again.`;
+}
+
+/**
+ * Added to the request when a reply reuses one of the real lines shown beside the insult line.
+ * @param line - The real line it reused.
+ * @returns The note.
+ */
+function copyNote(line: string): string {
+  return `"${line.replace(/\s*\n\s*/g, " ").trim()}" is one of their real lines. Say it another way this time.`;
+}
 
 /** One entry of the request's messages array, text-only or multimodal. */
 type RequestMessage = PromptMessage;
@@ -406,10 +436,17 @@ export interface ReplyOptions {
   stickerNames?: string[];
   /** True when the bot chimes in unprompted rather than answering a mention or reply. */
   interject?: boolean;
-  /** True when the reply can react to the message, so the model is told about `[REACT: ...]`. */
-  reactions?: boolean;
   /** Nicknames and real names of people in the conversation, where they add to the username. */
   nicknames?: Nickname[];
+  /** Persona mode: how to answer someone chasing a message the bot left unanswered. */
+  rePing?: RePingReaction;
+  /**
+   * Persona mode: the bot's last sent messages in this channel, newest last. A reply sharing a
+   * run of words with one is asked for once more.
+   */
+  recentOwn?: readonly string[];
+  /** Persona mode: URLs of the GIFs the bot sent lately in this channel, never picked again. */
+  recentGifs?: readonly string[];
 }
 
 /** What a person goes by besides the username they are labelled with. */
@@ -514,6 +551,17 @@ export interface GeneratedReply {
    * but must not record it as the assistant's turn in the thread or in memory.
    */
   failed: boolean;
+  /** Persona mode: what this reply was told to hold, for finishing and counting it. */
+  plan?: ReplyPlan;
+  /** The run of words repeated from a recent message that made the reply be asked for again. */
+  repeated?: string;
+  /** The shown real insult answer the reply reused, which made it be asked for again. */
+  copied?: string;
+  /**
+   * Why a reply to someone who spoke to the bot has nothing to send, even after the words-only
+   * retry; `text` is empty and nothing should go out. Already logged.
+   */
+  unsendable?: string;
 }
 
 /** The prior turns of a reply chain, as {@link buildReplyChain} returns them. */
@@ -630,6 +678,8 @@ export async function generateReply(
     }
   }
 
+  // An edited persona file applies from this reply on
+  refreshPersona();
   const mode = getBotMode();
   const { model: modelName, baseModel } = replyModels();
   const noVision = !modelHasVision();
@@ -666,9 +716,40 @@ export async function generateReply(
   const mediaRates = personaMediaRates();
   const labels = serverMediaLabels();
 
-  // Fixed per bot and guild, so it extends the cacheable prefix; resolveReactTag acts on the tag
-  if (options.reactions) {
-    messages.push({ role: "system", content: reactionPrompt(mediaRates, emoteNames, labels) });
+  // Persona mode posts GIFs the person really sent before searching Giphy
+  const gifLibrary = mode === "persona" ? gifLibraryFor(personaExamplesFile) : null;
+  const gifSource = gifLibrary
+    ? librarySource(gifLibrary, ai, new Set(options.recentGifs ?? []))
+    : undefined;
+
+  // What this reply holds, rolled from the person's rates; undefined outside persona mode
+  const plan = rollPersonaReply({
+    picture: blocks.some((b) => b.type === "image_url"),
+    interject: options.interject === true,
+    ...(options.rePing ? { rePing: options.rePing } : {}),
+    gif: !!(getOptional("GIPHY_API_KEY") || gifLibrary),
+    sticker: stickerNames.length > 0,
+  });
+
+  /**
+   * Hold a reply to its plan. A reply to someone who spoke to the bot loses any reaction tag in
+   * every mode, so a bare tag leaves nothing sendable and goes to the words-only retry.
+   * @param text - Reply text from the model.
+   * @returns The reply as allowed.
+   */
+  const held = (text: string): string => {
+    const planned = plan ? enforcePlan(text, plan) : text;
+    return options.interject ? planned : resolveReactTag(planned, null).text;
+  };
+
+  // Only an interjection may react: someone who spoke to the bot always gets words, so naming
+  // the tag there would only teach it. Fixed per bot and guild, so it extends the cacheable
+  // prefix; resolveReactTag acts on the tag.
+  if (options.interject) {
+    messages.push({
+      role: "system",
+      content: reactionPrompt(mediaRates, emoteNames, labels, !!plan && plan.reaction !== "free"),
+    });
   }
 
   // Listed by name only: the model never sees IDs, so it cannot copy a stale one, and
@@ -716,6 +797,7 @@ export async function generateReply(
         mode === "persona" && cloneUserId && currentTurn?.userId === cloneUserId
           ? userName
           : undefined,
+      plan,
     }),
   });
 
@@ -760,7 +842,8 @@ export async function generateReply(
       }),
       ...history.filter((m) => m.authorId === cloneUserId).map((m) => m.content),
     ];
-    const examples = formatExampleBlock(await pickExamples(ai, bank, query), cloneName, cloneSaid);
+    const picked = await pickExamples(ai, bank, query, plan && exampleFits(plan));
+    const examples = formatExampleBlock(picked, cloneName, cloneSaid);
     const voice = [examples, getStyleSamples(options.botName, options.scope, shown)]
       .filter(Boolean)
       .join("\n\n");
@@ -834,7 +917,8 @@ export async function generateReply(
       ...(effort ? { effort } : {}),
       user: userId,
       // The first system message is the same for every reply in this bot and mode, and the
-      // reaction prompt and rosters after it for every reply in this server
+      // rosters after it (with the reaction prompt on an interjection) for every reply in this
+      // server
       cachePrefix: true,
       cacheSystemCount: fixedSystemCount,
     });
@@ -844,9 +928,6 @@ export async function generateReply(
   // so a GIF re-roll does not pay for another model_not_found round trip
   let activeModel = modelName;
   const gifDeadline = Date.now() + GIF_LOOKUP_BUDGET_MS;
-  // Persona mode posts GIFs the person really sent before searching Giphy
-  const gifLibrary = mode === "persona" ? gifLibraryFor(personaExamplesFile) : null;
-  const gifSource = gifLibrary ? librarySource(gifLibrary, ai) : undefined;
 
   // Recoveries tried before a failure reaches the user, each at most once per reply. A
   // degraded request stays degraded for any GIF re-roll, since the same input would fail
@@ -968,6 +1049,32 @@ export async function generateReply(
     return { text, buffers };
   };
 
+  // Resolve a reply's GIF references; a resolver that throws costs only its own step
+  const resolveGifs = async (text: string, final: boolean): Promise<string> => {
+    let out = text;
+    try {
+      out = await resolveGifPlaceholders(out, final, gifDeadline, gifSource);
+    } catch (err) {
+      logger.warn("[replyService] GIF placeholder resolution failed:", err);
+    }
+    try {
+      out = await resolveGifLinks(out, final, gifDeadline, gifSource);
+    } catch (err) {
+      logger.warn("[replyService] GIF link resolution failed:", err);
+    }
+    return out;
+  };
+
+  // A note for one more completion goes at the end of the dynamic system message
+  const addNote = (note: string): void => {
+    const noteAt = requestMessages.slice(0, historyStart).findLastIndex((m) => m.role === "system");
+    requestMessages = requestMessages.map((m, i): RequestMessage =>
+      i === noteAt && typeof m.content === "string"
+        ? { ...m, content: `${m.content}\n\n${note}` }
+        : m,
+    );
+  };
+
   let replyText = "";
   let mathBuffers: Buffer[] = [];
 
@@ -988,6 +1095,8 @@ export async function generateReply(
         );
         contentText = closeTruncatedReply(contentText);
       }
+      // Before the GIFs resolve, so a GIF the plan rules out costs no lookup
+      contentText = held(contentText);
 
       logger.info(tokenLogLine(res.usage));
     } catch (err: unknown) {
@@ -1007,19 +1116,7 @@ export async function generateReply(
 
     const { text: proseText, buffers } = await renderFormulas(contentText);
 
-    let text = proseText;
-    try {
-      text = await resolveGifPlaceholders(text, isFinalAttempt, gifDeadline, gifSource);
-    } catch (err) {
-      logger.warn("[replyService] GIF placeholder resolution failed:", err);
-    }
-    try {
-      text = await resolveGifLinks(text, isFinalAttempt, gifDeadline, gifSource);
-    } catch (err) {
-      logger.warn("[replyService] GIF link resolution failed:", err);
-    }
-
-    replyText = text;
+    replyText = await resolveGifs(proseText, isFinalAttempt);
     mathBuffers = buffers;
 
     if (!hasUnresolvedGif(replyText, gifSource)) break;
@@ -1043,24 +1140,62 @@ export async function generateReply(
     !hasSendable(replyText, options.stickerNames ?? [], options.emoteNames ?? [])
   ) {
     logger.warn("[replyService] The reply had nothing sendable - asking again for words");
-    const noteAt = requestMessages.slice(0, historyStart).findLastIndex((m) => m.role === "system");
-    requestMessages = requestMessages.map((m, i): RequestMessage =>
-      i === noteAt && typeof m.content === "string"
-        ? { ...m, content: `${m.content}\n\n${WORDS_ONLY_NOTE}` }
-        : m,
-    );
+    addNote(WORDS_ONLY_NOTE);
+    let unsendable = "the words-only retry also had nothing sendable";
     try {
       const { res, text } = await completeWithRecovery();
       logger.info(tokenLogLine(res.usage));
-      const rendered = await renderFormulas(
-        res.finish === "length" ? closeTruncatedReply(text) : text,
-      );
+      const closed = res.finish === "length" ? closeTruncatedReply(text) : text;
+      const rendered = await renderFormulas(held(closed));
       replyText = stripGifReferences(rendered.text, gifSource);
       mathBuffers = rendered.buffers;
     } catch (err) {
-      logger.warn("[replyService] The words-only retry failed:", err);
+      unsendable = `the words-only retry failed (${err instanceof Error ? err.message : String(err)})`;
+    }
+    if (!mathBuffers.length && !hasSendable(replyText, stickerNames, emoteNames)) {
+      logger.warn(`[replyService] Nothing to send: ${unsendable}`);
+      return { text: "", mathBuffers: [], failed: false, unsendable, ...(plan ? { plan } : {}) };
     }
   }
 
-  return { text: replyText, mathBuffers, failed: false };
+  // One more ask at most (reAskFor), for a run of words from the bot's own recent messages,
+  // compared with its own text so no word list decides it, or one of the real insult answers
+  // the plan showed, reused. The second answer is sent either way unless it has nothing to send.
+  const reAsk = plan ? reAskFor(replyText, plan, options.recentOwn ?? []) : null;
+  const repeated = reAsk?.repeated;
+  const copied = reAsk?.copied;
+  if (repeated || copied) {
+    logger.warn(
+      repeated
+        ? `[replyService] The reply repeats "${repeated}" from a recent message - asking again`
+        : "[replyService] The reply reuses a real insult answer word for word - asking again",
+    );
+    addNote(repeated ? repeatNote(repeated) : copyNote(copied!));
+    try {
+      const { res, text } = await completeWithRecovery();
+      logger.info(tokenLogLine(res.usage));
+      const closed = res.finish === "length" ? closeTruncatedReply(text) : text;
+      const rendered = await renderFormulas(held(closed));
+      const resolved = await resolveGifs(rendered.text, true);
+      const next = hasUnresolvedGif(resolved, gifSource)
+        ? stripGifReferences(resolved, gifSource)
+        : resolved;
+      // An answer with nothing to send would leave the person unanswered; the first one stands
+      if (rendered.buffers.length || hasSendable(next, stickerNames, emoteNames)) {
+        replyText = next;
+        mathBuffers = rendered.buffers;
+      }
+    } catch (err) {
+      logger.warn("[replyService] The re-ask failed; sending the first answer:", err);
+    }
+  }
+
+  return {
+    text: replyText,
+    mathBuffers,
+    failed: false,
+    ...(plan ? { plan } : {}),
+    ...(repeated ? { repeated } : {}),
+    ...(copied ? { copied } : {}),
+  };
 }

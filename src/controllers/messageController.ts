@@ -11,7 +11,25 @@ import {
   cloneUserId,
   finishPersonaReply,
   personaExamplesFile,
+  personaFollowUps,
+  personaLineCap,
+  personaRePing,
+  personaReplyShare,
+  refreshPersona,
+  type FinishedReply,
 } from "@/services/characterService";
+import {
+  chainThroughLeft,
+  clearLeft,
+  followUpState,
+  noteFollowUp,
+  pingKind,
+  rollFollowUp,
+  settleFollowUp,
+  type FollowUpDecision,
+  type PingKind,
+} from "@/services/conversationState";
+import { gifLibraryFor, libraryGifsIn } from "@/services/gifLibrary";
 import {
   aboutFor,
   loadPeople,
@@ -34,10 +52,11 @@ import {
   userLabel,
   type HistoryMessage,
 } from "@/services/promptFormat";
+import { RECENT_OWN_KEEP, rollPlainMessage } from "@/services/replyRoll";
 import { generateReply, type Nickname } from "@/services/replyService";
 import { updateCloneMemory } from "@/store/cloneMemory";
 import { updateUserMemory } from "@/store/userMemory";
-import { ConversationContext } from "@/types/chat";
+import type { ChatMessage, ConversationContext } from "@/types/chat";
 import { isBotReady } from "@/utils/botState";
 import {
   createChatMessage,
@@ -87,6 +106,40 @@ const THREAD_LIMIT = 100;
 
 const histories = new Map<string, Map<string, ConversationContext>>();
 const idMaps = new Map<string, Map<string, string>>();
+
+/** Per channel, the bot's last {@link RECENT_OWN_KEEP} sent replies, oldest first; memory only. */
+const recentOwn = new Map<string, string[]>();
+
+/**
+ * Remember a reply the bot sent, for the repeat guard in that channel.
+ * @param channelId - Channel it went to.
+ * @param text - The text as sent.
+ */
+function rememberOwn(channelId: string, text: string): void {
+  if (!text.trim()) return;
+  const kept = recentOwn.get(channelId) ?? [];
+  kept.push(text);
+  recentOwn.set(channelId, kept.slice(-RECENT_OWN_KEEP));
+}
+
+/** The persona's own GIFs kept per channel, so none posts twice running. */
+const RECENT_GIFS_KEEP = 5;
+
+/** Per channel, URLs of the last {@link RECENT_GIFS_KEEP} library GIFs sent, oldest first. */
+const recentGifs = new Map<string, string[]>();
+
+/**
+ * Remember the library GIFs a sent reply carried, so the next picks in that channel skip them.
+ * @param channelId - Channel it went to.
+ * @param text - The text as sent.
+ */
+function rememberGifs(channelId: string, text: string): void {
+  const library = getBotMode() === "persona" ? gifLibraryFor(personaExamplesFile) : null;
+  const sent = library ? libraryGifsIn(library, text) : [];
+  if (!sent.length) return;
+  const kept = [...(recentGifs.get(channelId) ?? []), ...sent];
+  recentGifs.set(channelId, kept.slice(-RECENT_GIFS_KEEP));
+}
 
 /**
  * Per context, the ID of each follow-up chunk of a multi-message reply mapped to the reply's
@@ -462,40 +515,85 @@ const interjectionTimers = new Map<string, NodeJS.Timeout>();
 /** Tracks how many non-bot messages have occurred since the last bot message in each channel. */
 const messagesSinceBot = new Map<string, number>();
 
+/** What the follow-up roll decided for a message, and the message of theirs left before it. */
+interface FollowUpPlan extends FollowUpDecision {
+  /** How the message reached the bot. */
+  kind: PingKind;
+  /** ID of their last message, when the bot left it unanswered. */
+  leftId?: string;
+}
+
 /**
- * Performs the full reply workflow for a single incoming message.
+ * Performs the full reply workflow for a single incoming message. A message the follow-up roll
+ * left gets no typing, no cooldown and no model call: it is only recorded in its thread. What
+ * came of an answered one is recorded once known, whether the workflow returns or throws.
  * @param message - The Discord message to reply to.
  * @param client - The Discord client instance.
  * @param ai - Client for model calls.
  * @param interject - True if this is a spontaneous interjection rather than a direct reply.
+ * @param followUp - Persona mode: what the follow-up roll decided; absent answers as usual.
  */
 async function doReply(
   message: Message,
   client: Client,
   ai: AiClient,
   interject: boolean,
+  followUp?: FollowUpPlan,
 ): Promise<void> {
+  let sent = false;
+  try {
+    sent = await replyWorkflow(message, client, ai, interject, followUp);
+  } finally {
+    if (followUp) {
+      const { channelId, id, createdTimestamp: at } = message;
+      settleFollowUp({ channelId, userId: message.author.id, id, at }, followUp, sent);
+    }
+  }
+  // Spoken to again since, so a later ping from them is not a chase
+  if (sent && interject) clearLeft(message.channelId, message.author.id);
+}
+
+/**
+ * The reply workflow behind {@link doReply}.
+ * @param message - The Discord message to reply to.
+ * @param client - The Discord client instance.
+ * @param ai - Client for model calls.
+ * @param interject - True if this is a spontaneous interjection rather than a direct reply.
+ * @param followUp - Persona mode: what the follow-up roll decided; absent answers as usual.
+ * @returns Whether the bot's reply (or an interjection's reaction) went out.
+ */
+async function replyWorkflow(
+  message: Message,
+  client: Client,
+  ai: AiClient,
+  interject: boolean,
+  followUp?: FollowUpPlan,
+): Promise<boolean> {
   const cleanContent = message.content
     .replace(new RegExp(`<@!?${client.user!.id}>`, "g"), "")
     .trim();
+  const left = followUp?.outcome === "left";
 
-  if (message.channel.isTextBased() && "sendTyping" in message.channel) {
+  if (!left && message.channel.isTextBased() && "sendTyping" in message.channel) {
     message.channel.sendTyping().catch(() => {});
   }
 
   const userId = message.author.id;
   const guildId = message.guild?.id ?? null;
 
-  const { useCooldown, cooldownTime } = getCooldownConfig(guildId);
-  const cdKey = getCooldownContext(guildId, userId);
-  if (useCooldown && isCooldownActive(cdKey)) {
-    // An interjection was never asked for, so a cooldown warning would be noise
-    if (interject) return;
-    const warn = await message.reply(`⏳ Cooldown: ${cooldownTime.toFixed(2)}s`);
-    setTimeout(() => warn.delete().catch(() => {}), clampTimeoutMs(cooldownTime * 1000));
-    return;
+  // A left message sends nothing, so there is nothing to cool down
+  if (!left) {
+    const { useCooldown, cooldownTime } = getCooldownConfig(guildId);
+    const cdKey = getCooldownContext(guildId, userId);
+    if (useCooldown && isCooldownActive(cdKey)) {
+      // An interjection was never asked for, so a cooldown warning would be noise
+      if (interject) return false;
+      const warn = await message.reply(`⏳ Cooldown: ${cooldownTime.toFixed(2)}s`);
+      setTimeout(() => warn.delete().catch(() => {}), clampTimeoutMs(cooldownTime * 1000));
+      return false;
+    }
+    if (useCooldown) manageCooldown(guildId, userId);
   }
-  if (useCooldown) manageCooldown(guildId, userId);
 
   const contextKey = guildId ?? userId;
   await ensureContextLoaded(contextKey);
@@ -508,9 +606,74 @@ async function doReply(
       : `${message.channel.id}-${message.id}`;
 
   // The cooldown check stays above so a cooled-down message is answered without queueing
-  await withThreadLock(`${contextKey}:${threadId}`, () =>
-    replyInThread(message, client, ai, interject, contextKey, threadId, cleanContent),
-  );
+  let sent = false;
+  await withThreadLock(`${contextKey}:${threadId}`, async () => {
+    if (left) recordUserTurn(message, client, contextKey, threadId, cleanContent);
+    else {
+      sent = await replyInThread(
+        message,
+        client,
+        ai,
+        interject,
+        contextKey,
+        threadId,
+        cleanContent,
+        followUp,
+      );
+    }
+  });
+  return sent;
+}
+
+/** A message recorded as a user turn, and where it went. */
+interface RecordedTurn {
+  conversation: ConversationContext;
+  convIds: Map<string, string>;
+  aliases: Map<string, string>;
+  userChat: ChatMessage;
+  /** The text as the model sees it, mentions resolved. */
+  promptContent: string;
+}
+
+/**
+ * Record a message as a user turn in its thread and mark the context for saving. A left
+ * message stops here, so the next reply sees what the bot missed; long-term memory gets
+ * nothing for it. Callers hold the thread's lock.
+ * @param message - The message.
+ * @param client - The Discord client instance.
+ * @param contextKey - Guild ID, or user ID for a DM.
+ * @param threadId - Thread the message belongs to.
+ * @param cleanContent - Message text with the bot's own mention stripped.
+ * @param leftId - ID of their message the bot left before this one, to chain through it.
+ * @returns The thread and the turn.
+ */
+function recordUserTurn(
+  message: Message,
+  client: Client,
+  contextKey: string,
+  threadId: string,
+  cleanContent: string,
+  leftId?: string,
+): RecordedTurn {
+  const convIds = idMaps.get(contextKey)!;
+  const aliases = aliasesFor(contextKey);
+  convIds.set(message.id, threadId);
+
+  const conversation = touchThread(histories.get(contextKey)!, convIds, aliases, threadId);
+  refreshSpeakerLabels(conversation, client);
+
+  // Mentions become "@Name" here, once, so the thread, memory and prompt all hold the same
+  // readable text; the message's mention collections are gone once it leaves this handler
+  const promptContent = resolveMentions(cleanContent, mentionNamesOf(message));
+  const userChat = createChatMessage(message, "user", client.user!.displayName);
+  userChat.content = promptContent;
+  // A reply to a follow-up chunk points at the first chunk, where the assistant turn lives
+  if (userChat.replyToId)
+    userChat.replyToId = aliases.get(userChat.replyToId) ?? userChat.replyToId;
+  chainThroughLeft(conversation.messages, userChat, leftId);
+  conversation.messages.set(message.id, userChat);
+  markDirty(contextKey);
+  return { conversation, convIds, aliases, userChat, promptContent };
 }
 
 /**
@@ -524,6 +687,8 @@ async function doReply(
  * @param contextKey - Guild ID, or user ID for a DM.
  * @param threadId - Thread the message belongs to.
  * @param cleanContent - Message text with the bot's own mention stripped.
+ * @param followUp - Persona mode: a re-ping after a left message, and the message left.
+ * @returns Whether the bot's reply, or an interjection's reaction, went out.
  */
 async function replyInThread(
   message: Message,
@@ -533,26 +698,18 @@ async function replyInThread(
   contextKey: string,
   threadId: string,
   cleanContent: string,
-): Promise<void> {
+  followUp?: FollowUpPlan,
+): Promise<boolean> {
   const userId = message.author.id;
-  const convIds = idMaps.get(contextKey)!;
-  const aliases = aliasesFor(contextKey);
-  convIds.set(message.id, threadId);
-
-  const conversation = touchThread(histories.get(contextKey)!, convIds, aliases, threadId);
-  refreshSpeakerLabels(conversation, client);
-
   const botName = client.user!.displayName;
-  // Mentions become "@Name" here, once, so the thread, memory and prompt all hold the same
-  // readable text; the message's mention collections are gone once it leaves this handler
-  const promptContent = resolveMentions(cleanContent, mentionNamesOf(message));
-  const userChat = createChatMessage(message, "user", botName);
-  userChat.content = promptContent;
-  // A reply to a follow-up chunk points at the first chunk, where the assistant turn lives
-  if (userChat.replyToId)
-    userChat.replyToId = aliases.get(userChat.replyToId) ?? userChat.replyToId;
-  conversation.messages.set(message.id, userChat);
-  markDirty(contextKey);
+  const { conversation, convIds, aliases, userChat, promptContent } = recordUserTurn(
+    message,
+    client,
+    contextKey,
+    threadId,
+    cleanContent,
+    followUp?.leftId,
+  );
 
   // Channel history is only used by replyService on new threads; skip the fetch otherwise
   let channelHistory: string | undefined;
@@ -629,7 +786,7 @@ async function replyInThread(
   }
 
   const scope = message.guild ? message.guild.id : "dm";
-  const { text, mathBuffers, failed } = await generateReply(
+  const { text, mathBuffers, failed, plan, unsendable } = await generateReply(
     conversation.messages,
     message.id,
     ai,
@@ -645,16 +802,20 @@ async function replyInThread(
       emoteNames: message.guild ? guildEmoteNames(message.guild) : [],
       stickerNames: message.guild ? guildStickerNames(message.guild) : [],
       interject,
-      reactions: true,
       nicknames: await nicknamesOf(message, conversation, client.user!.id, channelHistory),
+      recentOwn: recentOwn.get(message.channelId) ?? [],
+      recentGifs: recentGifs.get(message.channelId) ?? [],
+      ...(followUp?.rePing ? { rePing: followUp.rePing } : {}),
     },
   );
 
   // Nobody asked for an interjection, so a failure notice would be an unprompted error
   if (failed && interject) {
     logger.warn(`[messageController] Interjection on ${message.id} failed; staying silent`);
-    return;
+    return false;
   }
+  // replyService has logged why; nothing is sent, and no fallback text stands in
+  if (unsendable) return false;
 
   const attachments = mathBuffers.map((buf, i) => ({ attachment: buf, name: `math-${i}.png` }));
   // A sticker tag is pulled out before emotes resolve, so its name is never read as text.
@@ -668,44 +829,41 @@ async function replyInThread(
   // Discord API rejects; send the unresolved text rather than throwing away the whole reply.
   // A sticker on its own is a whole reply, so empty text is kept when one is attached.
   let output = resolved || (sticker ? "" : untagged);
-  // A reaction stands in for a reply and never rides along with one
-  const reaction = reactionAlone(tagged, output, !!sticker);
+  // A reaction stands in for a reply and never rides along with one. Only an interjection is
+  // offered one; replyService strips the tag from a reply to someone who spoke to the bot.
+  const reaction = interject ? reactionAlone(tagged, output, !!sticker) : undefined;
 
-  // A failed react (missing permission, emote deleted, message gone) costs the reaction only
-  let reacted = false;
+  // With no sent message there is no thread turn to key a reaction on, so memory alone
+  // records it; the entry has no message ID, so the renderer always shows it and the model
+  // knows it reacted. A failed react (missing permission, emote deleted, message gone) leaves
+  // the interjection silent, as nobody asked for it.
   if (reaction) {
     try {
       await message.react(reaction.id);
-      reacted = true;
     } catch (err) {
       logger.warn(`[messageController] Could not react ${reaction.label} to ${message.id}:`, err);
+      return false;
     }
-  }
-  // With no sent message there is no thread turn to key a reaction on, so memory alone
-  // records it; the entry has no message ID, so the renderer always shows it and the model
-  // knows it reacted.
-  if (reaction) {
-    if (reacted) {
-      logger.info(`👍 Reacted ${reaction.label} to ${message.id} without a reply`);
-      await rememberExchange(message, userChat.displayName, promptContent, scope, {
-        timestamp: Date.now(),
-        content: `[reacted: ${reaction.label}]`,
-      });
-      return;
-    }
-    // Silence is fine for an interjection, but someone who addressed the bot gets an answer:
-    // the emoji goes out as text, as a person who could not react would send it
-    if (interject) return;
-    output = message.guild ? replaceEmojiShortcodes(reaction.label, message.guild) : reaction.label;
+    logger.info(`👍 Reacted ${reaction.label} to ${message.id} without a reply`);
+    await rememberExchange(message, userChat.displayName, promptContent, scope, {
+      timestamp: Date.now(),
+      content: `[reacted: ${reaction.label}]`,
+    });
+    return true;
   }
 
-  // Persona typing habits, applied before anything is stored so history matches what was sent
+  // Persona typing habits, applied before anything is stored so history matches what was sent;
+  // the reply is counted toward the persona's rates only once it is sent
+  let commit: FinishedReply["commit"] | undefined;
   if (!failed) {
     const answeredNames = answeredNameForms(message.author.id, message.author.username, [
       message.author.globalName,
       displayNameOf(message),
     ]);
-    output = finishPersonaReply(output, { answeredNames });
+    ({ text: output, commit } = finishPersonaReply(output, {
+      answeredNames,
+      ...(plan ? { plan } : {}),
+    }));
   }
 
   // Only the sent text carries <@id> tags; history and memory keep "@Name", since stored
@@ -715,17 +873,25 @@ async function replyInThread(
   // keeps each person to one ping per reply
   const linked = new Set<string>();
   const linkedOutput = mapOutsideCode(output, (prose) => linkMentions(prose, people, linked));
-  // A persona's lines go out as separate messages, the way the real person sends a burst
-  const byLine = !failed && getBotMode() === "persona";
-  const sent = await replyChunked(message, linkedOutput, attachments, sticker?.id, byLine);
+  // A persona's lines go out as separate messages, the way the real person sends a burst, and
+  // some answers go out plain rather than as a Discord reply, at the person's rate
+  const persona = !failed && getBotMode() === "persona";
+  const sent = await replyChunked(
+    message,
+    linkedOutput,
+    attachments,
+    sticker?.id,
+    persona ? personaLineCap() : false,
+    persona && rollPlainMessage(personaReplyShare()),
+  );
   const [first] = sent;
   if (!first) {
     logger.warn(`[messageController] Empty reply for message ${message.id}; nothing sent`);
-    return;
+    return false;
   }
   // An error message is shown to the user but is not the bot's turn: recording it would
   // feed a "couldn't reach" notice back to the model as something it said
-  if (failed) return;
+  if (failed) return false;
 
   // Map every sent chunk to the thread; history keeps one assistant entry with the full
   // text (even when a failed follow-up cut the send short) keyed by the first chunk, so a
@@ -738,13 +904,18 @@ async function replyInThread(
   // Only when it actually went out: a rejected sticker is dropped on send, and noting it
   // anyway would keep a dead name in history for the model to pick again.
   const stickerSent = !!sticker && (sent.at(-1)?.stickers.size ?? 0) > 0;
+  commit?.({ sticker: stickerSent });
+  rememberOwn(message.channelId, output);
+  rememberGifs(message.channelId, output);
   const recorded = [output, stickerSent ? `[sticker: ${sticker.name}]` : ""]
     .filter(Boolean)
     .join("\n")
     .trim();
+  // The answer chains to the message it answered even when it went out plain, with no reference
   conversation.messages.set(first.id, {
     ...createChatMessage(first, "assistant", botName),
     content: recorded,
+    replyToId: message.id,
   });
   markDirty(contextKey);
 
@@ -757,6 +928,7 @@ async function replyInThread(
     messageId: first.id,
     content: replaceGifUrls(recorded),
   });
+  return true;
 }
 
 /**
@@ -829,6 +1001,59 @@ function learnFromClone(message: Message, client: Client, ai: AiClient): void {
 }
 
 /**
+ * In persona mode with measured follow-ups, decide whether a message that reached the bot is
+ * answered or left on read. A left one is recorded now, as nothing will be sent; an answered
+ * one only once the reply went out, by {@link settleFollowUp}. A typed @ is always answered (see
+ * {@link rollFollowUp}). A failure here answers as usual.
+ * @param message - A DM, or a message that pinged the bot.
+ * @param client - The logged-in client.
+ * @returns The decision, or undefined to answer as usual.
+ */
+function decideFollowUp(message: Message, client: Client): FollowUpPlan | undefined {
+  try {
+    refreshPersona();
+    const followUps = personaFollowUps();
+    if (!followUps) return undefined;
+    const botId = client.user!.id;
+    const kind = pingKind(
+      {
+        content: message.content,
+        inGuild: !!message.guild,
+        repliedUserId: message.mentions.repliedUser?.id ?? null,
+      },
+      botId,
+    );
+    const now = Date.now();
+    const state = followUpState(message.channelId, message.author.id, now);
+    const rePing = personaRePing();
+    const decision = rollFollowUp({
+      kind,
+      followUps,
+      ...(rePing ? { rePing } : {}),
+      run: state.run,
+      left: !!state.left,
+      ...(state.left ? { sinceLeftMs: message.createdTimestamp - state.left.at } : {}),
+    });
+    if (decision.outcome === "left") {
+      noteFollowUp(
+        message.channelId,
+        message.author.id,
+        "left",
+        message.id,
+        message.createdTimestamp,
+      );
+      // The depth and kind only: the message text never reaches the log
+      logger.info(`🙈 Left ${message.id} on read (${kind}, depth ${decision.depth})`);
+    }
+    const plan: FollowUpPlan = { ...decision, kind };
+    return state.left ? { ...plan, leftId: state.left.messageId } : plan;
+  } catch (err) {
+    logger.warn(`[messageController] Follow-up roll failed for ${message.id}; answering:`, err);
+    return undefined;
+  }
+}
+
+/**
  * Creates and returns the `messageCreate` event handler.
  * @param ai - Client for model calls.
  * @param client - The Discord client instance.
@@ -856,10 +1081,10 @@ export function handleNewMessage(
 
     const key = `${chanId}_${message.author.id}`;
 
-    // DM: always reply
+    // DM: always handled; a persona with measured follow-ups may leave it on read
     if (!message.guild) {
       try {
-        await trackReply(doReply(message, client, ai, false));
+        await trackReply(doReply(message, client, ai, false, decideFollowUp(message, client)));
       } catch (err) {
         logger.error("[messageController] Error in DM reply workflow:", err);
         await message.reply("⚠️ Sorry, I hit a snag generating that reply.");
@@ -880,7 +1105,7 @@ export function handleNewMessage(
       clearTimeout(interjectionTimers.get(key));
       interjectionTimers.delete(key);
       try {
-        await trackReply(doReply(message, client, ai, false));
+        await trackReply(doReply(message, client, ai, false, decideFollowUp(message, client)));
       } catch (err) {
         logger.error("[messageController] Error in reply workflow:", err);
         await message.reply("⚠️ Sorry, I hit a snag generating that reply.");

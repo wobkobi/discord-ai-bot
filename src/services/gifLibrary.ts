@@ -165,21 +165,25 @@ export function gifLibraryFor(examplesFile: string): GifLibrary | null {
 /**
  * Choose a GIF for a query vector: among the closest {@link PICK_FROM_TOP} at or above
  * {@link GIF_MATCH_THRESHOLD} and within {@link PICK_MARGIN} of the best, at random weighted by
- * use count, so a favourite comes up most but not every time.
+ * use count, so a favourite comes up most but not every time. A GIF sent lately is skipped.
  * @param library - The library.
  * @param query - Unit-length query vector.
  * @param rng - Random source in [0, 1), swappable for tests.
+ * @param exclude - URLs of GIFs sent lately in the channel, matched by {@link gifUrlKey}.
  * @returns The GIF and its score, or null when nothing is close enough.
  */
 export function selectGif(
   library: GifLibrary,
   query: Float32Array,
   rng: () => number = Math.random,
+  exclude: ReadonlySet<string> = new Set(),
 ): { gif: LibraryGif; score: number } | null {
   const dims = library.dimensions;
   if (query.length !== dims) return null;
+  const skip = new Set([...exclude].map(gifUrlKey));
   const close: Array<{ gif: LibraryGif; score: number }> = [];
   library.gifs.forEach((gif, row) => {
+    if (skip.has(gifUrlKey(gif.url))) return;
     let score = 0;
     for (let i = 0; i < dims; i++) score += library.matrix[row * dims + i]! * query[i]!;
     if (score >= GIF_MATCH_THRESHOLD) close.push({ gif, score });
@@ -203,6 +207,7 @@ export function selectGif(
  * @param ai - Client for the embeddings call.
  * @param rng - Random source in [0, 1), swappable for tests.
  * @param timeoutMs - Longest the embedding call may take; the caller's GIF deadline caps it.
+ * @param exclude - URLs of GIFs sent lately in the channel, left out.
  * @returns The GIF's URL, or null when nothing matches well enough.
  */
 export async function pickFromLibrary(
@@ -211,6 +216,7 @@ export async function pickFromLibrary(
   ai: AiClient,
   rng: () => number = Math.random,
   timeoutMs = QUERY_EMBED_TIMEOUT_MS,
+  exclude: ReadonlySet<string> = new Set(),
 ): Promise<string | null> {
   if (!query.trim() || !library.gifs.length) return null;
   let vec: Float32Array;
@@ -229,7 +235,7 @@ export async function pickFromLibrary(
     logger.warn("[gifLibrary] Query embedding failed; searching Giphy instead:", err);
     return null;
   }
-  const hit = selectGif(library, vec, rng);
+  const hit = selectGif(library, vec, rng, exclude);
   if (hit) logger.info(`[gifLibrary] "${query}" > ${hit.gif.url} (${hit.score.toFixed(2)})`);
   return hit?.gif.url ?? null;
 }
@@ -238,13 +244,31 @@ export async function pickFromLibrary(
  * The library as a source for the GIF resolvers.
  * @param library - The library.
  * @param ai - Client for the query embeddings.
+ * @param exclude - URLs of GIFs sent lately in the channel, never picked again.
  * @returns A source that picks from the library and recognises its URLs.
  */
-export function librarySource(library: GifLibrary, ai: AiClient): GifSource {
+export function librarySource(
+  library: GifLibrary,
+  ai: AiClient,
+  exclude: ReadonlySet<string> = new Set(),
+): GifSource {
   return {
-    pick: (query, timeoutMs) => pickFromLibrary(library, query, ai, Math.random, timeoutMs),
+    pick: (query, timeoutMs) =>
+      pickFromLibrary(library, query, ai, Math.random, timeoutMs, exclude),
     has: (url) => library.keys.has(gifUrlKey(url)),
   };
+}
+
+/**
+ * The library's GIFs a sent reply carried, in order, for leaving them out of the next picks.
+ * @param library - The library.
+ * @param text - The reply as sent.
+ * @returns Their URLs as written in the reply.
+ */
+export function libraryGifsIn(library: GifLibrary, text: string): string[] {
+  return (text.match(/https?:\/\/[^\s<>]+/g) ?? []).filter((url) =>
+    library.keys.has(gifUrlKey(url)),
+  );
 }
 
 /** One favourite as the prompt names it. */

@@ -32,6 +32,26 @@ export const INSULT_REACTIONS: readonly InsultReaction[] = [
   "ignore",
 ];
 
+/** A count and the share of each outcome over it, summing to 1. */
+export interface Shares<K extends string> {
+  n: number;
+  shares: Record<K, number>;
+}
+
+/** Reactions the builder keeps real answers for, to show beside the insult rule. */
+export const SAMPLED_REACTIONS = ["hitBack", "brushOff"] as const;
+export type SampledReaction = (typeof SAMPLED_REACTIONS)[number];
+
+/** The person's real answers for one insult reaction. */
+export interface ReactionSamples {
+  /** Answers labelled with this reaction, before deduplication and sampling. */
+  n: number;
+  /** Up to 30 of them, deduplicated, each cut to 300 characters. */
+  lines: string[];
+  /** Nine cut points of the answers' lengths in characters; absent under 10 answers. */
+  deciles?: number[];
+}
+
 /** Measured insult reactions, from the builder's pass over the whole export. */
 export interface InsultReactions {
   /** Insults counted. */
@@ -48,6 +68,70 @@ export interface InsultReactions {
    * too; `share * n` rounds to the count.
    */
   slurBack?: { n: number; share: number };
+  /** Real answers per reaction, for the bot to show as the way theirs go. */
+  samples?: Partial<Record<SampledReaction, ReactionSamples>>;
+}
+
+/** What the person did when someone answered them with a Discord reply while they were around. */
+export type FollowUpOutcome = "answered" | "reacted" | "left";
+
+/** Every follow-up outcome, in stored order. */
+export const FOLLOW_UP_OUTCOMES: readonly FollowUpOutcome[] = ["answered", "reacted", "left"];
+
+/** Depth buckets: which message this is in an unbroken back-and-forth with one person. */
+export type FollowUpDepth = "1" | "2" | "3-4" | "5+";
+
+/** Every depth bucket, shallowest first. */
+export const FOLLOW_UP_DEPTHS: readonly FollowUpDepth[] = ["1", "2", "3-4", "5+"];
+
+/** Longest gap between two answers to one person that still continues the back-and-forth. */
+export const FOLLOW_UP_RUN_GAP_MS = 10 * 60_000;
+
+/** How long after being left someone may come back at the person and count as chasing them. */
+export const RE_PING_WINDOW_MS = 30 * 60_000;
+
+/**
+ * The bucket for a depth: 1 when the person has not yet answered that speaker in a row, 2 after
+ * one answer, and so on.
+ * @param depth - Answers already given in a row, plus one.
+ * @returns The bucket.
+ */
+export function followUpDepth(depth: number): FollowUpDepth {
+  if (depth <= 1) return "1";
+  if (depth === 2) return "2";
+  return depth <= 4 ? "3-4" : "5+";
+}
+
+/**
+ * What the person does when someone replies to them: answer, react only, or leave it. `byDepth`
+ * holds each bucket's raw count with shares pulled towards the overall ones, the way the kys
+ * shares are; a bucket with no cases is absent.
+ */
+export interface FollowUps extends Shares<FollowUpOutcome> {
+  byDepth: Partial<Record<FollowUpDepth, Shares<FollowUpOutcome>>>;
+}
+
+/**
+ * How the person answered when chased after leaving someone on read: carried on as if nothing
+ * happened, was annoyed at being chased, or explained the gap.
+ */
+export type RePingReaction = "carryOn" | "annoyed" | "explain";
+
+/** Every re-ping reaction, in the order they are listed to the labelling model. */
+export const RE_PING_REACTIONS: readonly RePingReaction[] = ["carryOn", "annoyed", "explain"];
+
+/** A count and a share from 0 to 1 over it. */
+export interface CountedShare {
+  n: number;
+  share: number;
+}
+
+/** Length spread of the person's answers to a message holding a picture. */
+export interface PictureReplies {
+  /** Answers counted. */
+  n: number;
+  /** Nine cut points of the answers' lengths in characters. */
+  deciles: number[];
 }
 
 /** How often something was used, and on how many distinct days. */
@@ -149,6 +233,14 @@ export interface PersonaConfig {
    * its example bank instead when absent, which drops repeats and so reads long.
    */
   typingStats?: TypingStats;
+  /** What they do when someone replies to them, by how deep the back-and-forth runs. */
+  followUps?: FollowUps;
+  /** How they answer when chased after leaving someone; absent under 5 cases. */
+  rePing?: Shares<RePingReaction>;
+  /** Share of their answers sent as a Discord reply rather than a plain message. */
+  replyShare?: CountedShare;
+  /** How long their answer runs when the message answered holds a picture. */
+  pictureReplies?: PictureReplies;
 }
 
 /** Share of the person's replies that address someone by name ("john you...", "...john"). */

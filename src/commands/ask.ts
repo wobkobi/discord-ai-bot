@@ -21,7 +21,7 @@ import {
   resolveReactTag,
   resolveStickerTag,
 } from "@/utils/discordHelpers";
-import { sendChunked } from "@/utils/discordSend";
+import { inChannelTurn, sendChunked } from "@/utils/discordSend";
 import logger from "@/utils/logger";
 import {
   getCooldownConfig,
@@ -125,7 +125,7 @@ async function answer(interaction: ChatInputCommandInteraction): Promise<void> {
   try {
     const { blocks, genericUrls } = await extractInputs(fakeMessage);
 
-    const { text, mathBuffers, failed } = await generateReply(
+    const { text, mathBuffers, failed, plan } = await generateReply(
       convoHistory,
       messageId,
       getAiClient(),
@@ -148,21 +148,25 @@ async function answer(interaction: ChatInputCommandInteraction): Promise<void> {
       : untagged;
     const unstyled = resolved || untagged;
     // An error notice is the bot's voice, not the clone's, so it is never restyled
-    const output = failed ? unstyled : finishPersonaReply(unstyled);
+    const finished = failed ? null : finishPersonaReply(unstyled, plan ? { plan } : {});
+    const output = finished?.text ?? unstyled;
     // editReply fills the deferred reply; anything past Discord's limits follows as more
-    // ephemeral messages
-    const sent = await sendChunked(
-      output,
-      files,
-      (payload) => interaction.editReply(payload),
-      (payload) => interaction.followUp({ ...payload, flags: MessageFlags.Ephemeral }),
+    // ephemeral messages. Through the channel's send lock, like every other reply there.
+    const sent = await inChannelTurn(interaction.channelId, () =>
+      sendChunked(
+        output,
+        files,
+        (payload) => interaction.editReply(payload),
+        (payload) => interaction.followUp({ ...payload, flags: MessageFlags.Ephemeral }),
+      ),
     );
     if (sent.length === 0) {
       await interaction.editReply({ content: "⚠️ The reply came back empty." });
       return;
     }
     // An error message is shown but never remembered as something the bot said
-    if (failed) return;
+    if (!finished) return;
+    finished.commit();
     // Both halves of the exchange - the question is the part worth remembering. The "ask"
     // scope keeps private questions out of guild and DM replies.
     await updateUserMemory(userId, {

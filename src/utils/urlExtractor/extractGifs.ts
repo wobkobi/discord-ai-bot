@@ -4,6 +4,7 @@
 import { Block } from "@/types/block";
 import { stripQuery } from "@/utils/discordHelpers";
 import logger from "@/utils/logger";
+import { animatedImageBlocks, mayBeAnimated } from "@/utils/urlExtractor/extractInlineImages";
 import { IMAGE_EXT_RE } from "@/utils/urlExtractor/patterns";
 import { GiphyFetch } from "@giphy/js-fetch-api";
 import { Message } from "discord.js";
@@ -47,6 +48,16 @@ export function pickKlipyGif(file: NonNullable<KlipyGifResponse["data"]>["file"]
 }
 
 /**
+ * A GIF's blocks: its frame strip with a note when it is animated, else its URL as today.
+ * @param url - Direct GIF URL from the API.
+ * @returns The blocks.
+ */
+async function gifBlocks(url: string): Promise<Block[]> {
+  const strip = mayBeAnimated(url) ? await animatedImageBlocks(url) : null;
+  return strip ?? [{ type: "image_url", image_url: { url } }];
+}
+
+/**
  * Fetches and embeds Klipy GIFs linked in a Discord message. The slug in a
  * klipy.com/gifs/... URL is the API's lookup key, so links resolve exactly; an invented
  * or removed slug returns 404 and is skipped.
@@ -85,7 +96,7 @@ export async function extractKlipyGifs(
       const json = (await res.json()) as KlipyGifResponse;
       const url = pickKlipyGif(json.data?.file);
       if (url) {
-        blocks.push({ type: "image_url", image_url: { url } });
+        blocks.push(...(await gifBlocks(url)));
         seen.add(stripQuery(url));
       } else {
         logger.warn(`[extractGifs] No usable Klipy rendition for ${link}`);
@@ -164,7 +175,7 @@ export async function extractGiphyGifs(
       const { data } = await Promise.race([gf.gif(id), timedOut]);
       const url = data.images.original.url;
       if (IMAGE_EXT_RE.test(url)) {
-        blocks.push({ type: "image_url", image_url: { url } });
+        blocks.push(...(await gifBlocks(url)));
         seen.add(stripQuery(url));
       }
     } catch (err) {

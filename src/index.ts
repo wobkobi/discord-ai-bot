@@ -10,8 +10,9 @@ import { handleNewMessage, run } from "@/controllers/messageController";
 import { getAiClient } from "@/services/ai/client";
 import { checkModelConfig } from "@/services/ai/providers";
 import { catchUpExampleBank } from "@/services/bankCatchUp";
-import { cloneUserId, personaExamplesFile } from "@/services/characterService";
+import { cloneUserId, personaExamplesFile, serverMediaLabels } from "@/services/characterService";
 import { requireExampleBank } from "@/services/exampleBank";
+import { gifLibraryFor } from "@/services/gifLibrary";
 import { notePeople, sightingOf } from "@/services/peopleService";
 import { replyModels } from "@/services/replyService";
 import { initialiseCloneMemory } from "@/store/cloneMemory";
@@ -61,6 +62,9 @@ logger.info(`🌏 Locale: ${botLocale() ?? "model default"}`);
 if (getBotMode() === "persona") {
   const bank = requireExampleBank(personaExamplesFile);
   checkModelConfig(bank.embeddingModel, "the example bank's embeddingModel", "embed");
+  // Loaded now so their log lines show at startup rather than on the first reply
+  gifLibraryFor(personaExamplesFile);
+  serverMediaLabels();
 }
 const __filename = fileURLToPath(import.meta.url);
 const isRunningTS = __filename.endsWith(".ts");
