@@ -19,10 +19,10 @@ import {
   type DceExport,
   type DceMessage,
   deciles,
+  replyHas,
 } from "@/utils/dceExchanges";
 
 import { SLUR_RE } from "./edgeStats";
-import { isPushback } from "./phraseStats";
 import { sample, seededRandom } from "./seededRandom";
 
 /** Death wishes, the harshest pushback; measured on their own as well as with the rest. */
@@ -38,7 +38,7 @@ const PRESENT_WINDOW_MS = 5 * 60_000;
 const BURST_GAP_MS = 60_000;
 
 /** Lines kept before the insult, for the classifier to read. */
-const CONTEXT_LINES = 3;
+export const CONTEXT_LINES = 3;
 
 /** Longest line kept, and the cut for each real answer kept as a sample. */
 export const MAX_TEXT = 300;
@@ -101,7 +101,7 @@ export interface TimedLine {
  * @param exp - One exported channel.
  * @returns The lines.
  */
-function timedLines(exp: DceExport): TimedLine[] {
+export function timedLines(exp: DceExport): TimedLine[] {
   return exp.messages
     .filter((m) => !m.author.isBot && CHAT_TYPES.has(m.type))
     .map((m) => ({ m, at: Date.parse(m.timestamp), text: cleanContent(m) }))
@@ -141,19 +141,38 @@ export function answerAfter(
 }
 
 /**
+ * A line with the {@link CONTEXT_LINES} lines before it, as "name: text" lines: what the gate
+ * pass reads to decide whether the last line insults the person.
+ * @param msgs - The channel's lines.
+ * @param i - Index of the line.
+ * @returns The lines, the one judged last.
+ */
+export function gateLines(msgs: readonly TimedLine[], i: number): string {
+  return msgs
+    .slice(Math.max(0, i - CONTEXT_LINES), i + 1)
+    .map(exampleLine)
+    .map((l) => `${l.name}: ${l.text}`)
+    .join("\n");
+}
+
+/**
  * Every insult aimed at the person while they were present (posted in the channel within the
- * last few minutes), with their next burst in the channel or nothing. A run of insults before
- * they answer is one incident, keyed on the last, so spam doesn't count as many ignores; so are
- * insults from two people that one answer follows, so that answer counts once. The earlier
- * insult stays in the context either way.
+ * last few minutes), with their next burst in the channel or nothing. Whether a line is an
+ * insult is `isInsult`'s call, made on {@link gateLines}; only lines aimed at the person, or
+ * following one of their insulter's insults, are asked. A run of insults before they answer is
+ * one incident, keyed on the last, so spam doesn't count as many ignores; so are insults from
+ * two people that one answer follows, so that answer counts once. The earlier insult stays in
+ * the context either way.
  * @param exp - One exported channel.
  * @param targetId - The person's user ID.
+ * @param isInsult - Whether the last of some gate lines insults the person.
  * @param presentMs - How recently they must have posted to count as present.
  * @returns The incidents, oldest first.
  */
 export function insultIncidents(
   exp: DceExport,
   targetId: string,
+  isInsult: (lines: string) => boolean,
   presentMs = PRESENT_WINDOW_MS,
 ): InsultIncident[] {
   const msgs = timedLines(exp);
@@ -172,7 +191,6 @@ export function insultIncidents(
       continue;
     }
     if (cur.at - lastOwnAt > presentMs) continue;
-    if (!isPushback(cur.text)) continue;
     // A follow-up insult from the same person, before any answer, is aimed where the first was
     const prev = out.at(-1);
     const followUp =
@@ -181,6 +199,7 @@ export function insultIncidents(
       prev.insult.name === cur.m.author.name &&
       cur.at - prev.at <= ANSWER_WINDOW_MS;
     if (!followUp && !aimedAt(cur.m, msgs[i - 1]?.m, byId, targetId)) continue;
+    if (!isInsult(gateLines(msgs, i))) continue;
 
     const { answer, answerAt } = answerAfter(msgs, i, targetId);
 
@@ -208,6 +227,36 @@ export function insultIncidents(
     lastInsultAt = i;
   }
   return out;
+}
+
+/**
+ * The gate lines {@link insultIncidents} would ask about that are not decided yet, as gate lines.
+ * An undecided line counts as no insult, so a follow-up from the same speaker is only reached
+ * once the line before it is known to be one: gate these, then call again until none are left.
+ * @param exp - One exported channel.
+ * @param targetId - The person's user ID.
+ * @param known - Whether a gate line is an insult, or undefined when it has not been decided.
+ * @param presentMs - How recently they must have posted to count as present.
+ * @returns The undecided gate lines, in channel order.
+ */
+export function insultCandidates(
+  exp: DceExport,
+  targetId: string,
+  known: (lines: string) => boolean | undefined,
+  presentMs = PRESENT_WINDOW_MS,
+): string[] {
+  const asked: string[] = [];
+  insultIncidents(
+    exp,
+    targetId,
+    (lines) => {
+      const decided = known(lines);
+      if (decided === undefined) asked.push(lines);
+      return decided === true;
+    },
+    presentMs,
+  );
+  return asked;
 }
 
 /**
@@ -358,19 +407,41 @@ export interface MeasuredReactions {
 }
 
 /**
- * Measured reactions over the labelled insults, with death wishes on their own whenever any were
- * labelled. Their shares are pulled towards those of the person's other insults by a weight
+ * Per label, the share of its answers that swear, as {@link replyHas} reads it.
+ * @param answers - Each answer with its label; a label of null is skipped.
+ * @param keys - Every label, in stored order.
+ * @returns The shares rounded to three places, holding only the labels with an answer.
+ */
+export function swearShares<K extends string>(
+  answers: ReadonlyArray<{ label: K | null; answer: string }>,
+  keys: readonly K[],
+): Partial<Record<K, number>> {
+  const out: Partial<Record<K, number>> = {};
+  for (const k of keys) {
+    const own = answers.filter((a) => a.label === k);
+    if (!own.length) continue;
+    const share = own.filter((a) => replyHas(a.answer, "swear")).length / own.length;
+    out[k] = Math.round(share * 1000) / 1000;
+  }
+  return out;
+}
+
+/**
+ * Measured reactions over the labelled insults the person answered, with death wishes on their
+ * own whenever any were labelled. One met with silence is left out, as the bot only rolls a
+ * reaction when it is replying. Their shares are pulled towards those of the person's other insults by a weight
  * from {@link priorWeight}, so a handful of death wishes leans on the rest and many stand alone.
  * Slur-back counts the times they hit back at an insult holding a slur, and how many of those
  * answers held one too.
  * @param incidents - The insults.
- * @param labels - One label per incident, null where it was left out.
- * @returns The reactions and the kys working, or undefined when none were labelled.
+ * @param allLabels - One label per incident, null where it was left out.
+ * @returns The reactions and the kys working, or undefined when no answered one was labelled.
  */
 export function measureReactions(
   incidents: readonly InsultIncident[],
-  labels: ReadonlyArray<InsultReaction | null>,
+  allLabels: ReadonlyArray<InsultReaction | null>,
 ): MeasuredReactions | undefined {
+  const labels = allLabels.map((l, i) => (incidents[i]!.answer === undefined ? null : l));
   const all = reactionShares(labels);
   if (!all) return undefined;
   const rest = labels.map((l, i) => (incidents[i]!.kys ? null : l));
@@ -404,8 +475,12 @@ export function measureReactions(
         share: slurHits.filter((inc) => inc.answer!.search(SLUR_RE) >= 0).length / slurHits.length,
       }
     : undefined;
+  const swear = swearShares(
+    incidents.map((inc, i) => ({ label: labels[i]!, answer: inc.answer ?? "" })),
+    INSULT_REACTIONS,
+  );
   return {
-    reactions: { ...all, ...(kys ? { kys } : {}), ...(slurBack ? { slurBack } : {}) },
+    reactions: { ...all, ...(kys ? { kys } : {}), ...(slurBack ? { slurBack } : {}), swear },
     ...(kysRaw ? { kysRaw } : {}),
     ...(kysPrior && kysRaw ? { kysPrior } : {}),
     ...(kysWeight !== undefined ? { kysWeight } : {}),
@@ -436,6 +511,7 @@ export function roundReactions(r: InsultReactions): InsultReactions {
   const round = roundShares<InsultReaction>;
   return {
     ...round(r),
+    ...(r.swear ? { swear: r.swear } : {}),
     ...(r.samples ? { samples: r.samples } : {}),
     ...(r.kys ? { kys: round(r.kys) } : {}),
     ...(r.slurBack
@@ -445,9 +521,38 @@ export function roundReactions(r: InsultReactions): InsultReactions {
 }
 
 /**
- * Real answers for each sampled reaction ({@link SAMPLED_REACTIONS}): up to {@link MAX_SAMPLES}
- * distinct ones, each cut to {@link MAX_TEXT}, picked with a seeded sample so a rerun keeps the
- * same set, plus their length deciles from {@link SAMPLE_DECILES_MIN} answers up.
+ * Real answers of one label: up to {@link MAX_SAMPLES} distinct ones, each cut to
+ * {@link MAX_TEXT}, picked with a seeded sample so a rerun keeps the same set, plus their length
+ * deciles from {@link SAMPLE_DECILES_MIN} answers up.
+ * @param answers - Every answer with that label, repeats included.
+ * @param seed - Seeds the pick.
+ * @returns The samples, or undefined with no answers.
+ */
+export function labelSamples(
+  answers: readonly string[],
+  seed: string,
+): ReactionSamples | undefined {
+  if (!answers.length) return undefined;
+  // Dedupe on the cut text, case and spacing ignored, keeping the first spelling met
+  const distinct = new Map<string, string>();
+  for (const a of answers) {
+    const cut = a
+      .slice(0, MAX_TEXT)
+      .replace(/[\uD800-\uDBFF]$/, "")
+      .trim();
+    const key = cut.toLowerCase().replace(/\s+/g, " ");
+    if (cut && !distinct.has(key)) distinct.set(key, cut);
+  }
+  const entry: ReactionSamples = {
+    n: answers.length,
+    lines: sample([...distinct.values()], MAX_SAMPLES, seededRandom(seed)),
+  };
+  if (answers.length >= SAMPLE_DECILES_MIN) entry.deciles = deciles(answers.map((a) => a.length));
+  return entry;
+}
+
+/**
+ * Real answers for each sampled reaction ({@link SAMPLED_REACTIONS}), from {@link labelSamples}.
  * @param incidents - The insults.
  * @param labels - One label per incident, null where it was left out.
  * @param seed - Seeds the pick per reaction.
@@ -463,23 +568,8 @@ export function insultSamples(
     const answers = incidents.flatMap((inc, i) =>
       labels[i] === r && inc.answer !== undefined ? [inc.answer] : [],
     );
-    if (!answers.length) continue;
-    // Dedupe on the cut text, case and spacing ignored, keeping the first spelling met
-    const distinct = new Map<string, string>();
-    for (const a of answers) {
-      const cut = a
-        .slice(0, MAX_TEXT)
-        .replace(/[\uD800-\uDBFF]$/, "")
-        .trim();
-      const key = cut.toLowerCase().replace(/\s+/g, " ");
-      if (cut && !distinct.has(key)) distinct.set(key, cut);
-    }
-    const entry: ReactionSamples = {
-      n: answers.length,
-      lines: sample([...distinct.values()], MAX_SAMPLES, seededRandom(`${seed}:${r}`)),
-    };
-    if (answers.length >= SAMPLE_DECILES_MIN) entry.deciles = deciles(answers.map((a) => a.length));
-    out[r] = entry;
+    const entry = labelSamples(answers, `${seed}:${r}`);
+    if (entry) out[r] = entry;
   }
   return Object.keys(out).length ? out : undefined;
 }

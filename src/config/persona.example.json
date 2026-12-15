@@ -3,7 +3,7 @@
   "cloneUserId": "1234567890",
   "name": "Alice",
   "baseDescription": "Your persona description goes here.",
-  "caricature": "Optional: which of Alice's traits to exaggerate. Leave this key out for a faithful clone.",
+  "caricature": "Optional: which of Alice's attitudes to exaggerate. Sent only in servers set to the turned up style (/settings persona); without it both styles play the real Alice.",
   "styleRules": {
     "lowercase": true,
     "stripTrailingPeriod": true,

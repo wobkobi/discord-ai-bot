@@ -152,6 +152,7 @@ void (async () => {
     items: ready,
     batch: BATCH,
     parse: (raw) => cleanLabel(raw, 8),
+    entry: { type: "string" },
     maxUsd,
     onLabel: (id, label) => {
       const item = byId.get(id)!;

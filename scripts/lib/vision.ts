@@ -4,6 +4,8 @@
 
 import { type AiClient, modelTraits } from "@/services/ai/client";
 import type { Block } from "@/types/block";
+import type { JSONSchema7 } from "ai";
+import { closedObject, listOf } from "./jsonShape";
 import { costText, spendUsd } from "./modelSpend";
 
 /** The cheapest vision model the repo uses; each script's --model overrides it. */
@@ -89,6 +91,8 @@ export interface LabelJob<T> {
   batch: number;
   /** Turn one entry of the answer into a label, or null when unusable. */
   parse: (raw: unknown) => T | null;
+  /** Shape of one entry of the answer. */
+  entry: JSONSchema7;
   /** Stop starting new requests once this much is spent; a model with no known price runs uncapped. */
   maxUsd: number;
   /** Called with each usable label. */
@@ -120,7 +124,7 @@ async function labelRequest<T>(
       { role: "system", content: job.system },
       { role: "user", content },
     ],
-    json: true,
+    json: closedObject({ labels: listOf(job.entry) }),
     ...(effort ? { effort } : {}),
     maxTokens: 80 * part.length + 200,
     // Every batch shares the system prompt

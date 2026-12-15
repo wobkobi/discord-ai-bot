@@ -6,7 +6,15 @@
 import { createResolver, isLocalModel, parseModelSpec } from "@/services/ai/providers";
 import type { Block } from "@/types/block";
 import logger from "@/utils/logger";
-import { embedMany, generateText, Output, type ModelMessage, type SystemModelMessage } from "ai";
+import {
+  embedMany,
+  generateText,
+  jsonSchema,
+  type JSONSchema7,
+  type ModelMessage,
+  Output,
+  type SystemModelMessage,
+} from "ai";
 
 /** One prompt message. System messages must all come before the first user or assistant one. */
 export interface PromptMessage {
@@ -15,7 +23,7 @@ export interface PromptMessage {
 }
 
 /** How hard a reasoning model may think. Ignored by models that do not reason. */
-export type ReasoningEffort = "none" | "low" | "medium";
+export type ReasoningEffort = "none" | "low" | "medium" | "high";
 
 /** A chat completion request. */
 export interface ChatRequest {
@@ -26,8 +34,12 @@ export interface ChatRequest {
   maxTokens: number;
   temperature?: number;
   effort?: ReasoningEffort;
-  /** Ask for a JSON object; the text is returned unparsed. */
-  json?: boolean;
+  /**
+   * Ask for a JSON object of this shape; the text is returned unparsed. Every object in it must
+   * be closed (`additionalProperties: false`). Claude is held to the schema; the other providers
+   * get plain JSON mode, so the prompt still has to describe the answer and callers still check it.
+   */
+  json?: JSONSchema7;
   /** End-user tag OpenAI uses for abuse monitoring; other providers ignore it. */
   user?: string;
   /**
@@ -42,6 +54,9 @@ export interface ChatRequest {
    * (its emote and sticker rosters). Ignored when under 2 or past the system messages.
    */
   cacheSystemCount?: number;
+  /** Cap on the whole call, retries included; past it the request is dropped and rejects. */
+  timeoutMs?: number;
+  maxRetries?: number;
 }
 
 /** Why the model stopped, as the AI SDK reports it. */
@@ -362,14 +377,24 @@ export function createAiClient(
           model: resolverFor(req.model).chatModel(req.model),
           instructions,
           messages,
-          maxRetries,
+          maxRetries: req.maxRetries ?? maxRetries,
+          ...(req.timeoutMs ? { abortSignal: AbortSignal.timeout(req.timeoutMs) } : {}),
           // OpenAI and Azure get the cap through maxCompletionTokens, so only one field is sent
           ...(isOpenAI ? {} : { maxOutputTokens: req.maxTokens }),
           ...(req.temperature !== undefined ? { temperature: req.temperature } : {}),
           ...(req.effort && GENERIC_REASONING_PROVIDERS.has(provider)
             ? { reasoning: req.effort }
             : {}),
-          ...(req.json ? { output: Output.json() } : {}),
+          // Anthropic has no JSON mode without a schema: the SDK drops the format, with a warning
+          // only, and the model is free to answer in sentences
+          ...(req.json
+            ? {
+                output:
+                  provider === "anthropic"
+                    ? Output.object({ schema: jsonSchema(req.json) })
+                    : Output.json(),
+              }
+            : {}),
           // Azure reads the openai key as well as its own
           ...(isOpenAI ? { providerOptions: { openai: openaiOptions(modelId, req) } } : {}),
           // OpenRouter copies its options into the request body as they are
@@ -389,8 +414,8 @@ export function createAiClient(
         };
       } catch (err) {
         // A JSON request whose text does not parse still has text, which the caller checks
-        // itself (and may ask again); the SDK reports it as an error instead. Providers with
-        // no JSON mode (Anthropic) often fence the object in ```json, which is stripped here.
+        // itself (and may ask again); the SDK reports it as an error instead. Models with no
+        // JSON mode often fence the object in ```json, which is stripped here.
         const { name, text, finishReason, usage } = err as {
           name?: unknown;
           text?: unknown;

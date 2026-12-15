@@ -95,6 +95,40 @@ export function countingClient(ai: AiClient, tally: Record<string, TokenCount>):
 }
 
 /**
+ * Dollars spent so far across a tally, models with no known price counted as nothing.
+ * @param tally - Tokens per model string.
+ * @returns US dollars.
+ */
+export function tallyUsd(tally: Readonly<Record<string, TokenCount>>): number {
+  return Object.entries(tally).reduce(
+    (sum, [model, t]) => sum + (spendUsd(model, t.input, t.output) ?? 0),
+    0,
+  );
+}
+
+/**
+ * Wrap a counting client so a chat call is refused once the tally reaches `maxUsd`. The call
+ * that crosses the cap still completes, so a run can end slightly over it.
+ * @param ai - Client whose calls are already counted into `tally`.
+ * @param tally - Tokens per model string.
+ * @param maxUsd - Dollars after which no new call starts.
+ * @returns The capped client.
+ */
+export function cappedClient(
+  ai: AiClient,
+  tally: Readonly<Record<string, TokenCount>>,
+  maxUsd: number,
+): AiClient {
+  return {
+    complete: (req) =>
+      tallyUsd(tally) >= maxUsd
+        ? Promise.reject(new Error(`Spend cap of US$${maxUsd} reached`))
+        : ai.complete(req),
+    embed: (req) => ai.embed(req),
+  };
+}
+
+/**
  * Total tokens per provider with their cost at {@link MODEL_PRICES}. The provider is the model
  * string up to its first colon, as the bot's own model strings are split.
  * @param byModel - Tokens per model string.

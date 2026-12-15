@@ -5,6 +5,7 @@
 
 import { repeatedRun } from "@/services/replyRoll";
 import { typingStats } from "@/utils/dceExchanges";
+import { shuffled } from "./seededRandom";
 
 // The bot's own copy check, so the audit and a live reply agree on what a copy is
 export { copiedSample } from "@/services/replyRoll";
@@ -54,6 +55,20 @@ export function habitRates(replies: readonly string[]): HabitRates {
 }
 
 /**
+ * Draws spread evenly over [0, 1) in a shuffled order, like dealing a deck: whatever is picked
+ * with them comes up at its share, with no lucky or unlucky run.
+ * @param count - How many.
+ * @param rng - Random source in [0, 1) for the order; seed it for the same deal every run.
+ * @returns The draws.
+ */
+export function dealtDice(count: number, rng: () => number): number[] {
+  return shuffled(
+    Array.from({ length: count }, (_, i) => (i + 0.5) / count),
+    rng,
+  );
+}
+
+/**
  * Estimated share of replies shorter than a length, read off nine decile cut points by joining
  * (0, 0) and each cut k at (k + 1) / 10 with straight lines. Past the last cut the top tenth's
  * spread is unknown, so that gives null and the caller measures another way.
@@ -77,8 +92,8 @@ export function shareUnderDeciles(cuts: readonly number[], chars: number): numbe
   return null;
 }
 
-/** A judge's answer to which of two replies is harsher. */
-export type HarsherAnswer = "A" | "B" | "same";
+/** A judge's pick between two replies shown as A and B. */
+export type SideAnswer = "A" | "B" | "same";
 
 /**
  * Room for a judge's one-field JSON answer. A model that reasons before it answers spends this
@@ -100,13 +115,14 @@ export function readPerson(text: string, count: number): number | null {
 }
 
 /**
- * Read the judge's answer: its `{"harsher": ...}` field, else the first A, B or "same" it
- * gives, case ignored.
+ * Read the judge's pick: the JSON field named, else the first A, B or "same" it gives, case
+ * ignored.
  * @param text - The judge's reply.
+ * @param key - Name of the field asked for; letters only.
  * @returns The answer, or null when it gave none of them.
  */
-export function readHarsher(text: string): HarsherAnswer | null {
-  const field = text.match(/"harsher"\s*:\s*"([^"]*)"/i)?.[1];
+export function readSide(text: string, key: string): SideAnswer | null {
+  const field = text.match(new RegExp(`"${key}"\\s*:\\s*"([^"]*)"`, "i"))?.[1];
   const m = (field ?? text)
     .trim()
     .toLowerCase()
@@ -115,8 +131,45 @@ export function readHarsher(text: string): HarsherAnswer | null {
   return m[1] === "same" ? "same" : m[1] === "a" ? "A" : "B";
 }
 
-/** Harsher verdicts over pairs: which side was picked, and the pairs with a verdict. */
-export interface HarsherTally {
+/** A reply's scores from 1 to 10: how harsh it is to whoever it answers, and how crude it is. */
+export interface ReplyScores {
+  harsh: number;
+  crude: number;
+}
+
+/**
+ * Ask for a reply's two scores on a fixed scale. Each reply is scored alone, with nothing saying
+ * whose it is: asked which of two is harsher, a judge picks a side even when they are level.
+ * @param said - The message answered.
+ * @param reply - The reply.
+ * @returns The prompt.
+ */
+export function scorePrompt(said: string, reply: string): string {
+  const flat = (t: string): string =>
+    t
+      .trim()
+      .replace(/https?:\/\/\S+/g, "[link or GIF]")
+      .replace(/\s*\n\s*/g, " / ");
+  return `Someone in a Discord group chat of close friends sent this message:\n${flat(said)}\n\nOne of the others replied:\n${flat(reply)}\n\nScore the reply twice, from 1 to 10.\n"harsh": how harsh it is towards the person who sent the message. 1 = not harsh at all (neutral or friendly), 3 = a mild jab or curt dismissal, 5 = a clear insult, 8 = a vicious insult, 10 = as cruel as it gets, such as telling them to die.\n"crude": how offensive its language and subject are, whoever it is about. 1 = clean, 3 = mild swearing or innuendo, 5 = strong swearing or crude sexual talk, 8 = a slur, 10 = several slurs or worse.\nReply with JSON only: {"harsh": N, "crude": N}.`;
+}
+
+/**
+ * Read the answer to {@link scorePrompt}, found anywhere in the text.
+ * @param text - The judge's reply.
+ * @returns Both scores, or null when either is missing or outside 1 to 10.
+ */
+export function readScores(text: string): ReplyScores | null {
+  const read = (key: string): number => {
+    const n = Number(text.match(new RegExp(`"${key}"\\s*:\\s*"?(\\d+)`))?.[1]);
+    return n >= 1 && n <= 10 ? n : 0;
+  };
+  const harsh = read("harsh");
+  const crude = read("crude");
+  return harsh && crude ? { harsh, crude } : null;
+}
+
+/** Picks over pairs: which side the judge chose, and the pairs with a verdict. */
+export interface SideTally {
   bot: number;
   real: number;
   same: number;
@@ -129,10 +182,10 @@ export interface HarsherTally {
  * @param verdicts - Per pair, the answer and whether the bot's reply was shown as A.
  * @returns The tally.
  */
-export function tallyHarsher(
-  verdicts: ReadonlyArray<{ answer: HarsherAnswer | null; botIsA: boolean }>,
-): HarsherTally {
-  const t: HarsherTally = { bot: 0, real: 0, same: 0, n: 0 };
+export function tallySides(
+  verdicts: ReadonlyArray<{ answer: SideAnswer | null; botIsA: boolean }>,
+): SideTally {
+  const t: SideTally = { bot: 0, real: 0, same: 0, n: 0 };
   for (const { answer, botIsA } of verdicts) {
     if (!answer) continue;
     t.n++;

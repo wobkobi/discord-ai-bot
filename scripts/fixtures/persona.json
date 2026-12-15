@@ -2,5 +2,7 @@
   "comment": "Smoke-test persona. No cloneUserId, so no clone memory is ever read from data/.",
   "cloneUserId": "",
   "name": "Clone",
-  "baseDescription": "Smoke persona description."
+  "baseDescription": "Smoke persona description.",
+  "caricature": "Smoke caricature.",
+  "topicNotes": [{ "words": ["zorbing"], "note": "Smoke note on zorbing." }]
 }

@@ -50,6 +50,20 @@ async function readExport(file: string, options: DceParserOptions): Promise<DceE
 }
 
 /**
+ * The exports with only the messages sent from a time on, for measuring what someone does now
+ * rather than over every year the export covers.
+ * @param exports - Parsed export files.
+ * @param since - Earliest send time kept, in ms.
+ * @returns Copies holding the later messages, in the same order.
+ */
+export function exportsSince(exports: readonly DceExport[], since: number): DceExport[] {
+  return exports.map((e) => ({
+    ...e,
+    messages: e.messages.filter((m) => Date.parse(m.timestamp) >= since),
+  }));
+}
+
+/**
  * Read every .json file in the export folder (not recursive), in file-name order: the directory
  * listing's order varies by file system, and the builders' samples depend on message order.
  * @param folder - Folder holding DiscordChatExporter JSON files.

@@ -3,6 +3,7 @@
 // updates long-term memory, triggers AI reply generation, and persists chat state.
 
 import { getBotMode } from "@/config/botMode";
+import { effectiveGuildConfig } from "@/config/index";
 import type { AiClient } from "@/services/ai/client";
 import { followCloneMessage } from "@/services/bankCatchUp";
 import {
@@ -805,6 +806,7 @@ async function replyInThread(
       nicknames: await nicknamesOf(message, conversation, client.user!.id, channelHistory),
       recentOwn: recentOwn.get(message.channelId) ?? [],
       recentGifs: recentGifs.get(message.channelId) ?? [],
+      style: effectiveGuildConfig(message.guild?.id ?? null).personaStyle,
       ...(followUp?.rePing ? { rePing: followUp.rePing } : {}),
     },
   );

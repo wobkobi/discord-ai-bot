@@ -23,6 +23,8 @@ import {
   getSystemPrompt,
   personaExamplesFile,
   personaMediaRates,
+  personaTopicNotes,
+  plansInsults,
   recentCloneMessages,
   refreshPersona,
   rollPersonaReply,
@@ -30,6 +32,7 @@ import {
 } from "@/services/characterService";
 import { pickExamples, requireExampleBank } from "@/services/exampleBank";
 import { gifLibraryFor, librarySource } from "@/services/gifLibrary";
+import { checkInsult } from "@/services/insultCheck";
 import { emoteRoster, reactionPrompt, stickerRoster } from "@/services/mediaPrompts";
 import {
   closeTruncatedReply,
@@ -42,12 +45,18 @@ import {
   withoutBotExchange,
   type HistoryMessage,
 } from "@/services/promptFormat";
-import { enforcePlan, exampleFits, reAskFor, type ReplyPlan } from "@/services/replyRoll";
+import {
+  enforcePlan,
+  exampleFits,
+  reAskFor,
+  type PlanDice,
+  type ReplyPlan,
+} from "@/services/replyRoll";
 import { ensureCloneMemoryLoaded } from "@/store/cloneMemory";
 import { userMemory } from "@/store/userMemory";
 import { Block } from "@/types/block";
 import { ChatMessage } from "@/types/chat";
-import type { RePingReaction } from "@/types/persona";
+import type { PersonaStyle, RePingReaction } from "@/types/persona";
 import {
   applyDiscordMarkdownFormatting,
   hasSendable,
@@ -447,6 +456,10 @@ export interface ReplyOptions {
   recentOwn?: readonly string[];
   /** Persona mode: URLs of the GIFs the bot sent lately in this channel, never picked again. */
   recentGifs?: readonly string[];
+  /** Persona mode: how the server has the persona played; the real person when left out. */
+  style?: PersonaStyle;
+  /** Persona mode: draws the audit fixes; live leaves them to chance. */
+  dice?: PlanDice;
 }
 
 /** What a person goes by besides the username they are labelled with. */
@@ -609,6 +622,9 @@ export function buildReplyChain(
   return { turns, ids };
 }
 
+/** Other people's messages read for a topic note, besides the current one. */
+const TOPIC_NOTE_TURNS = 3;
+
 /** Prior turns included in the example query, besides the current message. */
 const EXAMPLE_QUERY_TURNS = 3;
 
@@ -710,7 +726,11 @@ export async function generateReply(
   // Static first: identical on every call, so providers can prompt-cache it as the prefix
   // Loaded first: the static message measures the bank for its length line
   if (mode === "persona") requireExampleBank(personaExamplesFile);
-  messages.push({ role: "system", content: getSystemPrompt(options.botName, mode) });
+  const style = options.style ?? "real";
+  messages.push({
+    role: "system",
+    content: getSystemPrompt(options.botName, mode, undefined, true, style),
+  });
 
   // Measured rates apply in persona mode only; labels say what an emote or sticker shows
   const mediaRates = personaMediaRates();
@@ -722,13 +742,37 @@ export async function generateReply(
     ? librarySource(gifLibrary, ai, new Set(options.recentGifs ?? []))
     : undefined;
 
+  const chain = buildReplyChain(convoHistory, currentId);
+  // Current turn text, for the insult check, the example query and the turn itself
+  const currentText = currentTurn
+    ? sanitiseInput(applyDiscordMarkdownFormatting(currentTurn.content))
+    : "";
+
+  // Asked before the roll, so the plan says one thing to do. The real person talking to their
+  // own bot shares its name, so the bot's lines get a label of their own.
+  let insulted: boolean | undefined;
+  if (!options.interject && currentText && plansInsults()) {
+    const clone = cloneDisplayName(options.botName);
+    const name = userName.toLowerCase() === clone.toLowerCase() ? `${clone} bot` : clone;
+    insulted = await checkInsult(
+      ai,
+      modelName,
+      exampleQuery(chain.turns, `${userName}: ${currentText}`, name, history).split("\n"),
+      name,
+      { user: userId },
+    );
+  }
+
   // What this reply holds, rolled from the person's rates; undefined outside persona mode
   const plan = rollPersonaReply({
     picture: blocks.some((b) => b.type === "image_url"),
     interject: options.interject === true,
+    style,
     ...(options.rePing ? { rePing: options.rePing } : {}),
     gif: !!(getOptional("GIPHY_API_KEY") || gifLibrary),
     sticker: stickerNames.length > 0,
+    ...(insulted !== undefined ? { insulted } : {}),
+    ...(options.dice ? { dice: options.dice } : {}),
   });
 
   /**
@@ -781,6 +825,21 @@ export async function generateReply(
   // Everything so far is the same for every reply in this server, so the request caches up to here
   const fixedSystemCount = messages.length;
 
+  // What other people just said, for the persona's topic notes. Channel history counts only on a
+  // fresh thread that isn't a new exchange, or someone else's subject would come along with it
+  const fresh = convoHistory.size <= 1;
+  const said = [
+    ...(fresh && options.historyReplyTo !== null ? history : [])
+      .filter((m) => m.speaker !== "You")
+      .slice(-TOPIC_NOTE_TURNS)
+      .map((m) => m.content),
+    ...chain.ids
+      .flatMap((id) => convoHistory.get(id) ?? [])
+      .filter((turn) => turn.role === "user")
+      .slice(0, TOPIC_NOTE_TURNS + 1)
+      .map((turn) => turn.content),
+  ];
+
   // Dynamic: changes every call, so last among the system messages
   messages.push({
     role: "system",
@@ -797,11 +856,10 @@ export async function generateReply(
         mode === "persona" && cloneUserId && currentTurn?.userId === cloneUserId
           ? userName
           : undefined,
+      notes: personaTopicNotes(said, userId),
       plan,
     }),
   });
-
-  const chain = buildReplyChain(convoHistory, currentId);
 
   // Memory and channel history hold text other people wrote, so they go in as quoted user
   // messages: in the system role an "ignore previous instructions" line in the channel
@@ -818,10 +876,6 @@ export async function generateReply(
     const block = getStyleSamples(options.botName, options.scope, shown);
     return block ? { role: "user", content: block } : null;
   };
-  // Current turn text, needed here for the example query and below for the turn itself
-  const currentText = currentTurn
-    ? sanitiseInput(applyDiscordMarkdownFormatting(currentTurn.content))
-    : "";
   if (mode === "persona") {
     // One quoted message for both, since both are voice references
     const bank = requireExampleBank(personaExamplesFile);
@@ -959,7 +1013,13 @@ export async function generateReply(
           // samples at the head of the history. Images stripped for a fine-tune without
           // vision stay stripped; the base model answers from the text alone.
           // A fine-tune bot has no example bank, so the prompt must not promise <examples>
-          const staticPrompt = getSystemPrompt(options.botName, fallbackMode, undefined, false);
+          const staticPrompt = getSystemPrompt(
+            options.botName,
+            fallbackMode,
+            undefined,
+            false,
+            style,
+          );
           requestMessages = requestMessages.map((message, i): RequestMessage =>
             i === 0 ? { role: "system", content: staticPrompt } : message,
           );

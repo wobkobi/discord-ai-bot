@@ -1,17 +1,22 @@
 // src/services/replyRoll.ts
 // The per-reply roll in persona mode: from the person's measured rates, code decides what one
 // reply holds (how long, how many lines, whether it may ask, laugh, use an emoji, a GIF, a
-// sticker or a reaction, how it takes an insult), tells the model in plain lines, and strips
-// what it can check afterwards. Told the rates alone, the model writes every reply the same
-// medium length; drawing per reply gives the person's spread. Pure, with a swappable rng.
+// sticker or a reaction, how it takes an insult, what kind of reply it is otherwise), tells the
+// model in plain lines, and strips what it can check afterwards. Told the rates alone, the model
+// writes every reply the same medium length; drawing per reply gives the person's spread. Pure,
+// with a swappable rng.
 
-import type {
-  CountedShare,
-  InsultReactions,
-  RePingReaction,
-  SampledReaction,
+import {
+  REPLY_MOVES,
+  type CountedShare,
+  type InsultReactions,
+  type PersonaStyle,
+  type RePingReaction,
+  type ReplyMove,
+  type ReplyMoves,
+  type SampledReaction,
 } from "@/types/persona";
-import type { TypingStats } from "@/utils/dceExchanges";
+import { replyHas, type TypingStats } from "@/utils/dceExchanges";
 import {
   mapOutsideCode,
   reactTagIn,
@@ -47,20 +52,39 @@ export interface ReplyPlan {
   /** Shouted: the whole reply in capitals, short and on one line. */
   caps: boolean;
   reaction: ReactionMode;
-  /** How to take an insult, with real answers of that kind and their length band. */
+  /** The message is known to be an insult at them, so the plan holds only the insult part. */
+  insulted?: boolean;
+  /**
+   * How to take an insult, with real answers of that kind and their length band. Once the
+   * message is known to be one, the band is the reply's own.
+   */
   insult?: {
     reaction: PlannedInsultReaction;
     samples: string[];
     minChars?: number;
     maxChars?: number;
+    /** Swear in it, rolled at the person's share for this reaction. */
+    swear?: boolean;
   };
   /** How to answer someone chasing a message the bot left unanswered. */
   rePing?: RePingReaction;
+  /** What kind of reply this is unless the message is an insult, with real replies of that kind. */
+  move?: { move: ReplyMove; samples: string[]; swear?: boolean };
 }
 
 /** Habits a plan may allow, each held to the person's share by a window of sent replies. */
 export type PlannedHabit =
   "multiLine" | "question" | "emoji" | "laugh" | "gif" | "sticker" | "caps";
+
+/**
+ * Draws fixed by the caller, each in [0, 1), so the audit can ask for the same insult reactions,
+ * moves and swearing every run. One left out is rolled.
+ */
+export interface PlanDice {
+  insult?: number;
+  move?: number;
+  swear?: number;
+}
 
 /** What {@link rollReply} draws from. */
 export interface RollInput {
@@ -75,14 +99,24 @@ export interface RollInput {
   under: Partial<Record<PlannedHabit, boolean>>;
   /** Measured insult reactions; none leaves the insult part out. */
   insult?: InsultReactions;
+  /** How the persona is played; the real person when left out. */
+  style?: PersonaStyle;
   /**
    * Share of their messages that are reactions; an interjection is a reaction only at it. None
    * leaves an interjection's reaction to the model.
    */
   reactionShare?: number;
   rePing?: RePingReaction;
+  /** Measured moves; none, a re-ping or an interjection leaves the move out. */
+  moves?: ReplyMoves;
+  /**
+   * Whether the message insults them: true plans only the insult part, false only the move. Left
+   * out, the plan holds both and the model decides which applies.
+   */
+  insulted?: boolean;
   /** True when joining in unprompted: one line, no length band and no insult part. */
   interject?: boolean;
+  dice?: PlanDice;
 }
 
 /** Longest a top-band reply is told it may run; well under Discord's 2000 and the 1800 rule. */
@@ -97,26 +131,40 @@ const CAPS_MAX_CHARS = 40;
 /** Real answers quoted beside the insult line. */
 const INSULT_SAMPLES = 3;
 
+/** Real replies quoted beside the move line; a plain answer shows none, as it needs no model. */
+const MOVE_SAMPLES = 3;
+
+/** Outcomes other than hitting back, in the order the roll walks them. */
+const NOT_HIT_BACK = ["brushOff", "laughOff", "argue", "ignore"] as const;
+
 /**
- * How the insult reactions split per ten insults. Hit back a little more often than they did,
- * capped at 15 points over and between 1 and 9: at "twice as often" the model answered nearly
- * every jab with a crafted roast. The rest split by their own brush-off to ignore ratio; left
- * unsplit, the model always picks the brush-off and turns it into a quip.
+ * How the insult reactions split. The real style hits back at their own share; turned up, a
+ * little more often, capped at 15 points over, as at "twice as often" the model answered nearly
+ * every jab with a crafted roast. The rest split by their own ratio; left unsplit, the model
+ * always picks the brush-off and makes it a quip.
  * @param shares - Measured shares of each reaction.
- * @returns Tenths for hitting back, brushing it off and letting it slide, summing to 10.
+ * @param style - How the persona is played.
+ * @returns Share of each planned reaction, summing to 1; all of the rest is a brush-off when
+ *   none of the four was measured.
  */
-export function insultTenths(
-  shares: Pick<InsultReactions["shares"], "hitBack" | "brushOff" | "ignore">,
+export function insultShares(
+  shares: Pick<InsultReactions["shares"], PlannedInsultReaction>,
+  style: PersonaStyle,
 ): Record<PlannedInsultReaction, number> {
-  const { hitBack, brushOff, ignore } = shares;
-  const hitBackTenths = Math.min(
-    9,
-    Math.max(1, Math.round(10 * Math.min(hitBack * 1.5, hitBack + 0.15))),
-  );
-  const rest = 10 - hitBackTenths;
-  const brushOffTenths =
-    brushOff + ignore > 0 ? Math.round((rest * brushOff) / (brushOff + ignore)) : rest;
-  return { hitBack: hitBackTenths, brushOff: brushOffTenths, ignore: rest - brushOffTenths };
+  const { hitBack: real } = shares;
+  const hitBack =
+    style === "real" ? real : Math.min(0.9, Math.max(0.1, Math.min(real * 1.5, real + 0.15)));
+  const rest = 1 - hitBack;
+  const total = NOT_HIT_BACK.reduce((sum, r) => sum + shares[r], 0);
+  const part = (r: (typeof NOT_HIT_BACK)[number]): number =>
+    total > 0 ? (rest * shares[r]) / total : r === "brushOff" ? rest : 0;
+  return {
+    hitBack,
+    brushOff: part("brushOff"),
+    laughOff: part("laughOff"),
+    argue: part("argue"),
+    ignore: part("ignore"),
+  };
 }
 
 /**
@@ -177,11 +225,31 @@ function pickLines(lines: readonly string[], count: number, rng: () => number): 
 }
 
 /**
+ * Pick real lines to show with an instruction. When the reply is to swear, only lines that swear
+ * are shown if there are any: a clean example beside "swear" is the one the model follows.
+ * @param lines - The real lines, if any are kept.
+ * @param count - How many.
+ * @param swear - Whether the reply is to swear.
+ * @param rng - Random source in [0, 1).
+ * @returns The picks.
+ */
+function pickShown(
+  lines: readonly string[] | undefined,
+  count: number,
+  swear: boolean,
+  rng: () => number,
+): string[] {
+  if (!lines) return [];
+  const sweary = swear ? lines.filter((l) => replyHas(l, "swear")) : [];
+  return pickLines(sweary.length ? sweary : lines, count, rng);
+}
+
+/**
  * Roll what one reply holds. The length band comes evenly from the ten the cut points make. A
  * burst or a shout comes while its window is under the person's share and the band can hold it:
  * a burst's lines are capped at {@link BURST_LINE_CHARS} each, a shout needs one line and a band
- * of {@link CAPS_MAX_CHARS} at most; one the band can't hold waits for a later reply. Other
- * habits are allowed while under their share; only an interjection may react.
+ * of {@link CAPS_MAX_CHARS} at most; one the band can't hold waits for a later reply. Only an
+ * interjection may react.
  * @param input - Measured rates, window states and the caller's re-ping choice.
  * @param rng - Random source in [0, 1), swappable for tests.
  * @returns The plan.
@@ -205,10 +273,24 @@ export function rollReply(input: RollInput, rng: () => number = Math.random): Re
     return { ...plan, lines: 1 };
   }
 
-  const cuts = input.pictureDeciles?.length === 9 ? input.pictureDeciles : stats?.lengthDeciles;
+  if (input.insult && input.insulted !== false) {
+    plan.insult = drawInsult(input.insult, input, rng);
+    if (input.insulted) plan.insulted = true;
+  }
+  // A known insult gets one length, that of their real answers of its kind, on one line
+  const answerCuts =
+    plan.insulted && plan.insult && plan.insult.reaction !== "ignore"
+      ? input.insult?.samples?.[plan.insult.reaction]?.deciles
+      : undefined;
+  const ownLength = answerCuts?.length === 9;
+  const cuts = ownLength
+    ? answerCuts
+    : input.pictureDeciles?.length === 9
+      ? input.pictureDeciles
+      : stats?.lengthDeciles;
   if (cuts?.length === 9) Object.assign(plan, drawBand(cuts, rng));
   if (stats?.medianLinesPerMulti !== undefined) {
-    const burst = under.multiLine === true && (stats.p90LinesPerMulti ?? 0) >= 2;
+    const burst = !ownLength && under.multiLine === true && (stats.p90LinesPerMulti ?? 0) >= 2;
     const drawn = burst
       ? drawLines(stats.medianLinesPerMulti, stats.p90LinesPerMulti ?? 0, rng)
       : 1;
@@ -223,23 +305,80 @@ export function rollReply(input: RollInput, rng: () => number = Math.random): Re
     plan.maxChars !== undefined &&
     plan.maxChars <= CAPS_MAX_CHARS;
 
-  if (input.insult) {
-    const tenths = insultTenths(input.insult.shares);
-    const pick = Math.floor(rng() * 10);
-    const reaction: PlannedInsultReaction =
-      pick < tenths.hitBack
-        ? "hitBack"
-        : pick < tenths.hitBack + tenths.brushOff
-          ? "brushOff"
-          : "ignore";
-    const real = reaction === "ignore" ? undefined : input.insult.samples?.[reaction];
-    plan.insult = { reaction, samples: real ? pickLines(real.lines, INSULT_SAMPLES, rng) : [] };
-    if (real?.deciles?.length === 9) {
-      const { minChars, maxChars } = drawBand(real.deciles, rng);
-      plan.insult = { ...plan.insult, ...(minChars !== undefined ? { minChars } : {}), maxChars };
-    }
+  if (input.moves && !input.rePing && !plan.insulted) {
+    const move = drawMove(input.moves, rng, input.dice?.move);
+    const swear = swears(input.moves.swear?.[move], input, rng);
+    const real = move === "straight" ? undefined : input.moves.samples?.[move];
+    plan.move = {
+      move,
+      samples: pickShown(real?.lines, MOVE_SAMPLES, swear, rng),
+      ...(swear ? { swear } : {}),
+    };
   }
   return plan;
+}
+
+/**
+ * Whether the reply is to swear. Told only when it comes up: left to itself the model hardly
+ * swears, so there is nothing to ban.
+ * @param share - How often they swear in this kind of reply.
+ * @param input - The caller's inputs, for a dealt draw.
+ * @param rng - Random source in [0, 1).
+ * @returns True to swear.
+ */
+function swears(share: number | undefined, input: RollInput, rng: () => number): boolean {
+  return !!share && (input.dice?.swear ?? rng()) < share;
+}
+
+/**
+ * Draw how an insult is taken, with real answers of that kind. While the message isn't known to
+ * be an insult the answers' length band comes along too, beside the reply's own.
+ * @param insult - Measured reactions.
+ * @param input - The caller's inputs: the style, dealt draws and what is known of the message.
+ * @param rng - Random source in [0, 1).
+ * @returns The insult part of the plan.
+ */
+function drawInsult(
+  insult: InsultReactions,
+  input: RollInput,
+  rng: () => number,
+): NonNullable<ReplyPlan["insult"]> {
+  const split = insultShares(insult.shares, input.style ?? "real");
+  let left = input.dice?.insult ?? rng();
+  const order: readonly PlannedInsultReaction[] = ["hitBack", ...NOT_HIT_BACK];
+  // Rounding can leave the shares a hair under 1, so a draw past them takes the last one held
+  const reaction =
+    order.find((r) => split[r] > 0 && (left -= split[r]) < 0) ??
+    order.findLast((r) => split[r] > 0) ??
+    "brushOff";
+  const swear = swears(insult.swear?.[reaction], input, rng);
+  const real = reaction === "ignore" ? undefined : insult.samples?.[reaction];
+  const drawn = {
+    reaction,
+    samples: pickShown(real?.lines, INSULT_SAMPLES, swear, rng),
+    ...(swear ? { swear } : {}),
+  };
+  if (input.insulted || real?.deciles?.length !== 9) return drawn;
+  const { minChars, maxChars } = drawBand(real.deciles, rng);
+  return { ...drawn, ...(minChars !== undefined ? { minChars } : {}), maxChars };
+}
+
+/**
+ * Draw one move at its measured share, with no boost: pushing a share up is what made the bot
+ * roast at every jab.
+ * @param moves - Measured moves.
+ * @param rng - Random source in [0, 1).
+ * @param die - The draw that picks the move, rolled when left out.
+ * @returns The move.
+ */
+function drawMove(moves: ReplyMoves, rng: () => number, die: number = rng()): ReplyMove {
+  const total = REPLY_MOVES.reduce((sum, m) => sum + moves.shares[m], 0);
+  let left = die * total;
+  return (
+    REPLY_MOVES.find((m) => moves.shares[m] > 0 && (left -= moves.shares[m]) < 0) ??
+    REPLY_MOVES.findLast((m) => moves.shares[m] > 0) ??
+    "straight"
+  );
 }
 
 /** Number words for line counts, so "three lines" reads as chat and not as a spec. */
@@ -348,11 +487,47 @@ function listOf(words: readonly string[], last: string): string {
 
 /** How each insult reaction is told. */
 const INSULT_HOW: Record<PlannedInsultReaction, string> = {
-  hitBack: "hit back, as blunt and mean as what they said",
-  brushOff: "brush it off flat",
+  hitBack: "hit back with an actual insult aimed at them",
+  brushOff: "brush it off flat, no insult back",
+  laughOff: "laugh it off or play along, no insult back",
+  argue: "argue the point itself, like a mate would, no insult or name-calling in it",
   ignore:
     "let it slide: no mention of the insult and no sign you are skipping past it; answer anything else in their message, or carry on with what the chat was already on as if the jab wasn't there",
 };
+
+/**
+ * Said with every insult reaction, none of which is backing down: the model's politeness gives
+ * ground by reflex, even when told to brush it off.
+ */
+const NO_GIVING_GROUND = 'no apologies, no "fair enough", no "no worries"';
+
+/** Ends an instruction when the reply is to swear. "Swear" alone gets a "damn" from the model. */
+const WITH_SWEARING = ", with a real swear word in it";
+
+/**
+ * How each move is told. The plain answer is spelled out too: left unsaid, the model often makes
+ * a joke instead.
+ */
+const MOVE_HOW: Record<ReplyMove, string> = {
+  straight: "answer it plainly: no joke, no bit",
+  joke: "make a joke of it, absurd, dark or silly, not at their expense",
+  tease: "take a jab at them, a real dig and not just a comment or a question",
+  opinion: "give your own take on it: a view, a complaint or a disagreement",
+  warm: "back them up, hyped or kind",
+  dodge:
+    "skip their point completely, no answer to it, no reaction to it and no sign you are skipping it; say something of your own about something else, as if carrying on your own thread",
+};
+
+/**
+ * Real lines as the end of a plan line: quoted, with the warning not to copy them.
+ * @param samples - The lines.
+ * @returns The ending, or "." with none.
+ */
+function realOnes(samples: readonly string[]): string {
+  return samples.length
+    ? `, the way these real ones go: ${samples.map(quoteLine).join(" / ")}. Don't reuse one word for word.`
+    : ".";
+}
 
 /** How each re-ping reaction is told. */
 const RE_PING_HOW: Record<RePingReaction, string> = {
@@ -417,13 +592,24 @@ export function renderPlan(plan: ReplyPlan): string {
   }
 
   if (plan.insult) {
-    const { reaction, samples, minChars, maxChars } = plan.insult;
+    const { reaction, samples, minChars, maxChars, swear } = plan.insult;
     const insultLength = lengthWords(minChars, maxChars, false);
-    const real = samples.length
-      ? `, the way these real ones go: ${samples.map(quoteLine).join(" / ")}. Don't reuse one word for word.`
-      : ".";
+    // Their real answers follow the line only when there are some to point at
+    const how =
+      reaction === "hitBack" && samples.length
+        ? `${INSULT_HOW.hitBack}, as harsh as their real answers`
+        : INSULT_HOW[reaction];
+    const lead = plan.insulted
+      ? "The message is an insult at you"
+      : "If the message is an insult at you";
     parts.push(
-      `If the message is an insult at you: ${INSULT_HOW[reaction]}${insultLength ? `, ${insultLength}` : ""}${real}`,
+      `${lead}: ${how}${swear ? WITH_SWEARING : ""}${insultLength ? `, ${insultLength}` : ""}, ${NO_GIVING_GROUND}${realOnes(samples)}`,
+    );
+  }
+  if (plan.move) {
+    const lead = plan.insult ? "If the message isn't an insult" : "This reply";
+    parts.push(
+      `${lead}: ${MOVE_HOW[plan.move.move]}${plan.move.swear ? WITH_SWEARING : ""}${realOnes(plan.move.samples)}`,
     );
   }
   if (plan.rePing) {
@@ -647,7 +833,7 @@ export const COPY_MIN_CHARS = 20;
  * The real line a reply reproduces: the whole reply equals one, or it holds one of
  * {@link COPY_MIN_CHARS} or more word for word. Both sides are trimmed and compared lower case.
  * @param reply - The reply.
- * @param samples - The person's real lines shown beside the insult line.
+ * @param samples - The person's real lines shown beside the insult or move line.
  * @returns The line copied, or null.
  */
 export function copiedSample(reply: string, samples: readonly string[]): string | null {
@@ -666,8 +852,8 @@ export type ReAsk = { repeated: string; copied?: never } | { copied: string; rep
 /**
  * Whether a persona reply is asked for once more, and why. A run of words shared with one of the
  * bot's recent messages ({@link repeatedRun}) is checked first; else one of the real insult
- * answers its plan showed, reused ({@link copiedSample}). One reason at most, so a reply that
- * would trip both is asked again once.
+ * answers or move replies its plan showed, reused ({@link copiedSample}). One reason at most, so
+ * a reply that would trip both is asked again once.
  * @param reply - The reply as it would be sent.
  * @param plan - The reply's plan.
  * @param recentOwn - The bot's recent sent messages in this channel.
@@ -680,6 +866,7 @@ export function reAskFor(
 ): ReAsk | null {
   const repeated = recentOwn.length ? repeatedRun(reply, recentOwn) : null;
   if (repeated) return { repeated };
-  const copied = plan.insult?.samples.length ? copiedSample(reply, plan.insult.samples) : null;
+  const shown = [...(plan.insult?.samples ?? []), ...(plan.move?.samples ?? [])];
+  const copied = shown.length ? copiedSample(reply, shown) : null;
   return copied ? { copied } : null;
 }
