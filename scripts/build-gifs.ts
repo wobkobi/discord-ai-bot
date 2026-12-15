@@ -28,6 +28,7 @@ import {
   cachedCaption,
   captionContext,
   captionUsedFor,
+  GIF_CAPTION_SCHEMA,
   GIF_CAPTION_SYSTEM,
   GIF_CAPTIONS_FILE,
   gifEmbedText,
@@ -38,7 +39,8 @@ import {
 } from "./lib/gifCaptions";
 import { isDiscordCdnLink, tweetGifId, tweetGifThumb } from "./lib/gifLinks";
 import { channelGifUses, type GifUse } from "./lib/gifUses";
-import { DEFAULT_VISION_MODEL, labelImages, mapLimit, spendUsd } from "./lib/vision";
+import { costText } from "./lib/modelSpend";
+import { DEFAULT_VISION_MODEL, labelImages, mapLimit } from "./lib/vision";
 
 import { mkdirSync, writeFileSync } from "fs";
 import path from "path";
@@ -186,7 +188,7 @@ async function captionGifs(
     return c && c.usedFor === undefined;
   });
   console.log(
-    `\n${gifs.length - fresh.length - situations.length} GIFs already captioned, ${fresh.length} new, ${situations.length} captioned for someone else. Estimate with ${model} at gpt-6-luna list prices: about US$${spendUsd(fresh.length * EST_IN_PER_GIF, fresh.length * EST_OUT_PER_GIF).toFixed(3)} (cap US$${maxUsd})`,
+    `\n${gifs.length - fresh.length - situations.length} GIFs already captioned, ${fresh.length} new, ${situations.length} captioned for someone else. Estimate with ${model}: ${costText(model, fresh.length * EST_IN_PER_GIF, fresh.length * EST_OUT_PER_GIF, 3)} (cap US$${maxUsd})`,
   );
   const save = (): void => writeFileSync(file, `${JSON.stringify(cache, null, 2)}\n`);
   if ((fresh.length || situations.length) && !args["skip-captions"]) {
@@ -208,6 +210,7 @@ async function captionGifs(
       items: ready,
       batch: CAPTION_BATCH,
       parse: parseGifCaption,
+      entry: GIF_CAPTION_SCHEMA,
       maxUsd,
       onLabel: (key, caption) => storeCaption(cache, key, userId, caption),
       onReject: () => undefined,
@@ -227,7 +230,7 @@ async function captionGifs(
     const input = spent.input + text.input;
     const output = spent.output + text.output;
     console.log(
-      `Caption tokens: ${input.toLocaleString()} in, ${output.toLocaleString()} out, about US$${spendUsd(input, output).toFixed(4)} at gpt-6-luna list prices`,
+      `Caption tokens: ${input.toLocaleString()} in, ${output.toLocaleString()} out, ${costText(model, input, output)}`,
     );
   }
   return gifs.map((g) => {

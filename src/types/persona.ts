@@ -18,15 +18,19 @@ export interface StyleRules {
 }
 
 /**
- * What the person did when insulted: insulted them back, shrugged it off, showed it hurt,
- * apologised or agreed, or said nothing.
+ * What the person did when insulted: insulted them back, shrugged it off flat, laughed it off or
+ * played along, argued the point without insulting them, showed it hurt, apologised or agreed,
+ * or ignored it (said nothing, or carried on with something else).
  */
-export type InsultReaction = "hitBack" | "brushOff" | "hurt" | "concede" | "ignore";
+export type InsultReaction =
+  "hitBack" | "brushOff" | "laughOff" | "argue" | "hurt" | "concede" | "ignore";
 
 /** Every reaction, in the order they are listed to the models. */
 export const INSULT_REACTIONS: readonly InsultReaction[] = [
   "hitBack",
   "brushOff",
+  "laughOff",
+  "argue",
   "hurt",
   "concede",
   "ignore",
@@ -39,12 +43,12 @@ export interface Shares<K extends string> {
 }
 
 /** Reactions the builder keeps real answers for, to show beside the insult rule. */
-export const SAMPLED_REACTIONS = ["hitBack", "brushOff"] as const;
+export const SAMPLED_REACTIONS = ["hitBack", "brushOff", "laughOff", "argue"] as const;
 export type SampledReaction = (typeof SAMPLED_REACTIONS)[number];
 
-/** The person's real answers for one insult reaction. */
+/** The person's real answers for one labelled kind of reply: an insult reaction or a move. */
 export interface ReactionSamples {
-  /** Answers labelled with this reaction, before deduplication and sampling. */
+  /** Answers labelled with this kind, before deduplication and sampling. */
   n: number;
   /** Up to 30 of them, deduplicated, each cut to 300 characters. */
   lines: string[];
@@ -52,9 +56,13 @@ export interface ReactionSamples {
   deciles?: number[];
 }
 
-/** Measured insult reactions, from the builder's pass over the whole export. */
+/**
+ * Measured insult reactions, from the builder's pass over the whole export. Only insults the
+ * person answered count: the bot rolls a reaction only when it is replying, so one they met with
+ * silence would come out as a reply that lets it slide.
+ */
 export interface InsultReactions {
-  /** Insults counted. */
+  /** Answered insults counted. */
   n: number;
   /** Share of each reaction, summing to 1. */
   shares: Record<InsultReaction, number>;
@@ -68,9 +76,54 @@ export interface InsultReactions {
    * too; `share * n` rounds to the count.
    */
   slurBack?: { n: number; share: number };
+  /** Per reaction, the share of its answers that swear; one never seen is absent. */
+  swear?: Partial<Record<InsultReaction, number>>;
   /** Real answers per reaction, for the bot to show as the way theirs go. */
   samples?: Partial<Record<SampledReaction, ReactionSamples>>;
 }
+
+/**
+ * The main kind of an ordinary reply to someone: just answered or reacted, joked (not at the
+ * speaker), teased the speaker, gave a take, was warm or hyped, or ignored the point and said
+ * their own thing.
+ */
+export type ReplyMove = "straight" | "joke" | "tease" | "opinion" | "warm" | "dodge";
+
+/** Every move, in the order they are listed to the labelling model. */
+export const REPLY_MOVES: readonly ReplyMove[] = [
+  "straight",
+  "joke",
+  "tease",
+  "opinion",
+  "warm",
+  "dodge",
+];
+
+/** Measured moves over a sample of ordinary replies, with real replies of each. */
+export interface ReplyMoves extends Shares<ReplyMove> {
+  /** Per move, the share of its replies that swear; one never seen is absent. */
+  swear?: Partial<Record<ReplyMove, number>>;
+  samples?: Partial<Record<ReplyMove, ReactionSamples>>;
+}
+
+/**
+ * Where the person stands on one subject or friend, shown to the model only when the chat brings
+ * it up. Anything the static persona names turns up in unrelated replies, so specifics live here.
+ */
+export interface TopicNote {
+  /** Words or short phrases that bring the note up when one is in the chat. */
+  words?: string[];
+  /** User ID of a friend whose own messages bring the note up. */
+  from?: string;
+  /** One line on where the person stands. */
+  note: string;
+}
+
+/** How a server has the persona played: the person as measured, or their outlook pushed further. */
+export type PersonaStyle = "real" | "turned-up";
+
+/** Every persona style, the default first. */
+export const PERSONA_STYLES: readonly PersonaStyle[] = ["real", "turned-up"];
 
 /** What the person did when someone answered them with a Discord reply while they were around. */
 export type FollowUpOutcome = "answered" | "reacted" | "left";
@@ -220,10 +273,17 @@ export interface PersonaConfig {
   examplesFile?: string;
   /** Reply post-processing; none when absent. */
   styleRules?: StyleRules;
-  /** Free text naming what to exaggerate on top of the real voice; a faithful clone when absent. */
+  /**
+   * Attitudes pushed past the real person, sent only where a server's style is turned up; with
+   * none, both styles are the real person.
+   */
   caricature?: string;
+  /** Where they stand on particular subjects and friends, each sent only when the chat is on it. */
+  topicNotes?: TopicNote[];
   /** How they react to an insult, measured; the bot rolls a reaction at these rates. */
   insultReactions?: InsultReactions;
+  /** What kind of reply they give to an ordinary message, measured; no move is rolled when absent. */
+  moves?: ReplyMoves;
   /** How often they send GIFs, stickers, reactions and emotes, measured; unrated when absent. */
   mediaRates?: MediaRates;
   /** How often they call someone by name, measured; unchecked when absent. */

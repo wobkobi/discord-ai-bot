@@ -11,8 +11,10 @@ import type { GifCaption } from "@/types/gifLibrary";
 import { frameStrip } from "@/utils/frameStrip";
 import { gifUrlKey } from "@/utils/gifResolver";
 import { KLIPY_BASE, type KlipyGifResponse, pickKlipyGif } from "@/utils/urlExtractor/extractGifs";
+import type { JSONSchema7 } from "ai";
 import { existsSync, readFileSync } from "fs";
 import { tweetGifId, tweetGifThumb } from "./gifLinks";
+import { closedObject, listOf } from "./jsonShape";
 import { cleanLabel, fetchBytes } from "./vision";
 
 /** File name of the cache, shared by every person's build. */
@@ -266,12 +268,23 @@ export const GIF_CAPTION_SYSTEM = [
   'Reply with a JSON object: {"labels": [{"shows": "...", "usedFor": "..."}, ...]}, one per item, in order.',
 ].join("\n");
 
+/** Shape of one caption in the model's answer, read by {@link parseGifCaption}. */
+export const GIF_CAPTION_SCHEMA: JSONSchema7 = closedObject({
+  shows: { type: "string" },
+  usedFor: { type: "string" },
+});
+
 /** Instructions for the text-only call that says what a GIF already captioned answered. */
 export const GIF_USED_FOR_SYSTEM = [
   "Each item is a reaction GIF someone sent in a Discord chat: what the GIF shows, then a few lines of what was said just before it. Each item starts with its id.",
   'For each, write "usedFor": 4-10 plain lowercase words on the situation it answered, judged from the lines before it ("reacting to someone\'s bad take", "saying good night"). Describe the kind of moment, not the people or details; if the lines don\'t make it clear, use "".',
   'Reply with a JSON object: {"items": [{"id": "<id>", "usedFor": "..."}, ...]}, one entry for every item, each with its id.',
 ].join("\n");
+
+/** Shape of the text-only call's answer, read by {@link parseUsedFor}. */
+export const GIF_USED_FOR_SCHEMA: JSONSchema7 = closedObject({
+  items: listOf(closedObject({ id: { type: "string" }, usedFor: { type: "string" } })),
+});
 
 /**
  * Read the text-only call's answer by id. An unknown id or an unusable situation is skipped, so
@@ -339,7 +352,7 @@ export async function captionUsedFor(
           { role: "system", content: GIF_USED_FOR_SYSTEM },
           { role: "user", content: user },
         ],
-        json: true,
+        json: GIF_USED_FOR_SCHEMA,
         maxTokens: 40 * part.length + 200,
         // Every batch shares the system prompt
         cachePrefix: true,

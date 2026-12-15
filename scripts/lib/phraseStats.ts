@@ -3,7 +3,7 @@
 // quotes in a drafted description they said only once (or never), and which exchanges show
 // them being insulted or challenged.
 
-import type { ExampleExchange } from "@/types/exampleBank";
+import { CHAT_TYPES, cleanContent, type DceExport } from "@/utils/dceExchanges";
 
 /** One message reduced to what the counts need. */
 export interface PhraseMessage {
@@ -35,6 +35,43 @@ export interface RepeatedPhrase {
   oneIn: number;
   /** The people its uses answered, most first (at most 3). */
   to: PhraseTarget[];
+}
+
+/** How recent someone else's message must be for a non-reply to count as answering it. */
+const ANSWER_WINDOW_MS = 10 * 60_000;
+
+/**
+ * Every human chat message in the exports, reduced for {@link repeatedPhrases}. A generator,
+ * so the whole group's messages are never copied into one array. A message answers the author
+ * of the message it replies to, else whoever else spoke last within {@link ANSWER_WINDOW_MS}.
+ * @param exports - The parsed exports.
+ * @yields {PhraseMessage} Author, cleaned text, UTC day and who each message answers.
+ */
+export function* phraseMessages(exports: readonly DceExport[]): Generator<PhraseMessage> {
+  for (const e of exports) {
+    const authorOf = new Map<string, string>();
+    let last: { authorId: string; at: number } | undefined;
+    for (const m of e.messages) {
+      if (m.author.isBot || !CHAT_TYPES.has(m.type)) continue;
+      authorOf.set(m.id, m.author.id);
+      const at = Date.parse(m.timestamp);
+      const replied = m.reference?.messageId ? authorOf.get(m.reference.messageId) : undefined;
+      const before =
+        last && last.authorId !== m.author.id && at - last.at <= ANSWER_WINDOW_MS
+          ? last.authorId
+          : undefined;
+      const toId = replied && replied !== m.author.id ? replied : before;
+      // A burst keeps answering the same person, so only someone else's message moves `last`
+      if (last?.authorId !== m.author.id) last = { authorId: m.author.id, at };
+      else last.at = at;
+      yield {
+        authorId: m.author.id,
+        text: cleanContent(m),
+        day: m.timestamp.slice(0, 10),
+        ...(toId ? { toId } : {}),
+      };
+    }
+  }
 }
 
 /** Tuning for {@link repeatedPhrases}. */
@@ -180,6 +217,33 @@ export function repeatedPhrases(
     .map((p) => ({ ...p, lift: Math.round(p.lift * 10) / 10 }));
 }
 
+/**
+ * Tuning for {@link ownTopics}. Looser than the catchphrase bar: a subject someone keeps coming
+ * back to (a game, a job, a car) is a word the group uses too, only less.
+ */
+export const OWN_TOPIC_OPTIONS: PhraseOptions = {
+  minDays: 4,
+  minLift: 3,
+  minLiftSingle: 3,
+  maxWords: 2,
+  limit: 80,
+};
+
+/**
+ * The subjects a person brings up more than the rest of the group, one or two words each, by the
+ * same count as {@link repeatedPhrases}. Filler words come back with them, so the drafting model
+ * picks out the real subjects.
+ * @param messages - Returns a fresh pass over every message in the export, from everyone.
+ * @param targetId - The person's user ID.
+ * @returns Words and pairs, best first.
+ */
+export function ownTopics(
+  messages: () => Iterable<PhraseMessage>,
+  targetId: string,
+): RepeatedPhrase[] {
+  return repeatedPhrases(messages, targetId, OWN_TOPIC_OPTIONS);
+}
+
 /** A word the rest of the group uses often that the person all but never does. */
 export interface GroupTopic {
   word: string;
@@ -208,7 +272,8 @@ export const DEFAULT_TOPIC_OPTIONS: TopicOptions = { minDays: 20, maxShare: 0.15
  * person uses them at under `maxShare` of the group's per-message rate: the group's games, shows
  * and running topics they stay out of, mixed with names and slang of other people's that the
  * drafting model sorts out. Ranked by others' days, weighted by how completely the person
- * avoids the word. Words under 3 letters and plain numbers are skipped.
+ * avoids the word. Words under 3 letters and plain numbers are skipped, and apostrophes are
+ * ignored, so "dont" from the group and "don't" from the person are one word.
  * @param messages - Returns a pass over every message in the export, from everyone.
  * @param targetId - The person's user ID.
  * @param options - Thresholds; {@link DEFAULT_TOPIC_OPTIONS} by default.
@@ -224,7 +289,11 @@ export function groupTopics(
   let ownTotal = 0;
   let otherTotal = 0;
   for (const m of messages()) {
-    const words = new Set(phraseWords(m.text).filter((w) => w.length >= 3 && !/^\d+$/.test(w)));
+    const words = new Set(
+      phraseWords(m.text)
+        .map((w) => w.replaceAll("'", ""))
+        .filter((w) => w.length >= 3 && !/^\d+$/.test(w)),
+    );
     if (m.authorId === targetId) {
       ownTotal++;
       for (const w of words) own.set(w, (own.get(w) ?? 0) + 1);
@@ -327,39 +396,5 @@ export function countQuotes(description: string, ownTexts: readonly string[]): Q
     const parts = quote.split(" / ").map(norm).filter(Boolean);
     const uses = Math.min(...parts.map((part) => texts.filter((t) => t.includes(part)).length));
     return { quote, uses: Number.isFinite(uses) ? uses : 0 };
-  });
-}
-
-/**
- * An insult, a "shut up" or a "you're wrong" aimed at someone. Broad on purpose: a friendly
- * "shut up" still shows whether they back down, and the drafting model reads the context.
- */
-export const PUSHBACK_RE =
-  /\b(?:kys|stfu|shut up|fuck (?:up|off|you|u)|you'?re (?:wrong|dumb|stupid|an idiot|annoying)|ur (?:wrong|dumb|stupid)|idiot|dumbass|retard|loser|cunt|bitch|dickhead|wanker|prick|clown|no one asked|nobody asked|cope|ratio|you suck|u suck)\b/;
-
-/**
- * Whether a message pushes back, with curly apostrophes straightened first ("you’re wrong").
- * @param text - The message.
- * @returns True when it matches {@link PUSHBACK_RE}.
- */
-export function isPushback(text: string): boolean {
-  return PUSHBACK_RE.test(text.toLowerCase().replace(/[‘’`]/g, "'"));
-}
-
-/**
- * Exchanges where someone else's last line before the reply pushes back on the person. A random
- * sample holds only a handful, too few to show how they take an insult, and the bot's model
- * apologises or concedes by reflex, so they are gathered from every exchange.
- * @param exchanges - The person's exchanges.
- * @param name - The username their own context lines carry, so those never count as pushback.
- * @returns The matching exchanges, in the order given.
- */
-export function pushbackExchanges<T extends ExampleExchange>(
-  exchanges: readonly T[],
-  name: string,
-): T[] {
-  return exchanges.filter((ex) => {
-    const last = ex.context.at(-1);
-    return last !== undefined && last.name !== name && isPushback(last.text);
   });
 }

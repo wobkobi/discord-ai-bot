@@ -1,29 +1,16 @@
 // scripts/lib/vision.ts
 // Shared by the scripts that caption images with a cheap vision model (emote and sticker labels,
-// GIF captions): fetching, batched labelling with a spend cap, and the cost estimate.
+// GIF captions): fetching and batched labelling with a spend cap.
 
 import { type AiClient, modelTraits } from "@/services/ai/client";
 import type { Block } from "@/types/block";
+import type { JSONSchema7 } from "ai";
+import { closedObject, listOf } from "./jsonShape";
+import { costText, spendUsd } from "./modelSpend";
 
 /** The cheapest vision model the repo uses; each script's --model overrides it. */
 export const DEFAULT_VISION_MODEL = "openai:gpt-6-luna";
-/**
- * gpt-6-luna list prices in US$ per million tokens, as audit-persona.ts uses; the estimate is
- * only as right as these for another model.
- */
-const PRICE_IN = 0.1;
-const PRICE_OUT = 0.5;
 const FETCH_TIMEOUT_MS = 10_000;
-
-/**
- * Dollars for some tokens at gpt-6-luna list prices.
- * @param input - Input tokens.
- * @param output - Output tokens.
- * @returns The cost.
- */
-export function spendUsd(input: number, output: number): number {
-  return (input * PRICE_IN + output * PRICE_OUT) / 1e6;
-}
 
 /**
  * Fetch a URL's body, giving up on a slow, failed or oversized response.
@@ -104,7 +91,9 @@ export interface LabelJob<T> {
   batch: number;
   /** Turn one entry of the answer into a label, or null when unusable. */
   parse: (raw: unknown) => T | null;
-  /** Stop starting new requests once this much is spent. */
+  /** Shape of one entry of the answer. */
+  entry: JSONSchema7;
+  /** Stop starting new requests once this much is spent; a model with no known price runs uncapped. */
   maxUsd: number;
   /** Called with each usable label. */
   onLabel: (key: string, label: T) => void;
@@ -135,7 +124,7 @@ async function labelRequest<T>(
       { role: "system", content: job.system },
       { role: "user", content },
     ],
-    json: true,
+    json: closedObject({ labels: listOf(job.entry) }),
     ...(effort ? { effort } : {}),
     maxTokens: 80 * part.length + 200,
     // Every batch shares the system prompt
@@ -185,15 +174,17 @@ export async function labelImages<T>(job: LabelJob<T>): Promise<{ input: number;
       }
     }
   };
+  if (job.items.length && spendUsd(job.model, 0, 0) === null)
+    console.warn(`No price known for ${job.model}, so the US$${job.maxUsd} cap is not applied`);
   for (let start = 0; start < job.items.length; start += job.batch) {
-    if (spendUsd(input, output) >= job.maxUsd) {
+    if ((spendUsd(job.model, input, output) ?? 0) >= job.maxUsd) {
       console.warn(`Stopped at the US$${job.maxUsd} cap; re-run to label the rest`);
       break;
     }
     await run(job.items.slice(start, start + job.batch));
     job.onBatch();
     console.log(
-      `  ${Math.min(start + job.batch, job.items.length)}/${job.items.length} done, US$${spendUsd(input, output).toFixed(4)} so far`,
+      `  ${Math.min(start + job.batch, job.items.length)}/${job.items.length} done, ${costText(job.model, input, output)} so far`,
     );
   }
   return { input, output };

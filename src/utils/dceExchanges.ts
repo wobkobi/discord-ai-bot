@@ -557,8 +557,10 @@ export function exchangeText(exchange: ExampleExchange, cloneName: string): stri
 }
 
 /**
- * What each per-reply habit looks like in a reply, read the same way by {@link typingStats} and
- * by the bot's running counts of what it sent, so the two measure one thing.
+ * What each per-reply habit looks like in a reply, read the same way by {@link typingStats}, the
+ * builder's swearing shares and the bot's running counts of what it sent, so they measure one
+ * thing. Swearing leaves out slurs, which are measured apart, and mild words ("damn", "hell"):
+ * someone who says only those doesn't swear the way a model told to swear would.
  */
 const HABIT_RE = {
   comma: /,/,
@@ -566,6 +568,8 @@ const HABIT_RE = {
   emoji: /\p{Extended_Pictographic}|:\w+:/u,
   laugh: /\b(?:ha){2,}h?\b|\blol+\b|\blmf?ao+\b/i,
   multiLine: /\n/,
+  swear:
+    /\b(?:\w*fuck\w*|\w*shit\w*|f(?:uc|c)?king?|(?:dumb|fat|bad|jack|lard|bitch|gay|smart)?ass(?:es|holes?)?|arse(?:s|holes?)?|bitch\w*|cunts?|cocks?|dick(?:s|heads?)?|puss(?:y|ies)|piss(?:ed|es|ing)?|bastards?|wank\w*|twats?|pricks?|bollocks|whores?|sluts?|wtf|tf|stfu|gtfo|omfg|mf(?:s|ers?)?)\b/i,
 } as const;
 
 /** A habit counted per reply; see {@link HABIT_RE}. */

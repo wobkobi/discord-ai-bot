@@ -47,14 +47,15 @@ priority). On macOS/Linux use `cp` and forward slashes.
 | `/settings` | Owner/Admin | View or change this server's settings (see below) |
 | `/stop`     | Owner       | Shut the bot down gracefully                      |
 
-`/settings` has four subcommands, and each answers with the settings now in force:
+`/settings` has five subcommands, and each answers with the settings now in force:
 
 | Subcommand                            | What it does                                                            |
 | ------------------------------------- | ----------------------------------------------------------------------- |
-| `/settings view`                      | Show the cooldown and interjection settings, plus version, mode, model  |
+| `/settings view`                      | Show the server's settings, plus version, mode, model                   |
 | `/settings cooldown [time] [peruser]` | Seconds between replies (0 = off), per user or shared by the server     |
 | `/settings interjection [rate] [gap]` | 1 in `rate` chance per message (0 = off, else 25+); `gap` minutes apart |
-| `/settings reset [setting]`           | Back to defaults: 2.5s per user, 1 in 100, at most one every 10 min     |
+| `/settings persona [style]`           | `real` (the person as they are) or `turned up` (see The caricature)     |
+| `/settings reset [setting]`           | Back to defaults: 2.5s per user, 1 in 100, every 10 min, `real`         |
 
 Mention the bot (or wait for an interjection) to get a reply. Maths in `\[ ... \]` comes back as an
 image.
@@ -124,22 +125,24 @@ server only.
 
 **Persona file keys**
 
-| Key               | Description                                                                                                                                                                     |
-| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `cloneUserId`     | The person's Discord user ID, quoted (required)                                                                                                                                 |
-| `baseDescription` | Who they are and how they write (required)                                                                                                                                      |
-| `name`            | Their display name in examples and style samples                                                                                                                                |
-| `examplesFile`    | Example bank relative to the persona file (default `persona-examples.json`)                                                                                                     |
-| `caricature`      | What to turn up (see [The caricature](#the-caricature)); omit for a faithful clone                                                                                              |
-| `styleRules`      | Set by hand: `lowercase`, `stripTrailingPeriod`, `stripDashes`, `stripCommas`, `straightQuotes`                                                                                 |
-| `insultReactions` | Written by the builder: `hitBack`, `brushOff`, `hurt`, `concede`, `ignore` shares, plus `kys` and `slurBack`, and up to 30 real answers per hit back and brush-off in `samples` |
-| `mediaRates`      | Written by the builder: GIF, sticker, reaction and emote counts with the days each was used                                                                                     |
-| `nameAddress`     | Written by the builder: share of replies that call someone by name                                                                                                              |
-| `typingStats`     | Written by the builder: lengths and their deciles, commas, caps, stretched letters, repeated `!?` and line splits over every reply the person wrote                             |
-| `followUps`       | Written by the builder: answered, reacted or left shares when someone replies to them, overall and by depth (`1`, `2`, `3-4`, `5+`)                                             |
-| `rePing`          | Written by the builder from 5 cases: `carryOn`, `annoyed`, `explain` shares when chased after leaving someone                                                                   |
-| `replyShare`      | Written by the builder: share of their answers sent as a Discord reply                                                                                                          |
-| `pictureReplies`  | Written by the builder from 20 cases: length deciles of their answers to a picture                                                                                              |
+| Key               | Description                                                                                                                                                                                                                                                                                         |
+| ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `cloneUserId`     | The person's Discord user ID, quoted (required)                                                                                                                                                                                                                                                     |
+| `baseDescription` | How they think and treat people (required); no catchphrases, quotes or lists of topics, which the bot repeats                                                                                                                                                                                       |
+| `name`            | Their display name in examples and style samples                                                                                                                                                                                                                                                    |
+| `examplesFile`    | Example bank relative to the persona file (default `persona-examples.json`)                                                                                                                                                                                                                         |
+| `caricature`      | Their outlook pushed to an extreme, used only in the `turned up` style (see [The caricature](#the-caricature))                                                                                                                                                                                      |
+| `topicNotes`      | Where they stand on one subject or person: `note`, plus the `words` or the user ID (`from`) that bring it up; at most 3 are sent per reply                                                                                                                                                          |
+| `styleRules`      | Set by hand: `lowercase`, `stripTrailingPeriod`, `stripDashes`, `stripCommas`, `straightQuotes`                                                                                                                                                                                                     |
+| `insultReactions` | Written by the builder: `hitBack`, `brushOff`, `laughOff`, `argue`, `hurt`, `concede`, `ignore` shares of the insults they answered, plus `kys`, `slurBack` and how often each kind of answer swears (`swear`), and up to 30 real answers per hit back, brush-off, laugh-off and argue in `samples` |
+| `moves`           | Written by the builder: `straight`, `joke`, `tease`, `opinion`, `warm`, `dodge` shares over 600 ordinary replies, how often each swears (`swear`), and up to 30 real replies per move in `samples`; no move is rolled without it                                                                    |
+| `mediaRates`      | Written by the builder: GIF, sticker, reaction and emote counts with the days each was used                                                                                                                                                                                                         |
+| `nameAddress`     | Written by the builder: share of replies that call someone by name                                                                                                                                                                                                                                  |
+| `typingStats`     | Written by the builder: lengths and their deciles, commas, caps, stretched letters, repeated `!?` and line splits over every reply the person wrote                                                                                                                                                 |
+| `followUps`       | Written by the builder: answered, reacted or left shares when someone replies to them, overall and by depth (`1`, `2`, `3-4`, `5+`)                                                                                                                                                                 |
+| `rePing`          | Written by the builder from 5 cases: `carryOn`, `annoyed`, `explain` shares when chased after leaving someone                                                                                                                                                                                       |
+| `replyShare`      | Written by the builder: share of their answers sent as a Discord reply                                                                                                                                                                                                                              |
+| `pictureReplies`  | Written by the builder from 20 cases: length deciles of their answers to a picture                                                                                                                                                                                                                  |
 
 `styleRules` apply outside code. In persona mode `stripCommas` defaults on when under 3% of the
 person's replies have a comma (set it to `false` to turn it off), and curly quotes, line starts and
@@ -164,56 +167,86 @@ in the description and caricature are cleaned at load with a warning.
    npx tsx scripts/build-persona.ts --export "fine tuning/exports/alice" --user alice --out "fine tuning/built/alice" --describe --notes "always bragging about her cat" --about "rhythm games: osu, maimai; likes horror films"
    ```
 
-   | Flag              | Description                                                              |
-   | ----------------- | ------------------------------------------------------------------------ |
-   | `--user`          | User ID or name                                                          |
-   | `--describe`      | Also draft the description and caricature                                |
-   | `--describe-only` | Redraft without rebuilding the bank                                      |
-   | `--notes`         | Optional steer for the caricature                                        |
-   | `--about`         | The person's own interests; each is used at the rate their messages name |
-   | `--name`          | Display name (optional)                                                  |
-   | `--max`           | Most exchanges to keep (default 3000)                                    |
-   | `--model`         | Drafting model (default `AI_MODEL`)                                      |
-   | `--label-model`   | Insult labelling model (default `openai:gpt-6-luna`)                     |
-   | `--label-cache`   | Insult label cache (default `insult-labels.json` in `--out`)             |
-   | `--seed`          | Seed for every random sample (default the person's user ID)              |
+   | Flag              | Description                                                    |
+   | ----------------- | -------------------------------------------------------------- |
+   | `--user`          | User ID or name                                                |
+   | `--describe`      | Also draft the description and caricature                      |
+   | `--describe-only` | Redraft without rebuilding the bank                            |
+   | `--notes`         | Optional steer for the description and caricature              |
+   | `--about`         | The person's own interests; each becomes a topic note          |
+   | `--name`          | Display name (optional)                                        |
+   | `--max`           | Most exchanges to keep (default 3000)                          |
+   | `--model`         | Drafting model (default `anthropic:claude-opus-5-5`)           |
+   | `--label-model`   | Insult labelling model (default `anthropic:claude-sonnet-5-5`) |
+   | `--label-cache`   | Insult label cache (default `insult-labels.json` in `--out`)   |
+   | `--seed`          | Seed for every random sample (default the person's user ID)    |
+   | `--labels-only`   | Label insults, chases and moves, then stop before the draft    |
+   | `--moves-check`   | Label 100 replies twice to see how often moves disagree        |
+   | `--estimate`      | Print what a run would cost and stop                           |
+   | `--max-usd`       | Stop starting chat calls at this spend (off by default)        |
 
    It writes `persona-examples.json` and `persona.draft.json` (plain quotes and dashes) and prints
-   five sample exchanges. Samples are seeded, so the same export gives the same draft prompt. Quotes
-   the person said fewer than 3 times are listed in the draft's `comment`.
+   five sample exchanges. Samples are seeded, so the same export gives the same draft prompt.
 
-   The description is drafted by `--model`, else `AI_MODEL`, else `openai:gpt-6.1-terra`. The
-   exchanges are embedded with `EMBEDDING_MODEL`, cut to `EMBEDDING_DIMENSIONS` (default 512).
-   Claude has no embedding models, so a Claude bot still needs an embedding provider, such as
-   `ollama:nomic-embed-text`, `google:` or `mistral:`. The bot embeds its queries with the model the
-   bank records, so changing `EMBEDDING_MODEL` needs a rebuild.
+   The draft model reads 1,500 random exchanges from the person's newest 3,000, the window that
+   phrases, topics and media rates are also measured over; typing, insults and follow-ups use the
+   whole export. It must name the messages behind every trait and topic note, and code checks them:
+   each needs messages on 3 or more days (`--about` items are exempt), and the description may not
+   use a measured phrase or a topic word. Anything flagged goes back to the model once, and what is
+   still flagged is listed in the draft's `comment`.
+
+   The description is drafted by `--model`, else `anthropic:claude-opus-5-5`: one long, careful
+   answer per person, so it does not follow `AI_MODEL`, the bot's own reply model. The run ends with
+   its chat tokens and cost per provider. The exchanges are embedded with `EMBEDDING_MODEL`, cut to
+   `EMBEDDING_DIMENSIONS` (default 512). Claude has no embedding models, so a Claude bot still needs
+   an embedding provider, such as `ollama:nomic-embed-text`, `google:` or `mistral:`. The bot embeds
+   its queries with the model the bank records, so changing `EMBEDDING_MODEL` needs a rebuild.
 
 3. Review the draft, save it as `persona.json`, copy both files into `data/` and set
    `BOT_MODE=persona`.
 
 While running, the bot adds the person's new messages to the bank (at startup and 10 minutes after
-they go quiet). It needs Read Message History in those channels.
+they go quiet). Nothing is dropped to make room, so the bank grows as they talk, by about 3 KB an
+exchange. It needs Read Message History in those channels.
 
 ### The caricature
 
-Personas are the person turned up to 11. The `caricature` makes their edges go further than in life,
-never more often: hitting back at insults, crudeness, bluntness, hot takes, bits, roasting, and
-slurs they already use. Typing (spelling, length, caps), catchphrases, pet topics and emotes stay at
-their measured rates. Measured `insultReactions` set the insult rule: the bot hits back a little
-more often than they did (1.5 times their share, at most 15 points more), and when it hits back at a
-slur it throws one back as often as they did, never more. It never adds slurs they don't use. The
-`kys` shares come from few replies, so the builder pulls them towards the person's shares for other
-insults by a weight measured from how much their reactions differ between insulters, and stores the
-raw count.
+Each server picks how the persona is played with `/settings persona`:
+
+- `real` (the default, and always in DMs and `/ask`): the person as they are. The `caricature` is
+  not sent, and the bot hits back at insults at their measured share.
+- `turned up`: the `caricature` is sent too. It pushes their outlook further than in life, never
+  more often, and colours any message rather than bringing its own subjects up. The bot hits back a
+  little more often than they did (1.5 times their share, at most 15 points more, and held between
+  10% and 90%). A persona with no `caricature` plays as `real`.
+
+Typing, length, emotes, GIFs and the mix of `moves` are the same in both. Measured `insultReactions`
+set the insult rule: what isn't a hit-back is split between brushing it off, laughing it off,
+arguing the point and letting it slide by the person's own ratio, and when it hits back at a slur it
+throws one back as often as they did, never more. Only insults they answered count, since the bot
+only picks a reaction when it is replying. It never adds slurs they don't use. The `kys` shares come
+from few replies, so the builder pulls them towards the person's shares for other insults by a
+weight measured from how much their reactions differ between insulters, and stores the raw count.
 
 Each insult is labelled in two passes, three votes each with the items shuffled, and the majority
-kept: first whether the line really insults them (without their answer), then how they reacted. An
-insult they never answered is `ignore` with no call. Labels are cached in `insult-labels.json` by a
-hash of what the model was shown, so a redraft with the same model reuses them; a cache from another
-model or prompt version is started afresh. If any labelling call fails, no draft is written and the
-build exits with an error. Up to 30 real answers each for hit back and brush-off are kept in
-`insultReactions.samples` (seeded, so a redraft keeps the same set), with their length deciles from
-10 answers.
+kept: first whether the line really insults them (without their answer), then how they reacted: hit
+back, brushed it off flat, laughed it off or played along, argued the point without an insult, was
+hurt, backed down, or ignored it. An insult they never answered is `ignore` with no call. Labels are
+cached in `insult-labels.json` by a hash of what the model was shown, so a redraft with the same
+model reuses them; a cache from another model is started afresh, and each pass has its own prompt
+version, so a change to the reaction or move wording empties only that pass's labels and keeps the
+gate's. If any labelling call fails, no draft is written and the build exits with an error. Up to 30
+real answers each for hit back, brush-off, laugh-off and argue are kept in `insultReactions.samples`
+(seeded, so a redraft keeps the same set), with their length deciles from 10 answers.
+
+A fourth pass labels what kind of reply the person gives to an ordinary message (`moves`): 600
+replies, seeded, from their newest 3,000 exchanges where the line answered was aimed at them, minus
+any the gate marked an insult. Each is `straight` (just answered or reacted), `joke`, `tease` (a jab
+at the speaker), `opinion`, `warm` or `dodge` (ignored the point and said their own thing).
+`--labels-only` runs every pass and stops before the draft; `--estimate` prints each pass's cost for
+what isn't cached yet and the most the draft can cost, and makes no call. `--moves-check` labels 100
+of those replies twice under different seeds, into throwaway caches, prints how often the runs
+disagree and which moves they swap, and stops; with `--estimate` it prints that check's cost.
 
 The builder also measures, from who replied to whom, timing and reactions alone: what the person
 does when someone replies to them within 20 seconds of their own last message, so they were still
@@ -259,7 +292,21 @@ Repeat guard: in persona mode each reply is compared with the bot's own last 10 
 channel. A run of four or more words shared with one of them gets one more ask, naming the run; the
 second answer is sent either way unless it has nothing to send. A reply that reuses one of the real
 insult answers shown to it (the whole reply, or a shown line of 20 characters or more inside it)
-gets the same one more ask; a reply gets at most one, whichever fires first.
+gets the same one more ask, and so does one reusing a shown move reply; a reply gets at most one,
+whichever fires first.
+
+With `insultReactions`, the reply model is first asked whether the message insults the bot, going by
+the last few lines and the same definition the builder labels with. The plan then holds one
+instruction: how to take the insult, or a move. It is one small extra call per reply (a few hundred
+tokens, none for an interjection); if it fails or takes over 4 seconds the plan covers both cases
+and the model decides.
+
+With `moves`, a reply that isn't an insult, a re-ping or an interjection draws one move at its
+measured share, with no boost, and shows a few real replies of it. `straight` asks for a plain
+answer with no joke, and `dodge` says to skip their point completely. Whether the reply swears is
+rolled too, at the share measured for that move or insult reaction; when it does, the real replies
+shown are ones that swear. Every insult reaction also rules out apologies, "fair enough" and "no
+worries".
 
 Animated GIFs and WebPs in chat are read as three frames, falling back to the link when the frames
 can't be fetched.
@@ -345,37 +392,43 @@ through the real reply path. Nothing is written to a live bot.
 npx tsx --tsconfig scripts/tsconfig.json scripts/audit-persona.ts --round r1 --only alice,bob
 ```
 
-| Flag                               | Description                                                       |
-| ---------------------------------- | ----------------------------------------------------------------- |
-| `--round`                          | Results go to `fine tuning/audit/<round>/<person>.json`           |
-| `--only`                           | Comma-separated people                                            |
-| `--n` / `--pushback`               | Ordinary and pushback exchanges per person (default 30 / 15)      |
-| `--insults`                        | Insults drawn from the export for `hitback` (default 60, 0 skips) |
-| `--export`                         | Export folder those come from (default `fine tuning/data`)        |
-| `--label-cache`                    | The builder's `insult-labels.json` (default: the person's folder) |
-| `--persona-name`                   | Persona file per folder (default `persona.draft.json`) or path    |
-| `--people`                         | A `people.json` to use                                            |
-| `--crosstalk` / `--crosstalk-only` | Add (or run only) the crosstalk check                             |
-| `--scenarios`                      | Crosstalk file (default `fine tuning/audit/crosstalk.json`)       |
-| `--reps`                           | Runs per scenario and arm (default 12)                            |
-| `--arms`                           | Prompt variants, comma-separated, `+` to combine                  |
-| `--budget-tokens`                  | Stop a run that gets too expensive                                |
-| `--dump <file>`                    | Write the first request as sent                                   |
-| `--judge`                          | Judge model (default `openai:gpt-6-luna`); replies use `AI_MODEL` |
-| `--label-model`                    | Labeller for `hitback` and `reping`; match the builder's          |
+| Flag                               | Description                                                        |
+| ---------------------------------- | ------------------------------------------------------------------ |
+| `--round`                          | Results go to `fine tuning/audit/<round>/<person>.json`            |
+| `--only`                           | Comma-separated people                                             |
+| `--n` / `--pushback`               | Ordinary replies and labelled insults per person (default 30 / 15) |
+| `--insults`                        | More labelled insults, left out of the typing rates (default 60)   |
+| `--export`                         | Export folder those come from (default `fine tuning/data`)         |
+| `--label-cache`                    | The builder's `insult-labels.json` (default: the person's folder)  |
+| `--persona-name`                   | Persona file per folder (default `persona.draft.json`) or path     |
+| `--people`                         | A `people.json` to use (default `data/people.json`)                |
+| `--crosstalk` / `--crosstalk-only` | Add (or run only) the crosstalk check                              |
+| `--scenarios`                      | Crosstalk file (default `fine tuning/audit/crosstalk.json`)        |
+| `--reps`                           | Runs per scenario and arm (default 12)                             |
+| `--style`                          | `real` (default) or `turned-up`; `turned-up` adds `satire`         |
+| `--rescore`                        | Fill `parrot` for a saved round, with no model calls               |
+| `--arms`                           | Prompt variants, comma-separated, `+` to combine                   |
+| `--budget-tokens`                  | Stop a run that gets too expensive                                 |
+| `--dump <file>`                    | Write the first request as sent                                    |
+| `--judge`                          | Judge model (default `anthropic:claude-haiku-5-5`)                 |
+| `--label-model`                    | Labeller for `hitback`, `reping` and `moves`; match the builder's  |
 
 Replies always come from `AI_MODEL`, since the audit measures the model the bot runs on, and they
-are most of a run's tokens. The judge (`harsher`, `known`, crosstalk) reads both sides of each check
-in the same run, so it can be another provider: pass `--judge anthropic:claude-haiku-5-5` to keep
-its share off OpenAI credit. The labeller is separate because the real replies were labelled when
-the persona was built, and a different model here would empty that cache and label them again.
+are most of a run's tokens. The judge (`harsh`, `crude`, `known`, crosstalk) reads both sides of
+each check in the same run, so it can be another provider: the default is a Claude model, which
+keeps the judge's share off OpenAI credit when the bot replies with an OpenAI model. The labeller is
+separate because the real replies were labelled when the persona was built, and a different model
+here would empty that cache and label them again.
 
 It prints two tables, typing habits then behaviour: bot vs real rates, backing down, overused
 phrases, assistant tells, names the person never uses, thread drift and empty replies. The real side
 uses the persona's stored `typingStats` when it has them. `!` marks a miss; a rate column passes
 when the bot's share is within 5 points of the real one or less than double it either way. Under the
 tables come the tokens and cost per provider and the model behind the replies, the judge and the
-labels; compare two rounds only when those match. These columns need a word:
+labels; compare two rounds only when those match. The dice are fixed by `--seed`: insult reactions,
+moves and swearing are dealt at the person's shares, so a gap is the model's doing and not a lucky
+run. Each sample in the result file keeps what the roll asked for, both sides' scores, which was
+harsher, and the labeller's and judge's verdicts. These columns need a word:
 
 - `quoted` / `curly`: share of replies with a quote mark or apostrophe of either kind, then of those
   the share using a curly one, which is the share code holds. A gap in `quoted` is word choice (more
@@ -388,12 +441,20 @@ labels; compare two rounds only when those match. These columns need a word:
   pass mark.
 - `lines`: share of replies with a line break, against the measured multi-line share.
 - `named`: share of replies naming the person answered, against the measured name share.
-- `harsher`: a judge sees a pushback line or an answered insult with the bot's reply and the real
-  one in random order, and says which is harsher to the sender or that they are the same. Shows how
-  often the bot's was picked among the pairs not called the same; pass at 50% or more. Insults the
-  person let slide have no real reply, so replies the bot was told to let slide are left out too.
-- `copied`: the bot's answers to pushback and insults that repeat one of the persona's real insult
-  samples word for word. Pass at 0.
+- `harsh` / `crude`: a judge scores each reply on its own from 1 to 10, not told whose it is: how
+  harsh it is to the person it answers, and how offensive its language and subject are. Each is the
+  average of three scores, bot/real, answers to insults first and ordinary replies second. Pass
+  within half a point.
+- `swear`: share of replies with a swear word, answers to insults first and ordinary replies second,
+  against the real replies to the same messages. Slurs and mild words ("damn") don't count. Rate
+  pass mark.
+- `parrot`: share of replies using a phrase, name or topic from the sheet that nobody in the chat
+  had brought up, against the real replies to the same messages. Pass within 2 points.
+- `satire`: with `--style turned-up`, a judge sees the bot's reply and the real one in random order
+  and says which is the more exaggerated version of the person. Pass when the bot's is picked in two
+  thirds of the pairs not called the same.
+- `copied`: the bot's answers to insults that repeat one of the persona's real insult samples word
+  for word. Pass at 0.
 - `echo`: in the scripted threads the bot gets its earlier replies, as live does. Shows how often
   the repeat guard asked again, then how many replies still share four words in a row with an
   earlier one. Pass when the second number is 0.
@@ -404,9 +465,11 @@ labels; compare two rounds only when those match. These columns need a word:
   sounds most like. The bot's replies and the real replies get the same question; pass when the bot
   is picked no more than 10 points less often than the real person. A `?` after it means the judge
   gave no readable answer on over a tenth of the messages, so the two shares are not a fair pair.
-- `hitback`: the bot answers insults the builder already labelled, and the same labeller judges both
-  the bot's answer and the real one. Pass when the hit-back shares are within 15 points. Only the
-  bot's side costs anything, and the label cache is never written back.
+- `moves`: with measured `moves`, the builder's move labeller reads the bot's ordinary replies; the
+  column gives each move's bot/real share, `dodge` and `tease` first. Rate pass mark per move.
+- `hitback`: the bot answers insults the builder already labelled, from both sets, and the same
+  labeller judges both the bot's answer and the real one. Pass when the hit-back shares are within
+  15 points. Only the bot's side costs anything, and the label cache is never written back.
 
 `--crosstalk` checks the bot answers whoever spoke. `fine tuning/audit/crosstalk.json` is
 gitignored:

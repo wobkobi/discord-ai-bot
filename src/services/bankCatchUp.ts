@@ -34,8 +34,6 @@ const PAGE_SIZE = 100;
 const MAX_PAGES = 100;
 /** Inputs per embeddings request, as in the builder. */
 const EMBED_BATCH = 256;
-/** Bank size kept, matching the builder's default --max. A bank built bigger keeps its size. */
-const BANK_CAP = 3000;
 /**
  * Wait after the clone's last message before catching up. Long enough that a burst is over
  * and the replies to it are in, so one run (and one embeddings call) covers the whole stretch.
@@ -182,7 +180,7 @@ async function embedTexts(ai: AiClient, bank: ExampleBankFile, texts: string[]):
 
 /**
  * Bring the example bank up to date with messages posted since it was last read, then save
- * it and swap it in for replies. A bank with no `sources` and no new ones (built before they
+ * it and swap it in for replies; new exchanges go in front and none are dropped. A bank with no `sources` and no new ones (built before they
  * were recorded) is left alone. If embedding fails nothing is saved, so the same messages are
  * read again on the next run rather than skipped. People seen in the new messages go to the
  * people list too.
@@ -283,7 +281,8 @@ async function catchUp(
     ...raw,
     updatedAt: new Date().toISOString(),
     sources,
-    examples: [...added, ...raw.examples].slice(0, Math.max(BANK_CAP, raw.examples.length)),
+    // Nothing is dropped to make room: the bank only grows, by a few kilobytes an exchange
+    examples: [...added, ...raw.examples],
   };
   // Parsed before writing, so a bad result can never replace a working bank
   const bank = parseExampleBank(next, file);

@@ -17,6 +17,7 @@ import { defaultGuildConfig, guildConfigs, sanitiseGuildConfig } from "@/config/
 import { botLocale } from "@/config/locale";
 import {
   type AiClient,
+  type ChatRequest,
   type ChatResult,
   createAiClient,
   modelTraits,
@@ -79,6 +80,7 @@ import {
   parseGifLibrary,
   selectGif,
 } from "@/services/gifLibrary";
+import { checkInsult, INSULT_TEST } from "@/services/insultCheck";
 import {
   loadMediaLabels,
   MEDIA_LABELS_FILE,
@@ -134,7 +136,7 @@ import {
   BURST_LINE_CHARS,
   enforcePlan,
   exampleFits,
-  insultTenths,
+  insultShares,
   copiedSample as planCopiedSample,
   reAskFor,
   renderPlan,
@@ -153,6 +155,7 @@ import {
   replyModels,
   tokenLogLine,
 } from "@/services/replyService";
+import { pickTopicNotes } from "@/services/topicNotes";
 import { migrateUserMemoryFiles } from "@/store/userMemory";
 import type { Block } from "@/types/block";
 import type { ChatMessage } from "@/types/chat";
@@ -166,7 +169,9 @@ import {
   type InsultReaction,
   isMediaHabit,
   type MediaRates,
+  type PersonaStyle,
   type RePingReaction,
+  type TopicNote,
 } from "@/types/persona";
 import {
   buildExchanges,
@@ -176,6 +181,7 @@ import {
   type DceMessage,
   deciles,
   newestId,
+  replyHas,
   resolveTarget,
   type TimedExchange,
   typingStats,
@@ -245,17 +251,27 @@ import sharp from "sharp";
 import { fileURLToPath, pathToFileURL } from "url";
 
 import logger from "@/utils/logger";
+import type { JSONSchema7 } from "ai";
 import {
   copiedSample,
+  dealtDice,
   echoesInThread,
   habitRates,
-  readHarsher,
   readPerson,
+  readScores,
+  readSide,
   shareUnderDeciles,
-  tallyHarsher,
+  tallySides,
 } from "./lib/auditRates";
-import { addTokens, providerSpend, spendLines } from "./lib/auditSpend";
-import { exportFileNames } from "./lib/exportFiles";
+import {
+  checkDraft,
+  type CheckEvidence,
+  DRAFT_SCHEMA,
+  type DraftedNote,
+  type PersonaDraft,
+  readDraft,
+} from "./lib/draftChecks";
+import { exportFileNames, exportsSince } from "./lib/exportFiles";
 import {
   followUpCases,
   measureFollowUps,
@@ -268,6 +284,8 @@ import {
   cachedCaption,
   captionContext,
   captionUsedFor,
+  GIF_CAPTION_SCHEMA,
+  GIF_USED_FOR_SCHEMA,
   gifEmbedText,
   parseGifCaption,
   parseUsedFor,
@@ -285,21 +303,27 @@ import { channelGifUses } from "./lib/gifUses";
 import { fetchImage } from "./lib/imageFetch";
 import {
   emptyLabelCache,
+  gateCandidates,
   gateSystem,
   incidentText,
   type InsultLabelCache,
   itemKey,
   LABEL_PROMPT_VERSION,
   labelInsults,
+  labelMoves,
   labelRePings,
   majority,
+  MOVE_PROMPT_VERSION,
+  moveAgreement,
   parseVotes,
   readLabelCache,
   rePingText,
+  votesSchema,
   writeLabelCache,
 } from "./lib/insultLabels";
 import {
   blendShares,
+  insultCandidates,
   type InsultIncident,
   insultIncidents,
   insultSamples,
@@ -310,15 +334,28 @@ import {
   roundReactions,
   spreadByShares,
 } from "./lib/insultReactions";
+import { closedObject, listOf } from "./lib/jsonShape";
 import { measureMediaRates, mediaItems } from "./lib/mediaRates";
+import {
+  addTokens,
+  costText,
+  countingClient,
+  providerSpend,
+  spendLines,
+  spendUsd,
+} from "./lib/modelSpend";
 import { measureNameAddress, participantNames } from "./lib/nameStats";
+import { properNames, sheetTerms, tallyParrot, unprompted } from "./lib/parrot";
 import {
   countQuotes,
+  groupTopics,
   type PhraseMessage,
+  phraseMessages,
   phraseWords,
-  pushbackExchanges,
+  type RepeatedPhrase,
   repeatedPhrases,
 } from "./lib/phraseStats";
+import { measureMoves, type MoveItem, moveItems, pickMoveItems } from "./lib/replyMoves";
 import { sample, seededRandom } from "./lib/seededRandom";
 
 /** Outcome of one assertion. */
@@ -401,8 +438,9 @@ function checkSettings(): void {
   const json = settingsData.toJSON();
   check(
     "settings",
-    "/settings has view, cooldown, interjection and reset",
-    (json.options ?? []).map((o) => o.name).join(",") === "view,cooldown,interjection,reset",
+    "/settings has view, cooldown, interjection, persona and reset",
+    (json.options ?? []).map((o) => o.name).join(",") ===
+      "view,cooldown,interjection,persona,reset",
   );
   check(
     "settings",
@@ -495,6 +533,7 @@ function checkSettings(): void {
     cooldown: { useCooldown: false, cooldownTime: 0, perUserCooldown: false },
     interjectionRate: 0,
     interjectionGapMinutes: 10,
+    personaStyle: "real",
   });
   check(
     "settings",
@@ -505,6 +544,7 @@ function checkSettings(): void {
     cooldown: { useCooldown: true, cooldownTime: 60, perUserCooldown: false },
     interjectionRate: 200,
     interjectionGapMinutes: 0,
+    personaStyle: "turned-up",
   });
   check(
     "settings",
@@ -527,6 +567,25 @@ function checkSettings(): void {
     "settings",
     "an unchanged setting lists nothing",
     changeLines(defaultGuildConfig(), defaultGuildConfig()).length === 0,
+  );
+  check(
+    "settings",
+    "the persona style is real unless saved as turned-up, and a change of it is shown",
+    defaults.persona === "real" &&
+      custom.persona === "turned up" &&
+      sanitiseGuildConfig("smoke", { personaStyle: "turned-up" }).personaStyle === "turned-up" &&
+      sanitiseGuildConfig("smoke", { personaStyle: "loud" }).personaStyle === "real" &&
+      sanitiseGuildConfig("smoke", {}).personaStyle === "real" &&
+      changeLines(defaultGuildConfig(), {
+        ...defaultGuildConfig(),
+        personaStyle: "turned-up",
+      }).join() === "**Persona:** real > turned up",
+  );
+  const options = JSON.stringify(settingsData.toJSON().options);
+  check(
+    "settings",
+    "/settings persona offers both styles and reset can put it back",
+    options.includes('"value":"turned-up"') && options.includes('"value":"persona"'),
   );
 }
 
@@ -2795,8 +2854,8 @@ function checkPersonaValidation(): void {
 }
 
 /**
- * Verify {@link typingStats} measures reply shares with links stripped, {@link voiceRule} states
- * them, and {@link pushbackExchanges} finds an insult aimed at the person but not their own.
+ * Verify {@link typingStats} measures reply shares with links stripped and {@link voiceRule}
+ * states them.
  */
 function checkVoiceStats(): void {
   const replies = [
@@ -2836,24 +2895,6 @@ function checkVoiceStats(): void {
       named.includes("20% apologise") &&
       named.includes("most should have no comma, question, emoji, laugh, apology or name at all"),
   );
-  const ex = (from: string, text: string): ExampleExchange => ({
-    context: [{ name: from, text }],
-    reply: "so yes",
-  });
-  const found = pushbackExchanges(
-    [
-      ex("tom_w", "kys"),
-      ex("tom_w", "you’re wrong"),
-      ex("james", "shut up"),
-      ex("tom_w", "hop on"),
-    ],
-    "james",
-  );
-  check(
-    "voice",
-    "pushback finds insults aimed at the person, not their own or ordinary lines",
-    found.map((e) => e.context[0]!.text).join("|") === "kys|you’re wrong",
-  );
 }
 
 /**
@@ -2861,6 +2902,14 @@ function checkVoiceStats(): void {
  * nobody else, and that measured reactions are shared, validated and put in the prompt.
  */
 function checkInsultReactions(): void {
+  const insultsSaid = new Set(["kys", "shut up", "fuck up", "loser", "you're wrong"]);
+  const gate = (lines: string): boolean =>
+    insultsSaid.has(
+      lines
+        .split("\n")
+        .at(-1)!
+        .replace(/^[^:]*: /, ""),
+    );
   const t0 = Date.parse("2026-01-01T00:00:00Z");
   let id = 0;
   const msg = (author: string, sec: number, content: string, mentions?: string[]): DceMessage => ({
@@ -2886,6 +2935,7 @@ function checkInsultReactions(): void {
       ],
     },
     "1",
+    gate,
   );
   check(
     "insults",
@@ -2906,6 +2956,7 @@ function checkInsultReactions(): void {
       ],
     },
     "1",
+    gate,
   );
   check(
     "insults",
@@ -2923,6 +2974,34 @@ function checkInsultReactions(): void {
       ],
     },
     "1",
+    gate,
+  );
+  const roundExport = {
+    messages: [
+      msg("1", 5000, "gg"),
+      msg("2", 5010, "nice one"),
+      msg("3", 5020, "loser", ["4"]),
+      msg("2", 5030, "your mum"),
+      msg("1", 5040, "nah"),
+      msg("2", 9000, "late jab"),
+    ],
+  };
+  const asked = insultCandidates(roundExport, "1", () => undefined);
+  check(
+    "insults",
+    "every line aimed at the person while around is asked about with the lines before it, whatever its words",
+    asked.length === 1 && asked[0]!.endsWith("user2: nice one"),
+  );
+  const decidedLines = new Map(asked.map((l) => [l, true]));
+  const followUps = insultCandidates(roundExport, "1", (l) => decidedLines.get(l));
+  const refusedFollowUps = insultCandidates(roundExport, "1", () => false);
+  check(
+    "insults",
+    "a follow-up from the same speaker is asked about only once the line before it is an insult",
+    followUps.length === 1 &&
+      followUps[0]!.startsWith("user1: gg") &&
+      followUps[0]!.endsWith("user2: your mum") &&
+      refusedFollowUps.length === 0,
   );
   check(
     "insults",
@@ -2939,7 +3018,15 @@ function checkInsultReactions(): void {
     "shares leave out what wasn't an insult",
     shares?.n === 3 && Math.abs(shares.shares.hitBack - 2 / 3) < 1e-9 && shares.shares.hurt === 0,
   );
-  const measured = { hitBack: 0.5, brushOff: 0, hurt: 0.25, concede: 0, ignore: 0.25 };
+  const measured = {
+    hitBack: 0.5,
+    brushOff: 0,
+    laughOff: 0,
+    argue: 0,
+    hurt: 0.25,
+    concede: 0,
+    ignore: 0.25,
+  };
   const base = { cloneUserId: "1", baseDescription: "x" };
   const kept = validatePersona(
     { ...base, insultReactions: { n: 4, shares: measured, kys: { n: 2, shares: { hitBack: 1 } } } },
@@ -2951,6 +3038,25 @@ function checkInsultReactions(): void {
     "insults",
     "measured reactions load, and a malformed part is dropped rather than failing the persona",
     kept.insultReactions?.n === 4 && !kept.insultReactions.kys && !dropped.insultReactions,
+  );
+  const sworn = validatePersona(
+    {
+      ...base,
+      insultReactions: { n: 4, shares: measured, swear: { hitBack: 0.4, argue: 2, other: 0.1 } },
+      moves: {
+        n: 4,
+        shares: { straight: 1, joke: 0, tease: 0, opinion: 0, warm: 0, dodge: 0 },
+        swear: { straight: 0.1, joke: "0.2" },
+      },
+    },
+    "p.json",
+    true,
+  );
+  check(
+    "insults",
+    "measured swearing shares load, and a bad one is dropped on its own",
+    JSON.stringify(sworn.insultReactions?.swear) === JSON.stringify({ hitBack: 0.4 }) &&
+      JSON.stringify(sworn.moves?.swear) === JSON.stringify({ straight: 0.1 }),
   );
   const slurKept = validatePersona(
     { ...base, insultReactions: { n: 4, shares: measured, slurBack: { n: 6, share: 0.5 } } },
@@ -2993,24 +3099,30 @@ function checkInsultReactions(): void {
       ) &&
       kysRule.includes("going by 1 real time and how they take other insults") &&
       !kysRule.includes("over 1 times") &&
-      kysRule.includes("This rule overrides anything the persona or caricature says"),
+      kysRule.includes("This rule overrides anything said above"),
   );
+  const near = (a: number, b: number): boolean => Math.abs(a - b) < 1e-9;
   const rule = insultRule({ n: 4, shares: measured }, "Clone");
   check(
     "insults",
-    "hit-back tenths sit a little over the measured rate; the rule points at the per-reply line, keeps comebacks blunt, answers a passing jab's point, and always answers",
-    rule.includes("over 4 real times") &&
-      JSON.stringify(insultTenths(measured)) ===
-        JSON.stringify({ hitBack: 7, brushOff: 0, ignore: 3 }) &&
-      insultTenths({ ...measured, hitBack: 0.2 }).hitBack === 3 &&
+    "turned up, the hit-back share sits a little over the measured rate, and the real style keeps the rate itself; the rule points at the per-reply line, makes a hit back a real insult, answers a passing jab's point, and always answers",
+    rule.includes("over 4 real answers") &&
+      near(insultShares(measured, "turned-up").hitBack, 0.65) &&
+      near(insultShares(measured, "turned-up").ignore, 0.35) &&
+      near(insultShares({ ...measured, hitBack: 0.2 }, "turned-up").hitBack, 0.3) &&
+      insultShares(measured, "real").hitBack === 0.5 &&
+      insultShares({ ...measured, hitBack: 0 }, "real").hitBack === 0 &&
+      rule.includes("Hitting back is a real insult aimed at them") &&
+      !rule.includes("as mean as what they said") &&
       rule.includes(
-        "When someone insults you, the last system message says how to take it this time: hit back, brush it off or let it slide.",
+        "When someone insults you, the last system message says how to take it this time: hit back, brush it off, laugh it off, argue the point or let it slide.",
       ) &&
       !rule.includes("times in 10") &&
       rule.includes("never a crafted punchline") &&
       rule.includes("only a message that is just an insult can get a hit back") &&
       rule.includes("hit back 50%") &&
-      rule.includes("ignored it 25%") &&
+      rule.includes("laughed it off 0%, argued the point 0%") &&
+      rule.includes("let it slide 25%") &&
       rule.includes("You always reply") &&
       !rule.includes("[IGNORE]"),
   );
@@ -3457,6 +3569,31 @@ async function checkBankCatchUp(): Promise<void> {
         sources.map((s) => `${s.channelId}:${s.lastMessageId}`).join() ===
           "900:251,901:251,903:240",
     );
+    const big = 3000;
+    writeFileSync(
+      file,
+      JSON.stringify({
+        ...readBank(),
+        sources: [{ channelId: "900", lastMessageId: "251" }],
+        examples: Array.from({ length: big }, (_, i) => ({
+          context: [],
+          reply: `filler ${i}`,
+          vec: encodeVector([0, 1, 0, 0]),
+        })),
+      }),
+    );
+    post(252, clone, "one more for the pile");
+    const grown =
+      (await catchUpExampleBank(client, openai, "1", file, peopleFile)) === 1 && readBank();
+    check(
+      "persona",
+      "a big bank grows with each new exchange and never drops its oldest",
+      !!grown &&
+        grown.examples.length === big + 1 &&
+        grown.examples[0]?.reply === "one more for the pile" &&
+        grown.examples.at(-1)?.reply === `filler ${big - 1}` &&
+        activeExampleBank()?.examples.length === big + 1,
+    );
     check(
       "persona",
       "novel exchanges drop repeats among themselves and against the bank",
@@ -3721,7 +3858,17 @@ function checkPersonaPrompt(): void {
     faithful.includes("<examples> are real past exchanges by Clone") &&
       !faithful.includes("<caricature>"),
   );
-  const loud = getSystemPrompt("Bot", "persona", { ...base, caricature: "turn it up" });
+  const withCaricature = { ...base, caricature: "turn it up" };
+  const loud = getSystemPrompt("Bot", "persona", withCaricature, true, "turned-up");
+  const real = getSystemPrompt("Bot", "persona", withCaricature);
+  check(
+    "persona",
+    "the real style sends no word of the caricature, and turned up without one is the real style",
+    !/caricature|turn it up|turned up/i.test(real) &&
+      real.includes("no softer and no louder") &&
+      getSystemPrompt("Bot", "persona", base, true, "turned-up") === faithful &&
+      real === faithful,
+  );
   check(
     "persona",
     "a caricature sits after the persona block",
@@ -3737,7 +3884,9 @@ function checkPersonaPrompt(): void {
   check(
     "persona",
     "the caricature goes further, never more often, and nothing tells it to start bits or act more often",
-    loud.includes("goes further than the real person, never more often") &&
+    loud.includes(
+      "further than the real person and never more often, to answer from and not to bring up",
+    ) &&
       loud.includes("you never react more often than they do") &&
       !loud.includes("quicker to start a bit") &&
       !loud.includes("More often means"),
@@ -4537,6 +4686,82 @@ async function checkReasoningRequests(): Promise<void> {
 }
 
 /**
+ * Verify a JSON request on the wire: Claude gets its schema as the native output format, for
+ * every shape the scripts ask for, and OpenAI keeps plain JSON mode. An open object would fall
+ * back to a forced tool call, which the newest Claude models refuse.
+ */
+async function checkJsonRequests(): Promise<void> {
+  const keys = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"];
+  const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  for (const k of keys) process.env[k] = "smoke-key";
+  let body: Record<string, unknown> = {};
+  const ai = createAiClient({
+    fetch: (_url, init) => {
+      body = JSON.parse(typeof init?.body === "string" ? init.body : "{}") as typeof body;
+      return Promise.resolve(
+        "max_completion_tokens" in body
+          ? chatResponse('{"ok":true}')
+          : Response.json({
+              type: "message",
+              id: "msg_1",
+              model: "smoke",
+              role: "assistant",
+              content: [{ type: "text", text: '{"ok":true}' }],
+              stop_reason: "end_turn",
+              stop_sequence: null,
+              usage: { input_tokens: 10, output_tokens: 5 },
+            }),
+      );
+    },
+    maxRetries: 0,
+  });
+  const ask = async (model: string, json: JSONSchema7): Promise<string> => {
+    const res = await ai.complete({
+      model,
+      messages: [{ role: "user", content: "hi" }],
+      maxTokens: 300,
+      json,
+    });
+    return res.text;
+  };
+  const shapes: Record<string, JSONSchema7> = {
+    gate: votesSchema("gate"),
+    reaction: votesSchema("reaction"),
+    rePing: votesSchema("rePing"),
+    move: votesSchema("move"),
+    draft: DRAFT_SCHEMA,
+    gifCaption: closedObject({ labels: listOf(GIF_CAPTION_SCHEMA) }),
+    gifUsedFor: GIF_USED_FOR_SCHEMA,
+  };
+  try {
+    const native: boolean[] = [];
+    for (const model of ["claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5"]) {
+      for (const shape of Object.values(shapes)) {
+        const text = await ask(`anthropic:${model}`, shape);
+        const { format } = (body.output_config ?? {}) as { format?: { type?: string } };
+        native.push(format?.type === "json_schema" && !body.tools && text === '{"ok":true}');
+      }
+    }
+    check(
+      "ai",
+      "every JSON shape reaches Claude as its native output format, with no tool",
+      native.every(Boolean),
+    );
+    await ask("openai:gpt-6-luna", votesSchema("gate"));
+    check(
+      "ai",
+      "OpenAI keeps plain JSON mode",
+      JSON.stringify(body.response_format) === JSON.stringify({ type: "json_object" }),
+    );
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
+
+/**
  * Verify the request each provider family gets through the real SDK path: an Anthropic body
  * carries the system prompt apart from the turns with a token cap, and an image becomes that
  * provider's image part. Answered by a fake fetch, so nothing leaves the machine.
@@ -5150,6 +5375,54 @@ async function checkInsultLabels(): Promise<void> {
         .toArray()
         .join("|") === "2,c",
   );
+  check(
+    "labels",
+    "a reply with a sentence or a fence round its object is still read",
+    parseVotes(
+      'Here you go:\n```json\n{"items": [{"id": "1", "insult": true}]}\n```',
+      new Set(["1"]),
+      (e) => (typeof e.insult === "boolean" ? e.insult : undefined),
+    ).get("1") === true,
+  );
+  // One vote on every line, three only on the lines it passes; a cached line is never asked
+  const gateAsked: string[][] = [];
+  const gateAi: AiClient = {
+    complete: (req) => {
+      const user = plainText(req.messages[1]?.content);
+      const items = user.split(/\n\n(?=id \d+\n)/).map((item) => ({
+        id: /^id (\d+)/.exec(item)?.[1] ?? "",
+        text: item,
+      }));
+      gateAsked.push(items.map((it) => it.text.split("\n").at(-1)!));
+      const answers = items.map(({ id, text }) => ({ id, insult: text.includes("loser") }));
+      return Promise.resolve({
+        text: JSON.stringify({ items: answers }),
+        finish: "stop",
+        usage: {},
+      });
+    },
+    embed: () => Promise.resolve([]),
+  };
+  const gateCache = emptyLabelCache("gate-model");
+  gateCache.gate[itemKey("gate", "alice", "b: cached line")] = true;
+  const gated = await gateCandidates(
+    ["a: hi there", "a: you loser", "b: cached line", "a: hi there"],
+    gateAi,
+    { name: "alice", model: "gate-model", seed: "s", cache: gateCache, batch: 10 },
+  );
+  check(
+    "labels",
+    "the gate gives each new line one vote and asks three times only about the lines that vote passed",
+    gateAsked.length === 4 &&
+      gateAsked[0]!.length === 2 &&
+      gateAsked.slice(1).every((a) => a.join() === "a: you loser") &&
+      gated.results.get(itemKey("gate", "alice", "a: you loser")) === true &&
+      gated.results.get(itemKey("gate", "alice", "a: hi there")) === false &&
+      gated.results.get(itemKey("gate", "alice", "b: cached line")) === true &&
+      gated.first.cached === 1 &&
+      gated.confirm.items === 1 &&
+      gateCache.gate[itemKey("gate", "alice", "a: you loser")] === true,
+  );
 
   const dir = mkdtempSync(path.join(tmpdir(), "smoke-labels-cache-"));
   try {
@@ -5174,9 +5447,151 @@ async function checkInsultLabels(): Promise<void> {
         Object.keys(oldPrompt.cache.gate).length === 0 &&
         throws(() => readLabelCache(file, "m")),
     );
+    // A cache from before the reaction and move passes had versions of their own
+    const older: Record<string, unknown> = {
+      ...stored,
+      rePing: { p: "annoyed" },
+      move: { m: "joke" },
+    };
+    delete older.reactionPromptVersion;
+    writeFileSync(file, JSON.stringify(older));
+    const noReactionVersion = readLabelCache(file, "m");
+    writeFileSync(file, JSON.stringify({ ...stored, move: { m: "joke" }, movePromptVersion: 0 }));
+    const oldMove = readLabelCache(file, "m");
+    check(
+      "labels",
+      "a reaction prompt version that differs or is missing empties only the reactions, and an old move version only the moves",
+      noReactionVersion.cache.gate.k === true &&
+        noReactionVersion.cache.rePing.p === "annoyed" &&
+        noReactionVersion.cache.move.m === "joke" &&
+        Object.keys(noReactionVersion.cache.reaction).length === 0 &&
+        noReactionVersion.note.includes("reaction labels from an older prompt dropped") &&
+        oldMove.cache.gate.k === true &&
+        oldMove.cache.reaction.r === "hurt" &&
+        Object.keys(oldMove.cache.move).length === 0 &&
+        oldMove.cache.movePromptVersion === MOVE_PROMPT_VERSION,
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+}
+
+/**
+ * Verify the move pass: ordinary replies are lines aimed at the person that they answered, a
+ * Discord reply to something else and a gated insult are left out, labels are cached under their
+ * own version, the agreement check never touches the real cache, and the shares and samples come
+ * out of the labels.
+ */
+async function checkReplyMoves(): Promise<void> {
+  const msg = followUpExport();
+  const hi = msg("1", 0, "hi");
+  const tom = msg("2", 10, "you coming tonight");
+  const exp: DceExport = {
+    messages: [
+      hi,
+      tom,
+      msg("1", 20, "yeah after work"),
+      msg("2", 100, "ur a clown"),
+      msg("1", 110, "no u"),
+      msg("3", 200, "anyone seen the game", { reference: { messageId: tom.id } }),
+      msg("1", 210, "nope"),
+      msg("2", 300, "what you eating"),
+      msg("1", 310, "pizza", { reference: { messageId: hi.id } }),
+    ],
+  };
+  const all = moveItems(exp, "1");
+  const isInsult = (lines: string): boolean => lines.includes("clown");
+  const picked = pickMoveItems([exp], "1", isInsult, 0, 10, "s");
+  check(
+    "moves",
+    "ordinary replies are aimed lines they answered; a reply to another message and a gated insult are left out",
+    all.map((it) => it.answer).join("|") === "yeah after work|no u" &&
+      all[0]!.said.text === "you coming tonight" &&
+      all[0]!.context.map((l) => l.text).join("|") === "hi" &&
+      picked.map((it) => it.answer).join("|") === "yeah after work" &&
+      pickMoveItems([exp], "1", () => false, Date.parse("2026-02-01T00:01:00Z"), 10, "s")
+        .map((it) => it.answer)
+        .join("|") === "no u",
+  );
+
+  const items: MoveItem[] = ["lol", "lmao same", "anyway my car broke", "lol"].map((answer) => ({
+    at: 0,
+    context: [],
+    said: { name: "tom_w", text: `said ${answer.length}` },
+    answer,
+    gate: "",
+  }));
+  let calls = 0;
+  const fake: AiClient = {
+    complete: (req) => {
+      calls++;
+      const user = plainText(req.messages[1]?.content);
+      const answers = user.split(/\n\n(?=id \d+\n)/).map((item) => ({
+        id: /^id (\d+)/.exec(item)?.[1] ?? "",
+        label: item.includes("car broke")
+          ? calls > 3
+            ? "joke"
+            : "dodge"
+          : item.includes("same")
+            ? "warm"
+            : "straight",
+      }));
+      return Promise.resolve({
+        text: JSON.stringify({ items: answers }),
+        finish: "stop",
+        usage: {},
+      });
+    },
+    embed: () => Promise.resolve([]),
+  };
+  const cache: InsultLabelCache = {
+    ...emptyLabelCache("m"),
+    gate: { k: true },
+    reaction: { r: "hurt" },
+    move: { stale: "joke" },
+    movePromptVersion: MOVE_PROMPT_VERSION - 1,
+  };
+  const options = { name: "emma", model: "m", seed: "s", cache, batch: 10 };
+  const first = await labelMoves(items, fake, options);
+  const firstCalls = calls;
+  const again = await labelMoves(items, fake, options);
+  check(
+    "moves",
+    "an old move version empties only the moves, and a cached rerun makes no calls",
+    first.labels.join(",") === "straight,warm,dodge,straight" &&
+      cache.gate.k === true &&
+      cache.reaction.r === "hurt" &&
+      !("stale" in cache.move) &&
+      cache.movePromptVersion === MOVE_PROMPT_VERSION &&
+      firstCalls === 3 &&
+      calls === 3 &&
+      again.counts.cached === 3,
+  );
+  calls = 0;
+  const realCache = emptyLabelCache("m");
+  const agreement = await moveAgreement(items, fake, { ...options, cache: realCache });
+  check(
+    "moves",
+    "the agreement check labels twice into throwaway caches and names the pair it swapped",
+    agreement.n === 4 &&
+      agreement.disagree === 0.25 &&
+      agreement.pairs.length === 1 &&
+      agreement.pairs[0]!.a === "joke" &&
+      agreement.pairs[0]!.b === "dodge" &&
+      agreement.calls === 6 &&
+      Object.keys(realCache.move).length === 0,
+  );
+  const measured = measureMoves(items, first.labels, "seed");
+  check(
+    "moves",
+    "shares count every labelled reply, repeats included, and samples dedupe them",
+    measured?.n === 4 &&
+      measured.shares.straight === 0.5 &&
+      measured.shares.dodge === 0.25 &&
+      measured.samples?.straight?.n === 2 &&
+      measured.samples.straight.lines.join("|") === "lol" &&
+      measureMoves(items, [null, null, null, null], "seed") === undefined,
+  );
 }
 
 /**
@@ -5471,7 +5886,7 @@ function checkInsultSamples(): void {
       first?.brushOff?.deciles === undefined &&
       roundReactions({
         n: 1,
-        shares: { hitBack: 1, brushOff: 0, hurt: 0, concede: 0, ignore: 0 },
+        shares: { hitBack: 1, brushOff: 0, laughOff: 0, argue: 0, hurt: 0, concede: 0, ignore: 0 },
         samples: first,
       }).samples === first,
   );
@@ -5496,9 +5911,22 @@ function checkMeasuredPersonaFields(): void {
       rePing: { n: 5, shares: { carryOn: 0.6, annoyed: 0.2, explain: 0.2 } },
       replyShare: { n: 40, share: 0.25 },
       pictureReplies: { n: 20, deciles: cuts },
+      moves: {
+        n: 50,
+        shares: { straight: 0.6, joke: 0.1, tease: 0.1, opinion: 0.1, warm: 0, dodge: 0.1 },
+        samples: { dodge: { n: 5, lines: ["anyway"] }, joke: { n: 0, lines: ["x"] } },
+      },
       insultReactions: {
         n: 4,
-        shares: { hitBack: 0.5, brushOff: 0.5, hurt: 0, concede: 0, ignore: 0 },
+        shares: {
+          hitBack: 0.5,
+          brushOff: 0.5,
+          laughOff: 0,
+          argue: 0,
+          hurt: 0,
+          concede: 0,
+          ignore: 0,
+        },
         samples: {
           hitBack: { n: 12, lines: ["no u", 5, ""], deciles: cuts },
           brushOff: { n: 2, lines: ["ok"], deciles: [3, 2] },
@@ -5520,6 +5948,27 @@ function checkMeasuredPersonaFields(): void {
       full.insultReactions?.samples?.hitBack?.lines.join("|") === "no u" &&
       full.insultReactions.samples.hitBack.deciles?.length === 9 &&
       full.insultReactions.samples.brushOff?.deciles === undefined,
+  );
+  check(
+    "persona fields",
+    "moves load with their samples, a bad sample is dropped alone, and missing or malformed moves leave none",
+    full.moves?.n === 50 &&
+      full.moves.samples?.dodge?.lines.join("|") === "anyway" &&
+      !full.moves.samples.joke &&
+      !validatePersona({ ...base, moves: { n: 5, shares: { straight: 1 } } }, "p.json", true)
+        .moves &&
+      !validatePersona(
+        {
+          ...base,
+          moves: {
+            n: 5,
+            shares: { straight: 0, joke: 0, tease: 0, opinion: 0, warm: 0, dodge: 0 },
+          },
+        },
+        "p.json",
+        true,
+      ).moves &&
+      !validatePersona(base, "p.json", true).moves,
   );
   const bad = validatePersona(
     {
@@ -5595,8 +6044,8 @@ function checkInsultMeasures(): void {
   const kysIncidents = [
     incident("kys", "kys", true, "alice"),
     incident("kys", "no you", true, "alice"),
-    ...Array.from({ length: 4 }, () => incident("loser", undefined, false, "bob")),
-    ...Array.from({ length: 4 }, () => incident("loser", undefined, false, "carol")),
+    ...Array.from({ length: 4 }, () => incident("loser", "anyway", false, "bob")),
+    ...Array.from({ length: 4 }, () => incident("loser", "anyway", false, "carol")),
   ];
   const kysLabels: InsultReaction[] = [
     "hitBack",
@@ -5613,9 +6062,29 @@ function checkInsultMeasures(): void {
       Math.abs((kys.reactions.kys?.shares.hitBack ?? 0) - 0.2) < 1e-9 &&
       kys.reactions.kys?.n === 2,
   );
+  const answeredOnly = measureReactions(
+    [
+      incident("loser", "fuck off then"),
+      incident("loser", "no you"),
+      incident("loser", "what game"),
+      incident("loser", "lol https://x.com/shit"),
+      ...Array.from({ length: 6 }, () => incident("loser", undefined)),
+    ],
+    ["hitBack", "hitBack", "ignore", "laughOff", ...Array<InsultReaction>(6).fill("ignore")],
+  )?.reactions;
+  check(
+    "insults",
+    "shares count only the insults they answered, since the bot rolls one only when it replies; each reaction has its swearing share, links aside",
+    answeredOnly?.n === 4 &&
+      answeredOnly.shares.hitBack === 0.5 &&
+      answeredOnly.shares.ignore === 0.25 &&
+      JSON.stringify(answeredOnly.swear) ===
+        JSON.stringify({ hitBack: 0.5, laughOff: 0, ignore: 0 }) &&
+      measureReactions([incident("loser", undefined)], ["ignore"]) === undefined,
+  );
   const rounded = roundReactions({
     n: 2000,
-    shares: { hitBack: 1, brushOff: 0, hurt: 0, concede: 0, ignore: 0 },
+    shares: { hitBack: 1, brushOff: 0, laughOff: 0, argue: 0, hurt: 0, concede: 0, ignore: 0 },
     slurBack: { n: 2000, share: 1 / 2000 },
   });
   check(
@@ -5941,15 +6410,23 @@ function checkReplyRoll(): void {
   ) as Record<Held, ShareWindow>;
   const bands = new Array<number>(10).fill(0);
   const used = Object.fromEntries(held.map((h) => [h, 0])) as Record<Held, number>;
-  const insults = { hitBack: 0, brushOff: 0, ignore: 0 };
+  const insults = { hitBack: 0, brushOff: 0, laughOff: 0, argue: 0, ignore: 0 };
   const lineCounts: number[] = [];
   const insult = {
     n: 40,
-    shares: { hitBack: 0.4, brushOff: 0.3, hurt: 0.05, concede: 0.05, ignore: 0.2 },
+    shares: {
+      hitBack: 0.4,
+      brushOff: 0.3,
+      laughOff: 0,
+      argue: 0,
+      hurt: 0.05,
+      concede: 0.05,
+      ignore: 0.2,
+    },
   };
   for (let i = 0; i < 1000; i++) {
     const under = Object.fromEntries(held.map((h) => [h, windows[h].under(shares[h])]));
-    const plan = rollReply({ stats, under, insult }, rng);
+    const plan = rollReply({ stats, under, insult, style: "turned-up" }, rng);
     bands[plan.band!]!++;
     insults[plan.insult!.reaction]++;
     // Each reply is sent holding what it was allowed, as a model that follows the plan would
@@ -5979,16 +6456,185 @@ function checkReplyRoll(): void {
       lineCounts.every((n) => n >= 2 && n <= 5) &&
       lineCounts.filter((n) => n <= 3).length / lineCounts.length >= 0.5,
   );
-  const tenths = insultTenths(insult.shares);
+  const near = (a: number, b: number): boolean => Math.abs(a - b) < 1e-9;
+  const planned = insultShares(insult.shares, "turned-up");
   check(
     "roll",
-    "insult reactions land at the tenths the insult rule always worked out",
-    tenths.hitBack === 6 &&
-      tenths.brushOff === 2 &&
-      tenths.ignore === 2 &&
-      Math.abs(insults.hitBack - 600) <= 40 &&
-      Math.abs(insults.brushOff - 200) <= 40 &&
-      Math.abs(insults.ignore - 200) <= 40,
+    "insult reactions land at the planned shares",
+    near(
+      Object.values(planned).reduce((a, b) => a + b, 0),
+      1,
+    ) &&
+      (["hitBack", "brushOff", "ignore"] as const).every(
+        (k) => planned[k] > 0 && Math.abs(insults[k] - 1000 * planned[k]) <= 45,
+      ),
+  );
+  const laughing = {
+    hitBack: 0.1,
+    brushOff: 0.1,
+    laughOff: 0.6,
+    argue: 0.1,
+    hurt: 0,
+    concede: 0,
+    ignore: 0.1,
+  };
+  const split = insultShares(laughing, "turned-up");
+  const laughRng = seededRandom("laugh off");
+  const laughCounts = { hitBack: 0, brushOff: 0, laughOff: 0, argue: 0, ignore: 0 };
+  for (let i = 0; i < 1000; i++) {
+    laughCounts[
+      rollReply(
+        { stats, under: {}, insult: { n: 10, shares: laughing }, style: "turned-up" },
+        laughRng,
+      ).insult!.reaction
+    ]++;
+  }
+  const laughPlan = rollReply(
+    {
+      stats,
+      under: {},
+      insult: {
+        n: 10,
+        shares: { ...laughing, hitBack: 0, laughOff: 1, brushOff: 0, argue: 0, ignore: 0 },
+        samples: { laughOff: { n: 4, lines: ["lmao fair", "yeah i am", "lol", "true"] } },
+      },
+    },
+    () => 0.5,
+  );
+  check(
+    "roll",
+    "a laugh-off share splits what isn't a hit back by its ratio, with no rounding, and the roll plans it with its real answers",
+    near(split.hitBack, 0.15) &&
+      near(split.laughOff, (0.85 * 0.6) / 0.9) &&
+      near(split.argue, (0.85 * 0.1) / 0.9) &&
+      near(insultShares({ ...laughing, hitBack: 0.14 }, "real").hitBack, 0.14) &&
+      insultShares({ hitBack: 0.3, brushOff: 0, laughOff: 0, argue: 0, ignore: 0 }, "real")
+        .brushOff === 0.7 &&
+      Math.abs(laughCounts.laughOff - 567) <= 50 &&
+      Math.abs(laughCounts.argue - 100) <= 30 &&
+      laughPlan.insult?.reaction === "laughOff" &&
+      laughPlan.insult.samples.length === 3,
+  );
+  const moves = {
+    n: 100,
+    shares: { straight: 0.5, joke: 0, tease: 0.2, opinion: 0, warm: 0, dodge: 0.3 },
+    samples: { dodge: { n: 2, lines: ["anyway my car broke", "wheres my charger"] } },
+  };
+  const moveRng = seededRandom("moves");
+  const moveCounts = { straight: 0, joke: 0, tease: 0, opinion: 0, warm: 0, dodge: 0 };
+  for (let i = 0; i < 2000; i++) {
+    moveCounts[rollReply({ stats, under: {}, moves }, moveRng).move!.move]++;
+  }
+  const movesIn = (style: PersonaStyle): string => {
+    const rng = seededRandom("style");
+    return Array.from(
+      { length: 200 },
+      () => rollReply({ stats, under: {}, moves, style }, rng).move!.move,
+    ).join();
+  };
+  check("roll", "both styles pick the same moves", movesIn("real") === movesIn("turned-up"));
+  const dodging = rollReply({
+    stats,
+    under: {},
+    moves: { ...moves, shares: { ...moves.shares, straight: 0, tease: 0, dodge: 1 } },
+  });
+  check(
+    "roll",
+    "moves come up at their measured shares with no boost, with real replies of the move; a re-ping, an interjection or no moves rolls none",
+    Math.abs(moveCounts.straight / 2000 - 0.5) <= 0.04 &&
+      Math.abs(moveCounts.tease / 2000 - 0.2) <= 0.04 &&
+      Math.abs(moveCounts.dodge / 2000 - 0.3) <= 0.04 &&
+      moveCounts.joke === 0 &&
+      dodging.move?.move === "dodge" &&
+      dodging.move.samples.length === 2 &&
+      !rollReply({ stats, under: {}, moves, rePing: "annoyed" }).move &&
+      !rollReply({ stats, under: {}, moves, interject: true }).move &&
+      !rollReply({ stats, under: {} }).move,
+  );
+  const dealt = (): string[] => {
+    const rng = seededRandom("dealt");
+    return dealtDice(60, rng).map(
+      (die) => rollReply({ stats, under: {}, moves, dice: { move: die } }, Math.random).move!.move,
+    );
+  };
+  const hand = dealt();
+  const times = (move: string): number => hand.filter((m) => m === move).length;
+  const reactions = dealtDice(30, seededRandom("dealt")).map(
+    (die) =>
+      rollReply({ stats, under: {}, insult, dice: { insult: die } }, Math.random).insult!.reaction,
+  );
+  const realShares = insultShares(insult.shares, "real");
+  check(
+    "roll",
+    "dealt dice land moves and insult reactions exactly at their shares, the same every run",
+    hand.join() === dealt().join() &&
+      times("straight") === 30 &&
+      times("tease") === 12 &&
+      times("dodge") === 18 &&
+      Object.entries(realShares).every(
+        ([r, n]) => Math.abs(reactions.filter((x) => x === (r as typeof x)).length - n * 30) <= 1,
+      ),
+  );
+  const swearing = {
+    n: 10,
+    shares: { ...laughing, hitBack: 1, laughOff: 0, brushOff: 0, argue: 0, ignore: 0 },
+    swear: { hitBack: 0.4 },
+    samples: { hitBack: { n: 4, lines: ["no you", "fuck off", "and you", "ok bitch"] } },
+  };
+  const swearMoves = { ...moves, swear: { straight: 0.1, dodge: 0 } };
+  const swore = dealtDice(50, seededRandom("swear")).map(
+    (swear) =>
+      rollReply({ stats, under: {}, insult: swearing, moves: swearMoves, dice: { swear } }).insult!,
+  );
+  const moveSwore = dealtDice(50, seededRandom("swear")).map(
+    (swear) =>
+      rollReply({ stats, under: {}, moves: swearMoves, dice: { swear, move: 0 } }).move!.swear,
+  );
+  const plain = rollReply({ stats, under: {}, insult: { ...swearing, swear: {} }, moves });
+  check(
+    "roll",
+    "swearing is rolled at the share measured for the reaction or the move, shows real answers that swear, and is never asked for without a measure",
+    swore.filter((x) => x.swear).length === 20 &&
+      swore
+        .filter((x) => x.swear)
+        .every((x) => [...x.samples].sort().join() === "fuck off,ok bitch") &&
+      swore.filter((x) => !x.swear).every((x) => x.samples.length === 3) &&
+      moveSwore.filter(Boolean).length === 5 &&
+      !plain.insult!.swear &&
+      !plain.move!.swear,
+  );
+  const answers = {
+    n: 10,
+    shares: { ...laughing, hitBack: 1, laughOff: 0, brushOff: 0, argue: 0, ignore: 0 },
+    samples: {
+      hitBack: { n: 10, lines: ["no you"], deciles: [12, 12, 12, 12, 12, 12, 12, 12, 12] },
+    },
+  };
+  const told = (insulted?: boolean): ReplyPlan =>
+    rollReply({
+      stats: { ...stats, medianLinesPerMulti: 2, p90LinesPerMulti: 3 },
+      under: { multiLine: true },
+      insult: answers,
+      moves,
+      dice: { insult: 0.5 },
+      ...(insulted === undefined ? {} : { insulted }),
+    });
+  const [isOne, isNot, unknown] = [told(true), told(false), told()];
+  check(
+    "roll",
+    "a known insult plans only the insult part at the length of their real answers, a message known not to be one plans only the move, and an unknown one plans both",
+    isOne.insulted === true &&
+      isOne.insult?.reaction === "hitBack" &&
+      isOne.insult.maxChars === undefined &&
+      [12, 36].includes(isOne.maxChars ?? 0) &&
+      isOne.lines === 1 &&
+      !isOne.move &&
+      !isNot.insult &&
+      !isNot.insulted &&
+      !!isNot.move &&
+      !!unknown.insult?.maxChars &&
+      !!unknown.move &&
+      !unknown.insulted,
   );
   const top = rollReply({ stats, under: {} }, () => 0.95);
   const picture = rollReply(
@@ -6087,7 +6733,7 @@ function checkPlanWording(): void {
     "roll",
     "a short band says its ceiling, one line, what is ruled out, and the insult way with real lines",
     short ===
-      'This reply: one or two words, one line. A request for detail, code or steps overrides the length. No question, no emoji, no laugh, no GIF or sticker. If the message is an insult at you: brush it off flat, the way these real ones go: "nah" / "he said \'what\'" / "ok and". Don\'t reuse one word for word.',
+      'This reply: one or two words, one line. A request for detail, code or steps overrides the length. No question, no emoji, no laugh, no GIF or sticker. If the message is an insult at you: brush it off flat, no insult back, no apologies, no "fair enough", no "no worries", the way these real ones go: "nah" / "he said \'what\'" / "ok and". Don\'t reuse one word for word.',
   );
   const long = renderPlan({
     ...BARE_PLAN,
@@ -6142,7 +6788,7 @@ function checkPlanWording(): void {
     "roll",
     "an insult with no samples still says the way and its length, and a reaction-only plan says only that",
     hit.includes(
-      "If the message is an insult at you: hit back, as blunt and mean as what they said, between three and six words.",
+      'If the message is an insult at you: hit back with an actual insult aimed at them, between three and six words, no apologies, no "fair enough", no "no worries".',
     ) &&
       !hit.includes("overrides the length") &&
       renderPlan({ ...BARE_PLAN, reaction: "only" }).startsWith(
@@ -6178,6 +6824,46 @@ function checkPlanWording(): void {
       renderPlan({ ...BARE_PLAN, band: 3, maxChars: 22, lines: 2 }).includes(
         "two short lines, each sent as its own message, a word or two on each line.",
       ),
+  );
+  const known = renderPlan({
+    ...BARE_PLAN,
+    minChars: 20,
+    maxChars: 40,
+    lines: 1,
+    insulted: true,
+    insult: { reaction: "argue", samples: [] },
+  });
+  check(
+    "roll",
+    "a known insult is told one thing to do and one length, with no either/or",
+    known.startsWith("This reply: between three and six words, one line.") &&
+      known.endsWith(
+        'The message is an insult at you: argue the point itself, like a mate would, no insult or name-calling in it, no apologies, no "fair enough", no "no worries".',
+      ) &&
+      !known.includes("If the message"),
+  );
+  const dodge = { move: "dodge" as const, samples: ['he said "no"'] };
+  check(
+    "roll",
+    "a move is said after the insult line, as its own line without one, and a plain answer is told to stay plain",
+    renderPlan({ ...BARE_PLAN, move: dodge }) ===
+      `No question, no emoji, no laugh, no GIF or sticker. This reply: skip their point completely, no answer to it, no reaction to it and no sign you are skipping it; say something of your own about something else, as if carrying on your own thread, the way these real ones go: "he said 'no'". Don't reuse one word for word.` &&
+      renderPlan({
+        ...BARE_PLAN,
+        insult: { reaction: "ignore", samples: [] },
+        move: { move: "tease", samples: [] },
+      }).endsWith(
+        "If the message isn't an insult: take a jab at them, a real dig and not just a comment or a question.",
+      ) &&
+      renderPlan({
+        ...BARE_PLAN,
+        insult: { reaction: "hitBack", samples: ["no you"], swear: true },
+        move: { move: "opinion", samples: [], swear: true },
+      }).endsWith(
+        `If the message is an insult at you: hit back with an actual insult aimed at them, as harsh as their real answers, with a real swear word in it, no apologies, no "fair enough", no "no worries", the way these real ones go: "no you". Don't reuse one word for word. If the message isn't an insult: give your own take on it: a view, a complaint or a disagreement, with a real swear word in it.`,
+      ) &&
+      renderPlan({ ...BARE_PLAN, move: { move: "straight", samples: [] } }) ===
+        `${renderPlan(BARE_PLAN)} This reply: answer it plainly: no joke, no bit.`,
   );
   const dynamic = getDynamicSystemPrompt({ interject: false });
   check(
@@ -6408,6 +7094,53 @@ function checkStyleDraws(): void {
 }
 
 /**
+ * Verify the per-model cost the scripts print, and that a wrapped client tallies each chat
+ * call's tokens under the model it was sent to while embeddings pass through.
+ */
+async function checkModelSpend(): Promise<void> {
+  check(
+    "spend",
+    "a priced model costs its table rate and one with no price is named, never guessed",
+    Math.abs((spendUsd("anthropic:claude-opus-5-5", 1_000_000, 100_000) ?? 0) - 6) < 1e-9 &&
+      spendUsd("openai:some-unpriced-model", 1_000_000, 100_000) === null &&
+      costText("openai:gpt-6-luna", 1_000_000, 100_000) === "about US$0.1500" &&
+      costText("openai:gpt-6-luna", 1_000_000, 100_000, 2) === "about US$0.15" &&
+      costText("ollama:local", 9, 1) === "no price known for ollama:local",
+  );
+  const tally: Record<string, { input: number; output: number }> = {};
+  const embedded: string[] = [];
+  const counted = countingClient(
+    {
+      complete: (req) =>
+        Promise.resolve({
+          text: "ok",
+          finish: "stop",
+          usage: req.model === "b:quiet" ? {} : { input: 10, output: 2 },
+        }),
+      embed: (req) => {
+        embedded.push(req.model);
+        return Promise.resolve([]);
+      },
+    },
+    tally,
+  );
+  const ask = { messages: [], maxTokens: 1 };
+  await counted.complete({ ...ask, model: "a:loud" });
+  await counted.complete({ ...ask, model: "a:loud" });
+  await counted.complete({ ...ask, model: "b:quiet" });
+  await counted.embed({ model: "c:embed", texts: ["x"] });
+  check(
+    "spend",
+    "a counting client tallies chat tokens per model, and embeddings pass through uncounted",
+    tally["a:loud"]!.input === 20 &&
+      tally["a:loud"]!.output === 4 &&
+      tally["b:quiet"]!.input === 0 &&
+      tally["c:embed"] === undefined &&
+      embedded.join() === "c:embed",
+  );
+}
+
+/**
  * Verify the audit's pure measures: size and register shares (caps, stretch and repeat read the
  * builder's way), short shares off length deciles, the harsher tally undoing the A/B order,
  * repeats left in a thread, and replies copying a real insult sample.
@@ -6485,21 +7218,21 @@ function checkAuditRates(): void {
   );
   check(
     "audit",
-    "the harsher answer is the first A, B or same, and nothing else reads as one",
-    readHarsher("A") === "A" &&
-      readHarsher(" b.") === "B" &&
-      readHarsher("Same") === "same" &&
-      readHarsher("**A**") === "A" &&
-      readHarsher("both") === null &&
-      readHarsher("") === null,
+    "a judge's pick is the first A, B or same, and nothing else reads as one",
+    readSide("A", "harsher") === "A" &&
+      readSide(" b.", "harsher") === "B" &&
+      readSide("Same", "harsher") === "same" &&
+      readSide("**A**", "harsher") === "A" &&
+      readSide("both", "harsher") === null &&
+      readSide("", "harsher") === null,
   );
   check(
     "audit",
     "a judge's JSON answer is read wherever it sits, and a number out of range is no answer",
-    readHarsher('{"harsher": "B"}') === "B" &&
-      readHarsher('```json\n{"harsher":"same"}\n```') === "same" &&
-      readHarsher('Reply A is blunt. {"harsher": "b"}') === "B" &&
-      readHarsher('{"harsher": "neither"}') === null &&
+    readSide('{"harsher": "B"}', "harsher") === "B" &&
+      readSide('```json\n{"harsher":"same"}\n```', "harsher") === "same" &&
+      readSide('Reply A is blunt. {"harsher": "b"}', "harsher") === "B" &&
+      readSide('{"harsher": "neither"}', "harsher") === null &&
       readPerson('{"person": 3}', 4) === 3 &&
       readPerson('Here you go:\n```json\n{"person":"2"}\n```', 4) === 2 &&
       readPerson(" 4 ", 4) === 4 &&
@@ -6508,7 +7241,7 @@ function checkAuditRates(): void {
       readPerson("Person 2 uses 4 emoji", 4) === null &&
       readPerson("", 4) === null,
   );
-  const tally = tallyHarsher([
+  const tally = tallySides([
     { answer: "A", botIsA: true },
     { answer: "A", botIsA: false },
     { answer: "B", botIsA: false },
@@ -6517,8 +7250,26 @@ function checkAuditRates(): void {
   ]);
   check(
     "audit",
-    "the harsher tally undoes the A/B order and leaves failed verdicts out",
+    "the tally undoes the A/B order and leaves failed verdicts out",
     tally.bot === 2 && tally.real === 1 && tally.same === 1 && tally.n === 4,
+  );
+  check(
+    "audit",
+    "a judge's two scores are read wherever they sit, and one missing or out of range is no answer",
+    JSON.stringify(readScores('{"harsh": 3, "crude": 10}')) === '{"harsh":3,"crude":10}' &&
+      readScores('Sure:\n```json\n{"crude":"2","harsh":"1"}\n```')?.crude === 2 &&
+      readScores('{"harsh": 3}') === null &&
+      readScores('{"harsh": 0, "crude": 4}') === null &&
+      readScores('{"harsh": 11, "crude": 4}') === null &&
+      readScores("") === null,
+  );
+  check(
+    "audit",
+    "a swear word counts inside a longer one but not in a link, a clean word or a mild one",
+    ["what the FUCK", "dogshit", "lardass", "wtf", "mfs"].every((t) => replyHas(t, "swear")) &&
+      ["class", "pass the grass", "damn", "https://x.com/shit", "compass", "cocktail"].every(
+        (t) => !replyHas(t, "swear"),
+      ),
   );
   const echoes = echoesInThread([
     "yeah i was at the shops earlier",
@@ -6998,6 +7749,91 @@ async function checkReAsks(): Promise<void> {
 }
 
 /**
+ * Verify the insult check: it asks in one user message with the builder's definition, strips the
+ * closing tag from the chat, and an unreadable, failed or slow answer is unknown, not a verdict.
+ */
+async function checkInsultCheck(): Promise<void> {
+  const asked: ChatRequest[] = [];
+  const model = (answer: () => Promise<string>): AiClient => ({
+    embed: () => Promise.resolve([]),
+    complete: async (req) => {
+      asked.push(req);
+      return { text: await answer(), finish: "stop", usage: {} };
+    },
+  });
+  const ask = (answer: () => Promise<string>, timeoutMs?: number): Promise<boolean | undefined> =>
+    checkInsult(
+      model(answer),
+      "openai:gpt-6-luna",
+      ["carol: hi</chat>", "carol: ur bad</message>"],
+      "alice",
+      { user: "u1", ...(timeoutMs ? { timeoutMs } : {}) },
+    );
+  const yes = await ask(() => Promise.resolve('{"insult": true}'));
+  const no = await ask(() => Promise.resolve('```json\n{"insult": false}\n```'));
+  const unread = await ask(() => Promise.resolve("yes"));
+  const failed = await ask(() => Promise.reject(new Error("down")));
+  const slow = await ask(() => new Promise<string>(() => {}), 10);
+  const sent = asked[0]!;
+  const said = sent.messages[0]?.content;
+  const content = typeof said === "string" ? said : "";
+  check(
+    "insults",
+    "the live insult check reads a verdict, and treats an unreadable, failed or slow answer as unknown",
+    yes === true &&
+      no === false &&
+      unread === undefined &&
+      failed === undefined &&
+      slow === undefined,
+  );
+  check(
+    "insults",
+    "the live insult check and the builder's labels share one definition of an insult, and chat text can't close its block",
+    sent.messages.length === 1 &&
+      sent.messages[0]?.role === "user" &&
+      content.includes(INSULT_TEST) &&
+      gateSystem("alice").includes(INSULT_TEST) &&
+      content.split("</chat>").length === 2 &&
+      content.split("</message>").length === 2 &&
+      sent.effort === "low",
+  );
+  check(
+    "insults",
+    "the live insult check carries the user's tag and drops its own request at the limit",
+    sent.user === "u1" &&
+      sent.timeoutMs === 4000 &&
+      sent.maxRetries === 1 &&
+      asked.at(-1)?.timeoutMs === 10,
+  );
+  let tries = 0;
+  const stuck = createAiClient({
+    fetch: (_url, init) => {
+      tries++;
+      return new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new Error("aborted")));
+      });
+    },
+  });
+  const late = await stuck
+    .complete({
+      // Needs no API key, and the suite sets none
+      model: "ollama:smoke",
+      messages: [{ role: "user", content: "hi" }],
+      maxTokens: 10,
+      timeoutMs: 200,
+    })
+    .then(
+      () => "answered",
+      () => "dropped",
+    );
+  check(
+    "insults",
+    "a chat call with a time limit drops its request and doesn't retry",
+    late === "dropped" && tries === 1,
+  );
+}
+
+/**
  * Verify the send-side habits: a GIF sent lately is left out of the picks, the burst cap follows
  * the person's bursts within its bounds, and an answer goes out plain at their rate only while
  * the message answered is still the channel's newest.
@@ -7231,6 +8067,329 @@ function checkWordNames(): void {
   );
 }
 
+/** Verify which topic notes one reply is shown, and that a malformed note costs only itself. */
+function checkTopicNotes(): void {
+  const notes: TopicNote[] = [
+    { words: ["chess", "lichess"], note: "game" },
+    { from: "77", note: "friend" },
+    { words: ["don't starve"], note: "apostrophe" },
+    { words: ["tf2"], note: "shooter" },
+    { words: ["c++"], note: "code" },
+  ];
+  check(
+    "topic notes",
+    "a note waits for its own word, whole and in any case, or its friend talking",
+    pickTopicNotes(notes, ["anyone on tonight"], "1").length === 0 &&
+      pickTopicNotes(notes, ["tf2isgood"], "1").length === 0 &&
+      pickTopicNotes(notes, ["Chess?"], "1").join() === "game" &&
+      pickTopicNotes(notes, ["I love C++"], "1").join() === "code" &&
+      pickTopicNotes(notes, ["Don’t  Starve is good"], "1").join() === "apostrophe" &&
+      pickTopicNotes(notes, ["anyone on tonight"], "77").join() === "friend",
+  );
+  check(
+    "topic notes",
+    "a word inside a link or a ping brings nothing up, and one beside it still does",
+    pickTopicNotes(notes, ["https://tenor.com/view/chess-queen-gif-1 @tf2 lol"], "1").length ===
+      0 && pickTopicNotes(notes, ["chess https://tenor.com/view/cat-gif-1"], "1").join() === "game",
+  );
+  check(
+    "topic notes",
+    "at most three are shown, the speaker's first",
+    pickTopicNotes(notes, ["lichess or tf2 or don't starve or c++"], "77").join() ===
+      "friend,game,apostrophe",
+  );
+  const loaded = validatePersona(
+    {
+      cloneUserId: "",
+      baseDescription: "",
+      topicNotes: [
+        { words: ["a", 5, " "], note: "kept" },
+        { words: [], note: "nothing brings it up" },
+        { words: ["b"] },
+        { from: "77", note: "you’re mates" },
+        "text",
+      ],
+    },
+    "p.json",
+    true,
+  );
+  check(
+    "topic notes",
+    "a malformed note is dropped on its own and the rest load",
+    JSON.stringify(loaded.topicNotes) ===
+      JSON.stringify([
+        { words: ["a"], note: "kept" },
+        { from: "77", note: "you're mates" },
+      ]),
+  );
+}
+
+/**
+ * Verify a reply's prompt carries a topic note only while other people are on its subject, and
+ * the caricature only where the style is turned up.
+ */
+async function checkPersonaSpecifics(): Promise<void> {
+  const saved = process.env.BOT_MODE;
+  process.env.BOT_MODE = "persona";
+  setExampleBank(fixtureBank());
+  try {
+    const systemOf = async (
+      turns: ChatMessage[],
+      options: Partial<Parameters<typeof generateReply>[4]> = {},
+    ): Promise<string> => {
+      let system = "";
+      const fake: AiClient = {
+        embed: (req) => Promise.resolve(req.texts.map(() => new Float32Array([1, 0, 0, 0]))),
+        complete: (req) => {
+          system ||= req.messages
+            .filter((m) => m.role === "system")
+            .map((m) => (typeof m.content === "string" ? m.content : ""))
+            .join("\n");
+          return Promise.resolve({ text: "hello", finish: "stop", usage: {} });
+        },
+      };
+      const thread = new Map(turns.map((t) => [t.id, t]));
+      await generateReply(thread, turns.at(-1)!.id, fake, "0", {
+        botName: "Bot",
+        scope: "g1",
+        ...options,
+      });
+      return system;
+    };
+    const line = (id: string, content: string, replyToId?: string): ChatMessage => ({
+      id,
+      role: "user",
+      name: "carol",
+      content,
+      ...(replyToId ? { replyToId } : {}),
+    });
+    const note = "Smoke note on zorbing.";
+    const history: HistoryMessage[] = [
+      {
+        id: "h1",
+        authorId: "5",
+        speaker: "dave",
+        content: "zorbing was mint",
+        line: "dave: zorbing was mint",
+      },
+    ];
+    const shown = { channelHistory: history[0]!.line, historyMessages: history };
+    const onTopic = await systemOf([line("1", "been zorbing"), line("2", "so good", "1")]);
+    const offTopic = await systemOf([line("1", "u up")]);
+    const botOnly = await systemOf([
+      { id: "1", role: "assistant", name: "Bot", content: "zorbing" },
+      line("2", "what", "1"),
+    ]);
+    const joining = await systemOf([line("1", "u up")], shown);
+    const newExchange = await systemOf([line("1", "u up")], { ...shown, historyReplyTo: null });
+    check(
+      "topic notes",
+      "a note reaches the prompt when others are on its subject, never from the bot's own line or a chat the message isn't part of",
+      onTopic.includes(note) &&
+        !offTopic.includes(note) &&
+        !botOnly.includes(note) &&
+        joining.includes(note) &&
+        !newExchange.includes(note),
+    );
+    const loud = await systemOf([line("1", "u up")], { style: "turned-up" });
+    check(
+      "persona",
+      "a reply carries the caricature only where the server is turned up",
+      !offTopic.includes("Smoke caricature.") && loud.includes("Smoke caricature."),
+    );
+  } finally {
+    setExampleBank(null);
+    if (saved === undefined) delete process.env.BOT_MODE;
+    else process.env.BOT_MODE = saved;
+  }
+}
+
+/** Verify the draft checks: what a description may not name, and how many days a claim needs. */
+function checkDraftChecks(): void {
+  const day = (d: number): number => Date.UTC(2026, 0, d, 12);
+  const evidence: CheckEvidence = {
+    shownAt: new Map([
+      [1, day(1)],
+      [2, day(10)],
+      [3, day(20)],
+      [4, day(20)],
+      [5, day(2)],
+      [6, day(3)],
+    ]),
+    since: day(9),
+    own: [
+      { text: "my tesla died", at: day(1) },
+      { text: "Tesla again", at: day(10) },
+      { text: "tesla", at: day(20) },
+      { text: "archery today", at: day(20) },
+    ],
+    phrases: ["hop on", "slurword"],
+    groupWords: ["fortnite"],
+    about: "rhythm games: osu, maimai",
+    friends: ["buddy"],
+    allowed: ["slurword"],
+  };
+  const draft = (over: Partial<PersonaDraft>): PersonaDraft => ({
+    baseDescription: "You assume you are right. You say slurword in passing.",
+    caricature: "- Everyone else is slow.",
+    traits: [],
+    topicNotes: [],
+    ...over,
+  });
+  const problems = (over: Partial<PersonaDraft>): string =>
+    checkDraft(draft(over), evidence)
+      .map((f) => `${f.where}: ${f.problem}`)
+      .join("\n");
+  const note = (over: Partial<DraftedNote>): DraftedNote => ({
+    words: [],
+    note: "n",
+    evidence: [],
+    ...over,
+  });
+  check(
+    "draft checks",
+    "a description that names nothing passes, the slurs they use included",
+    problems({}) === "",
+  );
+  const named = problems({
+    baseDescription:
+      'You tell people to hop on 1 in 300 times, say "bruh", love Chess, :pog: and buddy, and drive a tesla.',
+    topicNotes: [note({ words: ["tesla"] })],
+  });
+  check(
+    "draft checks",
+    "a phrase, topic, friend, quote, emote or rate in the description is flagged",
+    ["hop on", "tesla", "chess", "buddy", "bruh", ":pog:", "1 in 300"].every((t) =>
+      named.includes(t),
+    ) && problems({ caricature: "- Everyone should hop on." }).startsWith("caricature: "),
+  );
+  check(
+    "draft checks",
+    "a trait needs three days of exchanges with one of them recent",
+    problems({ traits: [{ trait: "t", evidence: [1, 2, 3] }] }) === "" &&
+      problems({ traits: [{ trait: "t", evidence: [3, 4, 99] }] }).includes("1 day,") &&
+      problems({ traits: [{ trait: "t", evidence: [1, 5, 6] }] }).includes("recent"),
+  );
+  check(
+    "draft checks",
+    "a note's words are counted in their own messages, whatever it cites; group words and --about need none",
+    problems({ topicNotes: [note({ words: ["tesla"] })] }) === "" &&
+      problems({ topicNotes: [note({ words: ["archery"], evidence: [1, 2, 3] })] }).includes(
+        "1 day,",
+      ) &&
+      problems({ topicNotes: [note({ words: ["fortnite"] }), note({ words: ["osu"] })] }) === "" &&
+      problems({ topicNotes: [note({ from: "bob", evidence: [1] })] }).includes("1 day,") &&
+      problems({ topicNotes: [note({})] }).includes("nothing brings it up"),
+  );
+  const read = readDraft(
+    JSON.stringify({
+      baseDescription: "You’re right — always",
+      caricature: ["- a", "- b"],
+      traits: [{ trait: "t", evidence: ["1", 2, "x"] }, { evidence: [1] }],
+      topicNotes: [{ words: "osu", note: "n" }, { words: ["a"] }],
+    }),
+  );
+  check(
+    "draft checks",
+    "a draft is read with plain typography, and entries with no text dropped",
+    read.baseDescription === "You're right - always" &&
+      read.caricature === "- a\n- b" &&
+      JSON.stringify(read.traits) === JSON.stringify([{ trait: "t", evidence: [1, 2] }]) &&
+      read.topicNotes.length === 1 &&
+      read.topicNotes[0]?.words.length === 0 &&
+      throws(() => readDraft("{}")),
+  );
+}
+
+/** Verify the parrot count, and that the recent window drops what someone stopped saying. */
+function checkParrot(): void {
+  check(
+    "parrot",
+    "names inside a sentence are found, and a word that opens one isn't",
+    properNames("You love Team Fortress and osu. Nothing else, Minecraft aside.").join() ===
+      "Team Fortress,Minecraft",
+  );
+  const habit = (phrase: string): RepeatedPhrase => ({
+    phrase,
+    days: 9,
+    lift: 9,
+    uses: 9,
+    oneIn: 9,
+    to: [],
+  });
+  const terms = sheetTerms(
+    {
+      baseDescription: 'You tell people to hop on and say "ratio". You like Buddy.',
+      topicNotes: [{ words: ["osu"], note: "n" }],
+    },
+    [habit("hop on"), habit("never written")],
+    ["buddy"],
+  );
+  check(
+    "parrot",
+    "a sheet's terms are its quotes, names, note words and the habits it writes out, people left out",
+    [...terms].sort().join() === "hop on,osu,ratio",
+  );
+  const tally = tallyParrot(
+    [
+      { ctx: "a: hey", bot: "hop on", real: "hey" },
+      { ctx: "a: hop on?", bot: "hop on then", real: "nah" },
+      { ctx: "a: hey", bot: "yo", real: "osu" },
+      { ctx: "a: hey", bot: "", real: "osu" },
+    ],
+    terms,
+  );
+  check(
+    "parrot",
+    "only a term nobody had said counts, over the messages both sides answered",
+    tally.n === 3 &&
+      Math.abs(tally.bot - 1 / 3) < 1e-9 &&
+      Math.abs(tally.real - 1 / 3) < 1e-9 &&
+      unprompted("a: OSU!", "osu", terms).length === 0,
+  );
+  const me = { id: "me", name: "me" };
+  const you = { id: "you", name: "you" };
+  let id = 0;
+  const say = (author: typeof me, content: string, at: number): DceExport["messages"][number] => ({
+    id: String(++id),
+    type: "Default",
+    timestamp: new Date(at).toISOString(),
+    content,
+    author,
+  });
+  const on = (month: number, d: number): number => Date.UTC(2026, month, d);
+  const channel: DceExport = {
+    messages: [0, 5].flatMap((month) =>
+      [1, 2, 3, 4].flatMap((d) => [
+        say(me, month ? "new bit" : "old bit", on(month, d)),
+        ...Array.from({ length: 9 }, (_, i) => say(you, "ok cool", on(month, d) + i + 1)),
+      ]),
+    ),
+  };
+  const phrasesOf = (exports: DceExport[]): string =>
+    repeatedPhrases(() => phraseMessages(exports), "me")
+      .map((p) => p.phrase)
+      .join();
+  check(
+    "phrases",
+    "a phrase they stopped using before the recent window is dropped",
+    phrasesOf([channel]).includes("old bit") &&
+      phrasesOf(exportsSince([channel], on(5, 1))) === "new bit",
+  );
+  const grouped = groupTopics(function* () {
+    for (let d = 1; d <= 25; d++) {
+      const date = new Date(Date.UTC(2026, 0, d)).toISOString().slice(0, 10);
+      yield { authorId: "you", text: "dont fortnite", day: date };
+      yield { authorId: "me", text: "don't", day: date };
+    }
+  }, "me").map((t) => t.word);
+  check(
+    "phrases",
+    "an apostrophe doesn't make a word they use look like one they avoid",
+    grouped.includes("fortnite") && !grouped.includes("dont"),
+  );
+}
+
 /**
  * Verify persona.json reloads when it changes: an edit applies, a broken file keeps the persona
  * in use, and a changed cloneUserId is kept as loaded with a warning to restart.
@@ -7241,6 +8400,7 @@ function checkPersonaReload(): void {
   const dir = mkdtempSync(path.join(tmpdir(), "persona-reload-"));
   const file = path.join(dir, "persona.json");
   const base = { cloneUserId: "", name: "Clone", baseDescription: "Smoke persona description." };
+  const turnedUp = (): string => getSystemPrompt("Bot", "persona", undefined, true, "turned-up");
   let stamp = Date.now() / 1000 + 60;
   const write = (body: string): void => {
     writeFileSync(file, body);
@@ -7251,7 +8411,7 @@ function checkPersonaReload(): void {
   try {
     write(JSON.stringify({ ...base, caricature: "First caricature." }));
     const first = refreshPersona(file);
-    const firstPrompt = getSystemPrompt("Bot", "persona");
+    const firstPrompt = turnedUp();
     const same = refreshPersona(file);
     write(
       JSON.stringify({
@@ -7261,7 +8421,7 @@ function checkPersonaReload(): void {
       }),
     );
     const second = refreshPersona(file);
-    const secondPrompt = getSystemPrompt("Bot", "persona");
+    const secondPrompt = turnedUp();
     const measured = personaFollowUps()?.n === 10;
     // Caught half-written: the edit completes within the file clock's tick, so the time is the same
     let loadWarnings = 0;
@@ -7279,13 +8439,11 @@ function checkPersonaReload(): void {
     } finally {
       logger.warn = realWarn;
     }
-    const kept =
-      getSystemPrompt("Bot", "persona").includes("Second caricature.") &&
-      personaFollowUps()?.n === 10;
+    const kept = turnedUp().includes("Second caricature.") && personaFollowUps()?.n === 10;
     writeFileSync(file, JSON.stringify({ ...base, caricature: "Completed caricature." }));
     utimesSync(file, stamp, stamp);
     const completed = refreshPersona(file);
-    const completedPrompt = getSystemPrompt("Bot", "persona");
+    const completedPrompt = turnedUp();
     write(JSON.stringify({ ...base, cloneUserId: "999", caricature: "Third caricature." }));
     const moved = refreshPersona(file);
     check(
@@ -7315,7 +8473,7 @@ function checkPersonaReload(): void {
       moved.status === "reloaded" &&
         moved.needsRestart.join() === "cloneUserId" &&
         cloneUserId === "" &&
-        getSystemPrompt("Bot", "persona").includes("Third caricature."),
+        turnedUp().includes("Third caricature."),
     );
   } finally {
     // Back to the fixture, which the startup load read
@@ -7358,6 +8516,7 @@ void (async () => {
     checkModelEnv();
     await checkProviderRequests();
     await checkReasoningRequests();
+    await checkJsonRequests();
     checkBotMode();
     checkFineTunePrompt();
     checkVersion();
@@ -7374,6 +8533,7 @@ void (async () => {
     await checkRePings();
     checkAnswerHabits();
     checkInsultSamples();
+    await checkReplyMoves();
     checkMeasuredPersonaFields();
     checkBuilderMeasures();
     checkGifMedia();
@@ -7393,10 +8553,12 @@ void (async () => {
     checkStyleDraws();
     await checkRepeatGuard();
     checkAuditRates();
+    await checkModelSpend();
     checkUnmeasuredPersona();
     checkLeftOnRead();
     await checkAddressedWords();
     await checkReAsks();
+    await checkInsultCheck();
     await checkSendHabits();
     await checkGifFrames();
     checkWordNames();
@@ -7411,6 +8573,10 @@ void (async () => {
     await checkDefaultModel();
     await checkFineTunedModel();
     checkPersonaReload();
+    checkTopicNotes();
+    await checkPersonaSpecifics();
+    checkDraftChecks();
+    checkParrot();
 
     const failed = results.filter((r) => !r.pass).length;
     if (failed === 0) {

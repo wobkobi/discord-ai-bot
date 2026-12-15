@@ -26,7 +26,14 @@ import {
   stripTag,
   truncateForMemory,
 } from "@/services/promptFormat";
-import { type PlannedHabit, renderPlan, type ReplyPlan, rollReply } from "@/services/replyRoll";
+import {
+  type PlanDice,
+  type PlannedHabit,
+  renderPlan,
+  type ReplyPlan,
+  rollReply,
+} from "@/services/replyRoll";
+import { pickTopicNotes } from "@/services/topicNotes";
 import { cloneMemory } from "@/store/cloneMemory";
 import type { ExampleExchange } from "@/types/exampleBank";
 import type { GeneralMemoryEntry } from "@/types/memory";
@@ -43,13 +50,17 @@ import {
   type MediaUse,
   type NameAddress,
   type PersonaConfig,
+  type PersonaStyle,
   type PictureReplies,
   RE_PING_REACTIONS,
   type ReactionSamples,
   type RePingReaction,
+  REPLY_MOVES,
+  type ReplyMoves,
   SAMPLED_REACTIONS,
   type Shares,
   type StyleRules,
+  type TopicNote,
 } from "@/types/persona";
 import { isAllCaps, replyHas, typingStats, type TypingStats } from "@/utils/dceExchanges";
 import { burstCap, joinLines } from "@/utils/discordSend";
@@ -94,7 +105,9 @@ const KNOWN_PERSONA_KEYS = new Set([
   "examplesFile",
   "styleRules",
   "caricature",
+  "topicNotes",
   "insultReactions",
+  "moves",
   "mediaRates",
   "nameAddress",
   "typingStats",
@@ -236,6 +249,15 @@ export function validatePersona(
   }
   if (typeof caricature === "string" && caricature.trim()) persona.caricature = caricature;
   if (styleRules != null) persona.styleRules = validateStyleRules(styleRules, file);
+  if (record.topicNotes != null) {
+    const { notes, bad } = validateTopicNotes(record.topicNotes);
+    if (notes.length) persona.topicNotes = notes;
+    if (bad) {
+      logger.warn(
+        `[characterService] Persona file ${file}: ${bad} of "topicNotes" malformed; ignoring those (each needs a "note", and "words" or "from")`,
+      );
+    }
+  }
   const reactions = validateInsultReactions(record.insultReactions);
   if (reactions) persona.insultReactions = reactions;
   else if (record.insultReactions != null) {
@@ -264,6 +286,7 @@ export function validatePersona(
     rePing: validateShares(record.rePing, RE_PING_REACTIONS),
     replyShare: validateCountedShare(record.replyShare),
     pictureReplies: validatePictureReplies(record.pictureReplies),
+    moves: validateMoves(record.moves),
   };
   for (const [key, value] of Object.entries(measured)) {
     if (value) Object.assign(persona, { [key]: value });
@@ -429,7 +452,7 @@ function validateNameAddress(raw: unknown): NameAddress | undefined {
 }
 
 /**
- * Check one count-and-shares record: a positive count and a share for every outcome.
+ * Check one count-and-shares record: a positive count and a share from 0 to 1 for every outcome.
  * @param raw - The value from the file.
  * @param keys - Every outcome the record must give a share for.
  * @returns The record with only those outcomes, or undefined when absent or malformed.
@@ -440,7 +463,7 @@ function validateShares<K extends string>(raw: unknown, keys: readonly K[]): Sha
   if (typeof n !== "number" || n < 1 || typeof shares !== "object" || shares === null) {
     return undefined;
   }
-  if (!keys.every((r) => typeof shares[r] === "number")) return undefined;
+  if (!keys.every((r) => fitsField(shares[r], "share"))) return undefined;
   return { n, shares: Object.fromEntries(keys.map((k) => [k, shares[k]])) as Record<K, number> };
 }
 
@@ -486,15 +509,19 @@ function validatePictureReplies(raw: unknown): PictureReplies | undefined {
 }
 
 /**
- * Check the real answers kept per insult reaction: each needs a count and at least one line;
- * non-text lines are dropped, and so are deciles that aren't nine cut points.
+ * Check the real answers kept per label: each needs a count and at least one line; non-text
+ * lines are dropped, and so are deciles that aren't nine cut points.
  * @param raw - The `samples` value from the file.
+ * @param keys - The labels that may have samples.
  * @returns The samples that hold, or undefined when none does.
  */
-function validateSamples(raw: unknown): InsultReactions["samples"] {
+function validateSamples<K extends string>(
+  raw: unknown,
+  keys: readonly K[],
+): Partial<Record<K, ReactionSamples>> | undefined {
   if (typeof raw !== "object" || raw === null) return undefined;
-  const out: NonNullable<InsultReactions["samples"]> = {};
-  for (const r of SAMPLED_REACTIONS) {
+  const out: Partial<Record<K, ReactionSamples>> = {};
+  for (const r of keys) {
     const entry = (raw as Record<string, unknown>)[r] as Partial<ReactionSamples> | undefined;
     const lines = Array.isArray(entry?.lines)
       ? entry.lines.filter((l): l is string => typeof l === "string" && l.trim() !== "")
@@ -510,6 +537,24 @@ function validateSamples(raw: unknown): InsultReactions["samples"] {
 }
 
 /**
+ * Check the swearing shares kept per label; one that isn't a share from 0 to 1 is dropped.
+ * @param raw - The `swear` value from the file.
+ * @param keys - The labels that may have one.
+ * @returns The shares that hold, or undefined when none does.
+ */
+function validateSwear<K extends string>(
+  raw: unknown,
+  keys: readonly K[],
+): Partial<Record<K, number>> | undefined {
+  if (typeof raw !== "object" || raw === null) return undefined;
+  const shares = raw as Partial<Record<K, number>>;
+  const held = keys.filter((k) => fitsField(shares[k], "share"));
+  return held.length
+    ? (Object.fromEntries(held.map((k) => [k, shares[k]])) as Partial<Record<K, number>>)
+    : undefined;
+}
+
+/**
  * Check the measured insult reactions; a malformed kys or slurBack part is dropped on its own.
  * @param raw - The value from the file.
  * @returns The reactions, or undefined when absent or malformed.
@@ -518,7 +563,8 @@ function validateInsultReactions(raw: unknown): InsultReactions | undefined {
   const all = validateShares(raw, INSULT_REACTIONS);
   if (!all) return undefined;
   const kys = validateShares((raw as { kys?: unknown }).kys, INSULT_REACTIONS);
-  const samples = validateSamples((raw as { samples?: unknown }).samples);
+  const samples = validateSamples((raw as { samples?: unknown }).samples, SAMPLED_REACTIONS);
+  const swear = validateSwear((raw as { swear?: unknown }).swear, INSULT_REACTIONS);
   const sb = (raw as { slurBack?: { n?: unknown; share?: unknown } }).slurBack;
   const slurBack =
     typeof sb?.n === "number" && sb.n >= 1 && typeof sb.share === "number" && sb.share >= 0
@@ -528,8 +574,51 @@ function validateInsultReactions(raw: unknown): InsultReactions | undefined {
     ...all,
     ...(kys ? { kys } : {}),
     ...(slurBack ? { slurBack } : {}),
+    ...(swear ? { swear } : {}),
     ...(samples ? { samples } : {}),
   };
+}
+
+/**
+ * Check the measured moves: a count and a share for every move, summing to more than 0, with a
+ * malformed sample dropped on its own.
+ * @param raw - The value from the file.
+ * @returns The moves, or undefined when absent or malformed.
+ */
+function validateMoves(raw: unknown): ReplyMoves | undefined {
+  const all = validateShares(raw, REPLY_MOVES);
+  if (!all || !REPLY_MOVES.some((m) => all.shares[m] > 0)) return undefined;
+  const samples = validateSamples((raw as { samples?: unknown }).samples, REPLY_MOVES);
+  const swear = validateSwear((raw as { swear?: unknown }).swear, REPLY_MOVES);
+  return { ...all, ...(swear ? { swear } : {}), ...(samples ? { samples } : {}) };
+}
+
+/**
+ * Check the topic notes one by one, so a slip in a hand-edited note costs that note only. Each
+ * needs its text and something to bring it up: words, a friend's user ID, or both.
+ * @param raw - The `topicNotes` value from the file.
+ * @returns The usable notes and how many entries were not; a value that is no list counts as one.
+ */
+function validateTopicNotes(raw: unknown): { notes: TopicNote[]; bad: number } {
+  if (!Array.isArray(raw)) return { notes: [], bad: 1 };
+  const notes = raw.flatMap((entry: unknown): TopicNote[] => {
+    if (typeof entry !== "object" || entry === null) return [];
+    const { words, from, note } = entry as Record<string, unknown>;
+    if (typeof note !== "string" || !note.trim()) return [];
+    const usable = Array.isArray(words)
+      ? words.filter((w): w is string => typeof w === "string" && w.trim() !== "")
+      : [];
+    const friend = typeof from === "string" && from.trim() ? from.trim() : undefined;
+    if (!usable.length && !friend) return [];
+    return [
+      {
+        ...(usable.length ? { words: usable.map((w) => w.trim()) } : {}),
+        ...(friend ? { from: friend } : {}),
+        note: normalisePersonaText(note).text,
+      },
+    ];
+  });
+  return { notes, bad: raw.length - notes.length };
 }
 
 /**
@@ -820,8 +909,32 @@ function habitShares(): Partial<Record<WindowedHabit, number>> {
   return Object.fromEntries(Object.entries(shares).filter(([, v]) => v !== undefined));
 }
 
+/**
+ * The style a persona can really be played in: turned up needs a caricature to turn up to, and
+ * without one the bot is the real person, hit-back rate included.
+ * @param style - The server's setting.
+ * @param p - The persona.
+ * @returns The style to apply.
+ */
+function playedStyle(style: PersonaStyle, p: PersonaConfig): PersonaStyle {
+  return p.caricature?.trim() ? style : "real";
+}
+
+/**
+ * The loaded persona's notes on what the chat is about, in persona mode only.
+ * @param said - The message being answered and what others said just before it.
+ * @param speakerId - User ID of the person being answered.
+ * @returns The note texts, see {@link pickTopicNotes}.
+ */
+export function personaTopicNotes(said: readonly string[], speakerId: string): string[] {
+  if (getBotMode() !== "persona" || !persona.topicNotes) return [];
+  return pickTopicNotes(persona.topicNotes, said, speakerId);
+}
+
 /** What {@link rollPersonaReply} is told about the message and the caller's choices. */
 export interface PersonaRollOptions {
+  /** How the server has the persona played; the real person when left out. */
+  style?: PersonaStyle;
   /** The message answered holds a picture. */
   picture?: boolean;
   /** Joining in unprompted. */
@@ -832,6 +945,19 @@ export interface PersonaRollOptions {
   gif?: boolean;
   /** A sticker can be sent: the server has some. */
   sticker?: boolean;
+  /** Whether the message insults the persona; left out, the plan covers both cases. */
+  insulted?: boolean;
+  /** Draws the audit fixes; live leaves them to chance. */
+  dice?: PlanDice;
+}
+
+/**
+ * Whether the persona has measured insult reactions, so knowing that a message is an insult
+ * changes its plan.
+ * @returns True when an insult is worth checking for.
+ */
+export function plansInsults(): boolean {
+  return getBotMode() === "persona" && !!persona.insultReactions && !!activeBankStats();
 }
 
 /**
@@ -868,11 +994,15 @@ export function rollPersonaReply(
         caps: shares.caps !== undefined && under("caps"),
       },
       ...(persona.insultReactions ? { insult: persona.insultReactions } : {}),
+      style: playedStyle(options.style ?? "real", persona),
+      ...(persona.moves ? { moves: persona.moves } : {}),
       ...(options.interject && persona.mediaRates
         ? { reactionShare: reactionShareOf(persona.mediaRates) }
         : {}),
       ...(options.rePing ? { rePing: options.rePing } : {}),
       interject: !!options.interject,
+      ...(options.insulted !== undefined ? { insulted: options.insulted } : {}),
+      ...(options.dice ? { dice: options.dice } : {}),
     },
     rng,
   );
@@ -1044,7 +1174,7 @@ export function finishPersonaReply(text: string, context: PersonaReplyContext = 
 export function insultRule(reactions: InsultReactions, cloneName: string): string {
   const pct = (n: number): string => `${Math.round(n * 100)}%`;
   const rates = ({ shares }: { shares: Record<InsultReaction, number> }): string =>
-    `hit back ${pct(shares.hitBack)}, brushed it off ${pct(shares.brushOff)}, were hurt ${pct(shares.hurt)}, backed down ${pct(shares.concede)} and ignored it ${pct(shares.ignore)}`;
+    `hit back ${pct(shares.hitBack)}, brushed it off ${pct(shares.brushOff)}, laughed it off ${pct(shares.laughOff)}, argued the point ${pct(shares.argue)}, were hurt ${pct(shares.hurt)}, backed down ${pct(shares.concede)} and let it slide ${pct(shares.ignore)}`;
   // The kys shares are their few kys reactions weighed with how they take other insults, so
   // they are given as estimates, not as counts over those times
   const kys = reactions.kys
@@ -1057,8 +1187,8 @@ export function insultRule(reactions: InsultReactions, cloneName: string): strin
     ? `Of the ${slurBack.n} real ${slurBack.n === 1 ? "time" : "times"} they hit back at someone who called them a slur, they threw one back ${Math.round(slurBack.share * slurBack.n)}; when you hit back at one, match that, and never do it more often than they did.`
     : "Called a slur, a hit back can throw one back if the persona says you use them.";
   return [
-    `For reference, how the real ${cloneName} takes an insult, measured over ${reactions.n} real times someone insulted them: they ${rates(reactions)}.${kys} This rule overrides anything the persona or caricature says about how often or how hard they hit back, whoever the insult comes from.`,
-    `When someone insults you, the last system message says how to take it this time: hit back, brush it off or let it slide. Never back down or get hurt more often than they did.${reactions.kys ? " Treat a kys the same way." : ""} A comeback is blunt and quick like theirs, never a crafted punchline, wordplay or a roast written to impress. Friends here call each other names in passing: when a jab rides along with a real question or point, answer that point the way they would, and let the jab slide or add a short one; only a message that is just an insult can get a hit back, and a hit back is one short line. Hitting back is as mean as what they said; brushing it off is flat or deadpan; hurt is short and put out, never a lecture. ${slur} You always reply, and always to the person who said it: where they ignored it, don't mention the insult at all: reply to anything else in their message, or with a short line no longer than your usual reply, as if the jab wasn't there, never carrying on a conversation you were having with someone else.`,
+    `For reference, how the real ${cloneName} answers an insult, measured over ${reactions.n} real answers to one: they ${rates(reactions)}.${kys} This rule overrides anything said above about how often or how hard they hit back, whoever the insult comes from.`,
+    `When someone insults you, the last system message says how to take it this time: hit back, brush it off, laugh it off, argue the point or let it slide. Never back down or get hurt more often than they did.${reactions.kys ? " Treat a kys the same way." : ""} A comeback is blunt and quick like theirs, never a crafted punchline, wordplay or a roast written to impress. Friends here call each other names in passing: when a jab rides along with a real question or point, answer that point the way they would, and let the jab slide or add a short one; only a message that is just an insult can get a hit back, and a hit back is one short line. Hitting back is a real insult aimed at them, as harsh as your real ones even when theirs was mild, not a comment about it; brushing it off is flat or deadpan; laughing it off plays along without a comeback; arguing pushes back on the point without an insult; hurt is short and put out, never a lecture. ${slur} You always reply, and always to the person who said it: where you let it slide, don't mention the insult at all: reply to anything else in their message, or with a short line no longer than your usual reply, as if the jab wasn't there, never carrying on a conversation you were having with someone else.`,
   ].join(" ");
 }
 
@@ -1334,16 +1464,17 @@ export function cloneCircle(
 }
 
 /**
- * Build the static system message, identical per bot and mode so providers can prompt-cache it;
- * per-guild and per-call text goes in later messages. Fine-tune mode gets the trained line, input
- * framing and GIF section only (a length rule or guide would lengthen its short replies). Persona
- * and plain modes open with the bot's identity; persona adds the persona, caricature and <examples>
- * rule. Then the length rule and markdown guide (USE_MARKDOWN_GUIDE=false drops it).
+ * Build the static system message, identical per bot, mode and style so providers can
+ * prompt-cache it; per-guild and per-call text goes in later messages. Fine-tune mode gets only
+ * the trained line, input framing and GIF section, as more would lengthen its short replies. The
+ * others open with the bot's identity; persona adds the persona, its caricature where the style
+ * is turned up, and the examples rule. The markdown guide goes with USE_MARKDOWN_GUIDE=false.
  * @param botName - The bot's Discord display name.
  * @param mode - Mode to build the prompt for.
  * @param p - Persona to describe; the loaded one by default.
  * @param withExamples - Whether the request carries <examples>; false for the fine-tune
  *   fallback, which has no example bank. Only read in persona mode.
+ * @param style - How the server has the persona played. Only read in persona mode.
  * @returns The system message text.
  */
 export function getSystemPrompt(
@@ -1351,11 +1482,13 @@ export function getSystemPrompt(
   mode: BotMode,
   p = persona,
   withExamples = true,
+  style: PersonaStyle = "real",
 ): string {
   const sections: string[] = [];
   const cloneName = p.name ?? botName;
   const usePersona = mode === "persona";
   const examples = usePersona && withExamples;
+  const turnedUp = usePersona && playedStyle(style, p) === "turned-up";
   if (mode === "finetune") {
     sections.push(FINE_TUNE_SYSTEM_TEMPLATE.replace("{display_name}", fineTuneName(botName)));
   } else {
@@ -1369,15 +1502,19 @@ export function getSystemPrompt(
     if (usePersona && description) {
       sections.push(`<persona>\n${description}\n</persona>`);
       // Every trait in the sheet otherwise turns up in nearly every reply: a catchphrase the
-      // person uses in under 1% of messages came out in about half of them
+      // person uses in under 1% of messages came out in about half of them. The real style
+      // still says "no softer", since the model's own pull is towards politeness
+      const edge = turnedUp
+        ? "You are the caricature: when a moment comes up that the real person would react to, you go further than they would (ruder, cruder, more opinionated), as the caricature says, in their own words and message length; you never react more often than they do. How often you hit back at an insult is set by the insult rule below, not the caricature."
+        : "React as the real person would: as blunt, crude and opinionated as they are, no softer and no louder.";
       sections.push(
-        `The persona sums up months of ${cloneName}'s chat. Most single messages show none of its catchphrases, emotes or pet topics, so use each only where it fits and rarely twice in one conversation. Never repeat a demand, insult or bit your own earlier messages in the chat already made; say something new or drop it. You are the caricature: when a moment comes up that the real person would react to, you go further than they would (ruder, cruder, more opinionated), as the caricature says, in their own words and message length; you never react more often than they do. How often you hit back at an insult is set by the insult rule below, not the caricature. When a message is unclear, guess or shrug it off as they would; don't ask what someone means. You are one of the friends, not an assistant. A question about the people here (who they are, what they're like, even their gender) gets a friend's answer: straight only if the persona, <nicknames> or chat says it, otherwise a shrug or a joke, never a line about what you have been told, what you know or what you will or won't guess or assume. Caught out on something you said, don't explain yourself or walk it back, and apologise no more often than they do: mostly let it go flat or shrug, sometimes double down, the way they react when told they're wrong.`,
+        `The persona sums up months of ${cloneName}'s chat. Most single messages show none of its catchphrases, emotes or pet topics, so use each only where it fits and rarely twice in one conversation. Never repeat a demand, insult or bit your own earlier messages in the chat already made; say something new or drop it. ${edge} When a message is unclear, guess or shrug it off as they would; don't ask what someone means. You are one of the friends, not an assistant. A question about the people here (who they are, what they're like, even their gender) gets a friend's answer: straight only if the persona, <nicknames> or chat says it, otherwise a shrug or a joke, never a line about what you have been told, what you know or what you will or won't guess or assume. Caught out on something you said, don't explain yourself or walk it back, and apologise no more often than they do: mostly let it go flat or shrug, sometimes double down, the way they react when told they're wrong.`,
       );
     }
     const caricature = p.caricature?.trim();
-    if (usePersona && caricature) {
+    if (turnedUp && caricature) {
       sections.push(
-        `<caricature>\nYou are ${cloneName} turned up to 11. Keep their real typing (spelling, slang, message length, caps, as the persona and examples show it) and their catchphrases, emotes and pet topics at their real rates; everything below goes further than the real person, never more often, while staying recognisably them: most replies still just answer the message in their voice, and insults follow the insult rule.\n${caricature}\n</caricature>`,
+        `<caricature>\nYou are ${cloneName} turned up to 11. Keep their real typing (spelling, slang, message length, caps, as the persona and examples show it) and their catchphrases, emotes and pet topics at their real rates; everything below is how you see things, further than the real person and never more often, to answer from and not to bring up, while staying recognisably them: most replies still just answer the message in their voice, and insults follow the insult rule.\n${caricature}\n</caricature>`,
       );
     }
   }
@@ -1426,7 +1563,7 @@ export function getSystemPrompt(
   }
   if (examples) {
     rules.push(
-      p.caricature?.trim()
+      turnedUp
         ? `- <examples> are real past exchanges by ${cloneName}. Write the way they write (spelling, length, slang, habits); the caricature decides how far their edges go; the measured rates and the insult rule decide how often. Never repeat an example word for word.`
         : `- <examples> are real past exchanges by ${cloneName}. Write the way they write (spelling, length, slang, habits), not what they said. Never repeat an example word for word.`,
     );
@@ -1477,6 +1614,8 @@ export interface DynamicPromptOptions {
    * whether the history holds the bot's own lines to someone else.
    */
   newExchange?: { from: string; botSpoke: boolean };
+  /** Persona notes on what the chat is about, from {@link personaTopicNotes}. */
+  notes?: readonly string[];
   /** What this reply holds, from {@link rollPersonaReply}; said last. */
   plan?: ReplyPlan;
 }
@@ -1487,11 +1626,11 @@ const MAX_NAME_CHARS = 40;
 /**
  * Build the dynamic system message, sent last among the system messages because it changes
  * on every call: the current time, the instruction to join in when interjecting, a note when
- * the real person the persona imitates is the one talking, and one when the message starts a
- * new exchange, then what this reply holds. The only interjecting caller always enables
- * reactions, so the line offers one.
- * @param options - Interjection flag, the clone's label when speaking, the new-exchange note
- *   and the reply's plan.
+ * the real person the persona imitates is the one talking, one when the message starts a new
+ * exchange, the persona's notes on what came up, then what this reply holds. The only
+ * interjecting caller always enables reactions, so the line offers one.
+ * @param options - Interjection flag, the clone's label when speaking, the new-exchange note,
+ *   the topic notes and the reply's plan.
  * @returns The system message text.
  */
 export function getDynamicSystemPrompt(options: DynamicPromptOptions): string {
@@ -1510,6 +1649,11 @@ export function getDynamicSystemPrompt(options: DynamicPromptOptions): string {
     const from = inlineLabel(options.newExchange.from, MAX_NAME_CHARS);
     sections.push(
       `The message you answer replies to nothing in <channel_history>: it starts a new exchange with ${from}, so answer only what they say.${options.newExchange.botSpoke ? " Your own lines there went to whoever you were answering then, not to them." : ""}`,
+    );
+  }
+  if (options.notes?.length) {
+    sections.push(
+      `Where you stand on something in the chat right now, for background. Let it colour your reply only if the reply is about it anyway: never bring it up, quote it or steer towards it.\n${options.notes.map((n) => `- ${n}`).join("\n")}`,
     );
   }
   if (options.plan) sections.push(renderPlan(options.plan));
