@@ -9,7 +9,7 @@ import { GiphyFetch } from "@giphy/js-fetch-api";
 import { Message } from "discord.js";
 
 /** Klipy is the GIF library Discord now uses; its API takes the key as a path segment. */
-const KLIPY_BASE = "https://api.klipy.com/api/v1";
+export const KLIPY_BASE = "https://api.klipy.com/api/v1";
 
 /** Abort a Klipy lookup that hangs rather than stalling the whole reply. */
 const KLIPY_FETCH_TIMEOUT_MS = 5_000;
@@ -27,7 +27,7 @@ interface KlipyRendition {
   url?: string;
   size?: number;
 }
-interface KlipyGifResponse {
+export interface KlipyGifResponse {
   result?: boolean;
   data?: { file?: Partial<Record<(typeof KLIPY_TIERS)[number], { gif?: KlipyRendition }>> };
 }
@@ -37,7 +37,7 @@ interface KlipyGifResponse {
  * @param file - The tiered asset map from a Klipy response.
  * @returns A direct GIF URL, or null when nothing suitable is present.
  */
-function pickKlipyGif(file: NonNullable<KlipyGifResponse["data"]>["file"]): string | null {
+export function pickKlipyGif(file: NonNullable<KlipyGifResponse["data"]>["file"]): string | null {
   if (!file) return null;
   for (const tier of KLIPY_TIERS) {
     const gif = file[tier]?.gif;

@@ -2,25 +2,38 @@
 // Builds a persona from DiscordChatExporter JSON exports: an example bank of the person's real
 // exchanges with embeddings (persona-examples.json), and with --describe a draft persona file
 // (persona.draft.json) whose description, styleRules and caricature the model writes from
-// their messages, for review before it becomes persona.json. --describe-only redrafts
-// the persona file without rebuilding the bank. With BOT_LOCALE set in .env, the description
-// is spelt for that locale.
+// their messages, with measured insult reactions and GIF, sticker, reaction and emote rates
+// (mediaRates) and how often they call someone by name (nameAddress), for review before it
+// becomes persona.json. --describe-only redrafts the persona file without rebuilding the bank.
+// With BOT_LOCALE set in .env, the description is spelt for that locale.
 //
 //   npx tsx scripts/build-persona.ts --export <folder> --user <id|name> --out <folder>
 //     [--describe | --describe-only] [--notes "<caricature notes>"] [--about "<their own notes>"]
 //     [--name <display name>] [--max 3000] [--model <provider:model>]
+//     [--label-model <provider:model>] [--label-cache <file>] [--seed <text>]
 // --notes says what to exaggerate; --about is the person's own word on interests and tastes the
 // export under-shows, folded in at the rate the export shows for each item.
 //
-// Chat calls use --model, else AI_MODEL, as provider:model (see .env.example); embeddings use
-// EMBEDDING_MODEL and EMBEDDING_DIMENSIONS, and the bank records the model and vector length.
+// The draft is written by --model, else AI_MODEL, as provider:model (see .env.example); insults
+// are labelled by --label-model, else a fixed cheap model, and the labels are cached in
+// --label-cache (insult-labels.json in --out) so a redraft reports the same shares. Every random
+// sample is seeded from the user ID, or --seed. Embeddings use EMBEDDING_MODEL and
+// EMBEDDING_DIMENSIONS, and the bank records the model and vector length.
 
 import { botLocale } from "@/config/locale";
 import { type AiClient, createAiClient, modelTraits } from "@/services/ai/client";
 import { checkModelConfig } from "@/services/ai/providers";
+import { loadPeople } from "@/services/peopleService";
 import type { BankSource, ExampleBankFile } from "@/types/exampleBank";
-import { INSULT_REACTIONS, type InsultReaction, type InsultReactions } from "@/types/persona";
 import {
+  INSULT_REACTIONS,
+  type InsultReaction,
+  type InsultReactions,
+  isMediaHabit,
+  type MediaRates,
+} from "@/types/persona";
+import {
+  buildExchanges,
   CHAT_TYPES,
   cleanContent,
   collectExchanges,
@@ -33,7 +46,7 @@ import {
   type TypingStats,
 } from "@/utils/dceExchanges";
 import { getOptional } from "@/utils/env";
-import { edgeStats, SLUR_RE } from "./lib/edgeStats";
+import { edgeStats } from "./lib/edgeStats";
 import {
   DEFAULT_EMBEDDING_DIMENSIONS,
   DEFAULT_EMBEDDING_MODEL,
@@ -41,18 +54,34 @@ import {
   readExports,
 } from "./lib/exportFiles";
 import {
+  DEFAULT_LABEL_MODEL,
+  incidentText,
+  labelInsults,
+  passCountsText,
+  REACTION_WORDS,
+  readLabelCache,
+  writeLabelCache,
+} from "./lib/insultLabels";
+import {
   type InsultIncident,
   insultIncidents,
+  measureReactions,
   type ReactionShares,
-  reactionShares,
+  roundReactions,
+  spreadByShares,
 } from "./lib/insultReactions";
+import { measureMediaRates, mediaRatesText } from "./lib/mediaRates";
+import { measureNameAddress, participantNames } from "./lib/nameStats";
 import {
   countQuotes,
+  type GroupTopic,
+  groupTopics,
   type PhraseMessage,
   pushbackExchanges,
   type RepeatedPhrase,
   repeatedPhrases,
 } from "./lib/phraseStats";
+import { sample, seededRandom } from "./lib/seededRandom";
 
 import { mkdirSync, writeFileSync } from "fs";
 import path from "path";
@@ -74,27 +103,11 @@ const QUOTE_MIN_USES = 3;
 const DESCRIBE_PUSHBACK = 40;
 /** Drafts the description when neither --model nor AI_MODEL is given. */
 const DEFAULT_DRAFT_MODEL = "openai:gpt-6.1-terra";
-/**
- * Labels each insult's reaction: a short judgement, so AI_MODEL (the bot's own chat model) or
- * else OpenAI's cheap model does it.
- */
-const LABEL_MODEL = getOptional("AI_MODEL", "openai:gpt-6-luna");
 /** Per-try timeout for the script's model calls. */
 const SCRIPT_TIMEOUT_MS = 10 * 60 * 1000;
-/** Insults per labelling request. */
-const LABEL_BATCH = 40;
-/** Fewest labelled death wishes before they get rates of their own. */
-const KYS_MIN = 8;
-
-/** Replies an emote must appear in before the draft is told its rate. */
-const EMOTE_MIN_USES = 10;
-
-/** Most custom emotes listed with rates for the draft. */
-const EMOTE_MAX_LISTED = 6;
-
-/** Answered slur insults needed before the slur-back rate is stored. */
-const SLUR_BACK_MIN = 5;
-/** Labelled insults shown when drafting, spread across the reactions. */
+/** Label cache file name inside --out when --label-cache is not given. */
+const LABEL_CACHE_FILE = "insult-labels.json";
+/** Labelled insults shown when drafting, split by the person's reaction shares; a prompt-size cap. */
 const DESCRIBE_INSULTS = 40;
 
 const { values: args } = parseArgs({
@@ -109,6 +122,9 @@ const { values: args } = parseArgs({
     notes: { type: "string" },
     about: { type: "string" },
     model: { type: "string" },
+    "label-model": { type: "string" },
+    "label-cache": { type: "string" },
+    seed: { type: "string" },
   },
 });
 
@@ -154,7 +170,7 @@ function* phraseMessages(exports: readonly DceExport[]): Generator<PhraseMessage
  * when most of its uses went to one or two people, who.
  * @param p - The phrase.
  * @param nameOf - Username by user ID.
- * @returns Such as "ma'am (8 days, 1 in 380 messages; to lisa38 6 of 8)".
+ * @returns Such as "ma'am (8 days, 1 in 380 messages; to kate 6 of 8)".
  */
 function phraseLine(p: RepeatedPhrase, nameOf: ReadonlyMap<string, string>): string {
   const top = p.to.filter((t) => nameOf.has(t.id)).slice(0, 2);
@@ -166,159 +182,32 @@ function phraseLine(p: RepeatedPhrase, nameOf: ReadonlyMap<string, string>): str
   return `${p.phrase} (${p.days} days, 1 in ${p.oneIn} messages${to})`;
 }
 
-/**
- * Pick `count` items at random without replacement.
- * @param items - Pool.
- * @param count - How many.
- * @returns The sample.
- */
-function sample<T>(items: readonly T[], count: number): T[] {
-  const copy = [...items];
-  for (let i = copy.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [copy[i], copy[j]] = [copy[j]!, copy[i]!];
-  }
-  return copy.slice(0, count);
-}
-
 /** What the draft is written from, beyond the sampled exchanges. */
 interface DraftEvidence {
-  /** Measured typing habits, so the description states them exactly. */
-  stats: TypingStats;
-  /** What they really repeat; the only source of quoted catchphrases. */
+  /** Every reply of theirs, before de-duplication, for the slur and mothering shares. */
+  replies: readonly string[];
+  /**
+   * What they really repeat, only the phrases used on enough days to be a habit; the only
+   * source of quoted catchphrases.
+   */
   phrases: readonly RepeatedPhrase[];
+  /** Words the group keeps using that they almost never do, from {@link groupTopics}. */
+  topics: readonly GroupTopic[];
   /** Username by user ID, to say who a phrase goes to. */
   names: ReadonlyMap<string, string>;
 
-  /** Exchanges where someone insulted or challenged them, from {@link pushbackExchanges}. */
+  /** Answered exchanges where someone insulted or challenged them, a sample of {@link pushbackExchanges}. */
   pushback: readonly TimedExchange[];
+  /** How many such exchanges there are in all. */
+  pushbackTotal: number;
+  /** Insults aimed at them that they never answered, which no exchange holds. */
+  unanswered: number;
   /** Measured reactions to insults, including the ones they never answered. */
   reactions?: InsultReactions;
   /** Labelled insults to show, the unanswered ones too. */
   insults: ReadonlyArray<{ incident: InsultIncident; label: InsultReaction }>;
-}
-
-/** How each reaction reads to the models, in labels and in the draft evidence. */
-const REACTION_WORDS: Record<InsultReaction, string> = {
-  hitBack: "hit back (insulted, roasted or threatened them back)",
-  brushOff: "brushed it off (flat, dismissive or deadpan, played along, laughed it off)",
-  hurt: "was hurt (offended, sulky, upset, put out)",
-  concede: "backed down (apologised, agreed they were wrong, gave in)",
-  ignore: "ignored it (said nothing, or carried on with something else)",
-};
-
-/**
- * One insult as the labelling and drafting models read it.
- * @param incident - The insult.
- * @param name - The person's username.
- * @returns The lines, ending with their answer or that they said nothing.
- */
-function incidentText(incident: InsultIncident, name: string): string {
-  const lines = [...incident.context, incident.insult].map((l) => `${l.name}: ${l.text}`);
-  lines.push(
-    incident.answer === undefined
-      ? `(${name} said nothing in the next 5 minutes)`
-      : `${name}: ${incident.answer}`,
-  );
-  return lines.join("\n");
-}
-
-/**
- * Label how the person reacted to each insult. The finder works on words, so a "cunt" aimed
- * at a client or a friendly "shut up" also turns up; the model marks those null.
- * @param ai - Client.
- * @param name - The person's username.
- * @param incidents - The insults found.
- * @returns One label per incident, null where it wasn't really an insult at them.
- */
-async function labelIncidents(
-  ai: AiClient,
-  name: string,
-  incidents: readonly InsultIncident[],
-): Promise<Array<InsultReaction | null>> {
-  const labels: Array<InsultReaction | null> = [];
-  const system = [
-    `Each numbered item is a Discord moment: a few lines of chat, then a line that may insult ${name}, then what ${name} did next.`,
-    `For each, decide whether that line really insults or attacks ${name} (rough banter counts; a swear aimed at someone else or a thing does not). If it does, label ${name}'s reaction:`,
-    ...INSULT_REACTIONS.map((r) => `- ${r}: ${REACTION_WORDS[r]}`),
-    `If it doesn't insult ${name}, the label is null. A death wish ("kys") answered with a flat "yea" or "ok" is brushOff, not concede.`,
-    `Reply with a JSON object: {"labels": [...]}, one label per item, in order.`,
-  ].join("\n");
-  for (let i = 0; i < incidents.length; i += LABEL_BATCH) {
-    const batch = incidents.slice(i, i + LABEL_BATCH);
-    const user = batch.map((inc, j) => `${j + 1}.\n${incidentText(inc, name)}`).join("\n\n");
-    // A batch whose answer is cut off, not JSON or the wrong length is asked once more, then
-    // left unlabelled rather than misaligning the rest
-    let got: unknown[] = [];
-    for (let attempt = 1; attempt <= 2 && got.length !== batch.length; attempt++) {
-      const res = await ai.complete({
-        model: LABEL_MODEL,
-        messages: [
-          { role: "system", content: system },
-          { role: "user", content: user },
-        ],
-        json: true,
-        effort: "low",
-        maxTokens: 4000,
-      });
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(res.text || "null");
-      } catch {
-        parsed = null;
-      }
-      const list = (parsed as { labels?: unknown } | null)?.labels;
-      got = Array.isArray(list) ? list : [];
-      if (got.length !== batch.length) {
-        // A refusal comes back as text with a content-filter finish, so the text says why
-        const said = res.finish === "content-filter" ? `, refused: ${res.text.slice(0, 200)}` : "";
-        console.warn(
-          `Labelling batch ${i / LABEL_BATCH + 1} (attempt ${attempt}): got ${got.length} labels for ${batch.length} items, finish ${res.finish}${said}`,
-        );
-      }
-    }
-    for (let j = 0; j < batch.length; j++) {
-      const label = got.length === batch.length ? got[j] : null;
-      labels.push(
-        INSULT_REACTIONS.includes(label as InsultReaction) ? (label as InsultReaction) : null,
-      );
-    }
-  }
-  return labels;
-}
-
-/**
- * Measured reactions over the labelled insults, with death wishes on their own when there are
- * enough of them.
- * @param incidents - The insults.
- * @param labels - Their labels.
- * @returns The reactions, or undefined when none were labelled.
- */
-function measureReactions(
-  incidents: readonly InsultIncident[],
-  labels: ReadonlyArray<InsultReaction | null>,
-): InsultReactions | undefined {
-  const all = reactionShares(labels);
-  if (!all) return undefined;
-  const kys = reactionShares(labels.filter((_, i) => incidents[i]!.kys));
-  // search, not test: SLUR_RE is global, and test would carry lastIndex between calls
-  const answeredSlurs = incidents.filter(
-    (inc, i) => labels[i] !== null && inc.answer && inc.insult.text.search(SLUR_RE) >= 0,
-  );
-  const slurBack =
-    answeredSlurs.length >= SLUR_BACK_MIN
-      ? {
-          n: answeredSlurs.length,
-          share:
-            answeredSlurs.filter((inc) => inc.answer!.search(SLUR_RE) >= 0).length /
-            answeredSlurs.length,
-        }
-      : undefined;
-  return {
-    ...all,
-    ...(kys && kys.n >= KYS_MIN ? { kys } : {}),
-    ...(slurBack ? { slurBack } : {}),
-  };
+  /** Measured GIF, sticker, reaction and emote habits; its habit emotes' rates go in the draft. */
+  media: MediaRates | null;
 }
 
 /**
@@ -378,6 +267,7 @@ function aboutCounts(about: string, texts: readonly string[]): AboutCount[] {
  * @param about - The person's own notes from --about, with how many of their messages name
  *   each item, if any.
  * @param locale - Canonical tag from BOT_LOCALE, if set; the description is spelt for it.
+ * @param seed - Seeds the sample of exchanges shown.
  * @returns The drafted fields.
  */
 async function draftDescription(
@@ -389,31 +279,29 @@ async function draftDescription(
   notes: string | undefined,
   about: { text: string; counts: AboutCount[]; total: number } | undefined,
   locale: string | undefined,
+  seed: string,
 ): Promise<{ baseDescription: string; caricature?: string }> {
-  const { stats, phrases, names, pushback, reactions, insults } = evidence;
-  const edge = edgeStats(exchanges.map((ex) => ex.reply));
-  // Replies using each custom emote: the drafting model sees only a sample, so its own guess at
-  // a rate runs high, and an emote named without one turns up in nearly every reply
-  const emoteCounts = new Map<string, number>();
-  for (const ex of exchanges) {
-    for (const emote of new Set(ex.reply.match(/:[\w~]{2,32}:/g) ?? []))
-      emoteCounts.set(emote, (emoteCounts.get(emote) ?? 0) + 1);
-  }
-  const emoteRates = [...emoteCounts]
-    .filter(([, n]) => n >= EMOTE_MIN_USES)
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, EMOTE_MAX_LISTED)
-    .map(([emote, n]) => ({ emote, every: Math.round(exchanges.length / n) }));
+  const { replies, phrases, topics, names, pushback, pushbackTotal, unanswered } = evidence;
+  const { reactions, insults, media } = evidence;
+  const edge = edgeStats(replies);
+  // The drafting model sees only a sample, so its own guess at an emote's rate runs high, and
+  // an emote named without one turns up in nearly every reply. The rates are the ones saved in
+  // mediaRates, so the description and the bot's emote line agree; only habits get one
+  const emoteRates = (media?.emotes ?? [])
+    .filter((e) => isMediaHabit(e, media!.activeDays))
+    .map((e) => ({ emote: `:${e.name}:`, every: Math.round(media!.replies / e.uses) }));
   const substantive = exchanges.filter(
     (ex) => ex.context.length && ex.reply.length >= SUBSTANTIVE_REPLY_CHARS,
   );
-  const picked = new Set(sample(substantive, DESCRIBE_SUBSTANTIVE));
-  for (const ex of sample(exchanges, DESCRIBE_RANDOM + DESCRIBE_SUBSTANTIVE)) {
+  const picked = new Set(
+    sample(substantive, DESCRIBE_SUBSTANTIVE, seededRandom(`${seed}:substantive`)),
+  );
+  const random = seededRandom(`${seed}:random`);
+  for (const ex of sample(exchanges, DESCRIBE_RANDOM + DESCRIBE_SUBSTANTIVE, random)) {
     if (picked.size >= DESCRIBE_SUBSTANTIVE + DESCRIBE_RANDOM) break;
     picked.add(ex);
   }
   const shown = [...picked].sort((a, b) => a.at - b.at).map((ex) => exchangeText(ex, name));
-  const pct = (n: number): string => `${Math.round(n * 100)}%`;
 
   const system = [
     `You write the character sheet for a Discord bot that imitates a real person, ${name}, in their friend group's server. The bot already gets hundreds of their real messages as examples, so it can copy their spelling, slang and message length from those. Your job is the part examples alone don't carry: who ${name} is.`,
@@ -421,34 +309,35 @@ async function draftDescription(
     "- Their role in the group: instigator, hype man, contrarian, the one everyone roasts, the mum friend, the chaos goblin, and so on. Their energy and attitude.",
     "- Their sense of humour: what kind of jokes, bits and running gags they do, and how mean, dark, dry or absurd it gets.",
     "- Hot takes, strong opinions, obsessions and pet hates that come up again and again.",
-    "- How they usually treat specific friends, by the usernames in the exchanges: who they roast, back up, flirt with, argue with, or defer to. Name a pairing only when several exchanges show it, and get the direction right (who insults whom); a handful of messages is a moment, not a relationship. A demand or bit they keep making of one friend (to play, to hurry up, to pay up) gets its rough rate (now and then, about 1 in 70 replies); unrated, the bot makes it every time that friend speaks.",
-    "- How they take an insult, a \"shut up\" or being told they're wrong, from the measured reactions and the labelled insults: who they hit back at, when they shrug it off, go quiet or let it hurt. Give the measured shares as the real person's; the caricature turns them up. Say it plainly.",
+    '- How they usually treat specific friends, by the usernames in the exchanges: who they roast, back up, flirt with, argue with, or defer to. Name a pairing only when several exchanges show it, and get the direction right (who insults whom); a handful of messages is a moment, not a relationship. A demand or bit they keep making of one friend (to play, to hurry up, to pay up) gets the situation that sets it off and "now and then"; without both, the bot makes it every time that friend speaks.',
+    '- How they take an insult, a "shut up" or being told they\'re wrong, from the measured reactions and the labelled insults: who they hit back at, when they shrug it off, go quiet or let it hurt. Say it plainly in words, with no shares, percentages or counts: the bot is given the measured shares separately, and a second set of numbers would contradict them.',
     "- What gets them hyped, annoyed or defensive, and how each sounds. If they have a soft side, say exactly when it shows (with whom, in what situation), so it doesn't leak into ordinary replies.",
-    '- Signature phrases and reactions, quoted from the repeated phrases list. The bot shows anything named here in nearly every reply, so give each its rate from the list ("about 1 in 300 messages"), and where the list says who a phrase goes to, say it is only for them.',
-    "- Custom emotes appear as :name: in the exchanges. If one is a habit, name it exactly as :name: with its rate from the measured emote list, and say who it goes to when that is one person; an emote named without a rate turns up in nearly every reply; never quote an emote's name as if it were a word they type.",
-    "- One short paragraph on typing habits only (caps, punctuation, bursts), since the examples show the rest.",
-    'Be specific and vivid, and commit: write what they do, not what they sometimes might do. No hedges like "can also be" or "occasionally" unless it is genuinely rare. Write only what they do, never what they do not do or how they hold back (no "without turning every exchange into a fight", no "not relentlessly crude"): if they are crude, rude, petty or unhinged, say so plainly.',
+    '- Signature phrases and reactions, quoted from the repeated phrases list, which holds only phrases used on enough separate days to be a habit. The bot shows anything named here in nearly every reply, so give each its rate from the list ("about 1 in 300 messages"), and where the list says who a phrase goes to, say it is only for them. Name no other phrase as a catchphrase.',
+    "- Custom emotes appear as :name: in the exchanges. Only those on the measured emote list are habits: name each exactly as :name: with its rate from the list, and say who it goes to when that is one person; an emote named without a rate turns up in nearly every reply; never quote an emote's name as if it were a word they type.",
+    "- What they stay out of. The topic list holds words the rest of the group uses on many days that they almost never do; most are spelling, slang, swearing or names, which the examples already cover, so ignore those. Pick out only the group's games, shows, hobbies and activities, and say once, plainly, that they don't take part (\"You don't play <game> with the group\"). They still reply when one comes up, but as an outsider: they don't know the details or care much, so they shrug it off, ask what it is or change the subject, and never use its terms, joke about it as an insider or bring it up themselves. This is the one place to write what they don't do. Name nothing that isn't clearly an activity or interest, or that the about counts show they name; if none is, leave this out.",
+    'Be specific and plain, and commit: write what they do, not what they sometimes might do. No hedges like "can also be" or "occasionally" unless it is genuinely rare. Apart from what they stay out of and the assistant-reflex rules below, write only what they do, never what they do not do or how they hold back (no "without turning every exchange into a fight", no "not relentlessly crude"): if they are crude, rude, petty or unhinged, say so plainly.',
     `The bot runs on a model whose reflex is a warm, agreeable assistant: it laughs at everything, apologises, concedes, checks on people and tells them to get some rest. Judge from the exchanges and the measured shares how often ${name} does each. Where they rarely or never do one, write it as a plain rule ("You never apologise in an argument", "You rarely laugh in text"). Don't add rules about anything else they don't do, and end with one line saying they never sound like an AI assistant (no polished paragraphs, bullet lists or offers of help).`,
     "If they use slurs, say which and how often from the measured share, plainly, as the real person's floor; a bot never told drifts to none. Never add slurs they don't use.",
     "Only use what the messages show; don't invent facts about their life.",
+    'No invented rates: a rate ("1 in N", a percentage, "most of the time") may appear only when it is in the measurements given here, word for word. Never write about typing habits (caps, punctuation, message length, line breaks): the bot is given those measured.',
     `Describe patterns, not moments. The exchanges are a random sample, so a joke, insult or story that appears once in them happened once: describe the kind of thing they say instead of quoting it, and don't name one-off events. The bot sees those moments itself when a chat comes close to one. Quote only phrases from the repeated phrases list, which counts how many days ${name} used each, word for word as listed.`,
     locale
       ? `Write it in ${new Intl.DisplayNames(["en"], { type: "language" }).of(locale) ?? locale} spelling.`
       : "",
-    `Also write "caricature": 120-250 words, as short "- " lines: ${name} turned up to 11${notes ? ", merged with the user's notes" : ""}. The bot is meant to be a caricature, not a faithful copy. Their edges come more often and go further than the measured person: hitting back at insults, crudeness, meanness, bluntness, hot takes, starting bits, roasting particular friends (name who gets what), and the slurs they already use. Their catchphrases, named interests and topics, and emotes stay at the rates the description gives: no line may make one appear more often. So do message length and how often they ask questions, use emoji or laugh, which the bot is measured on: turn up what they say, never how much they write, and no line may tell them to question, quiz, explain, spell out, keep a debate going or answer with emotes. Write each as a behaviour, never as a sample line: the bot copies any quoted line word for word. No qualifier that pulls a trait back ("without", "but not", "only when"). It sits on top of the description, so do not repeat it; only say what gets turned up and how far.`,
+    `Also write "caricature": 120-250 words, as short "- " lines: ${name} turned up to 11${notes ? ", merged with the user's notes" : ""}. The bot is meant to be a caricature, not a faithful copy. Their edges go further than the measured person, never more often: crudeness, bluntness, hot takes, starting bits, their quirks and opinions, roasting particular friends (name who gets what), and the slurs they already use. No line is about insults, comebacks or how they take a jab, since the bot gets a measured rule for those, and no line turns a plain question or remark into a roast: the bot answers it in their voice. Turn up how far and how blunt, never how clever: an edge stays in their own short, plain words, and a line describes what they say, never how impressive it is (no theatrical, savage or spectacular). Their catchphrases, named interests and topics, and emotes stay at the rates the description gives: no line may make one appear more often, and a topic the description says they stay out of is one they know nothing about and don't care for. So do message length and how often they ask questions, use emoji or laugh, which the bot is measured on: turn up what they say, never how much they write, and no line may tell them to question, quiz, explain, spell out, keep a debate going or answer with emotes. Write each as a behaviour, never as a sample line: the bot copies any quoted line word for word. Every line starts from its trigger, "when X happens, ...", so it only fires in that situation; never write a line that sets a rate, such as one saying "every", "always", "keep going" or "bring X up". No qualifier that pulls a trait back ("without", "but not"). It sits on top of the description, so do not repeat it; only say what gets turned up and how far.`,
     `Reply with a JSON object: {"baseDescription": "...", "caricature": "..."}.`,
   ]
     .filter(Boolean)
     .join("\n");
   const user = [
-    `Measured over ${stats.lines} lines: ${pct(stats.lowercase)} all lowercase, ${pct(stats.trailingPeriod)} end in a full stop, ${pct(stats.dashes)} use a dash, median message ${stats.medianReplyChars} characters. Of their replies, ${shareText(edge.slur)} have a slur${edge.slurForms.length ? ` (${edge.slurForms.join(", ")})` : ""} and ${shareText(edge.mother)} tell someone to sleep, rest or take care.`,
+    `Of their ${replies.length} replies, ${shareText(edge.slur)} have a slur${edge.slurForms.length ? ` (${edge.slurForms.join(", ")})` : ""} and ${shareText(edge.mother)} tell someone to sleep, rest or take care.`,
 
     pushback.length
-      ? `${pushback.length} times someone insulted or challenged ${name}, each ending with ${name}'s reply:\n${pushback.map((ex) => exchangeText(ex, name)).join("\n---\n")}`
-      : `No exchange in the export shows someone insulting or challenging ${name}.`,
+      ? `${name} answered someone who insulted or challenged them ${pushbackTotal} times; ${pushback.length} of those, each ending with ${name}'s reply. These are answered cases only: ${unanswered} more insults aimed at ${name} went unanswered and aren't shown here.\n${pushback.map((ex) => exchangeText(ex, name)).join("\n---\n")}`
+      : `No exchange in the export shows ${name} answering someone who insulted or challenged them; ${unanswered} insults aimed at ${name} went unanswered.`,
     reactions
       ? [
-          `Measured across the whole export, every insult aimed at ${name} while they were in the chat, answered or not, ${sharesText(reactions)}.`,
+          `Measured across the whole export, every insult aimed at ${name} while they were in the chat, answered or not, ${sharesText(reactions)}. These numbers are for you to read, not to repeat.`,
           reactions.kys ? `Death wishes ("kys") alone, ${sharesText(reactions.kys)}.` : "",
           insults.length
             ? `Some of those insults, labelled:\n${insults.map(({ incident, label }) => `[${label}]\n${incidentText(incident, name)}`).join("\n---\n")}`
@@ -461,11 +350,14 @@ async function draftDescription(
     about
       ? `${name} says this about themselves: ${about.text}\nHow many of their ${about.total} messages in this export name each item: ${about.counts.map((c) => `${c.item} ${c.uses}`).join(", ")}. Fold these in as their own interests and tastes, at those rates: something they rarely name here comes up now and then, often lost on this group, never in most replies. Don't turn an item into a catchphrase or a running bit unless the counts show one.`
       : "",
+    topics.length
+      ? `Words the rest of the group uses that ${name} almost never does (days others used it, then ${name}'s own uses), for what they stay out of:\n${topics.map((t) => `${t.word} (${t.otherDays} days, ${t.own})`).join(", ")}`
+      : "",
     phrases.length
-      ? `Phrases ${name} repeats far more than the rest of the group: days used, how rare per message and, where most uses answered one or two people, who:\n${phrases.map((p) => phraseLine(p, names)).join("\n")}`
-      : `No phrase recurs often enough to quote; describe their voice without quotes.`,
+      ? `Phrases ${name} repeats far more than the rest of the group, each used on enough days to be a habit: days used, how rare per message and, where most uses answered one or two people, who:\n${phrases.map((p) => phraseLine(p, names)).join("\n")}`
+      : `No phrase recurs on enough days to quote; describe their voice without quotes.`,
     emoteRates.length
-      ? `Custom emotes in ${name}'s ${exchanges.length} replies, as measured rates: ${emoteRates.map((e) => `${e.emote} about 1 in ${e.every}`).join(", ")}. Any other emote is too rare to name.`
+      ? `Custom emotes that are habits in ${name}'s ${media!.replies} replies, as measured rates: ${emoteRates.map((e) => `${e.emote} about 1 in ${e.every}`).join(", ")}. Any other emote is too rare to name.`
       : `No custom emote is a habit of ${name}'s; name none.`,
     `${shown.length} exchanges, oldest first, each ending with ${name}'s reply (a burst sent together is one reply on several lines):`,
     shown.join("\n---\n"),
@@ -506,24 +398,17 @@ async function draftDescription(
 }
 
 /**
- * Round shares to three places so the draft stays readable.
- * @param r - Measured reactions.
+ * Typing stats as stored in the draft: counts as they are, shares to four places.
+ * @param stats - Measured stats.
  * @returns The same, rounded.
  */
-function roundReactions(r: InsultReactions): InsultReactions {
-  const round = (x: ReactionShares): ReactionShares => ({
-    n: x.n,
-    shares: Object.fromEntries(
-      INSULT_REACTIONS.map((k) => [k, Math.round(x.shares[k] * 1000) / 1000]),
-    ) as Record<InsultReaction, number>,
-  });
-  return {
-    ...round(r),
-    ...(r.kys ? { kys: round(r.kys) } : {}),
-    ...(r.slurBack
-      ? { slurBack: { n: r.slurBack.n, share: Math.round(r.slurBack.share * 1000) / 1000 } }
-      : {}),
-  };
+function roundStats(stats: TypingStats): TypingStats {
+  return Object.fromEntries(
+    Object.entries(stats).map(([k, v]) => [
+      k,
+      Number.isInteger(v) ? v : Math.round(v * 10000) / 10000,
+    ]),
+  ) as unknown as TypingStats;
 }
 
 /**
@@ -588,7 +473,7 @@ async function writeBank(
 void (async () => {
   if (!args.export || !args.user || !args.out) {
     console.error(
-      "Usage: npx tsx scripts/build-persona.ts --export <folder> --user <id|name> --out <folder> [--describe | --describe-only] [--notes <text>] [--about <text>] [--name <name>] [--max 3000] [--model <provider:model>]",
+      "Usage: npx tsx scripts/build-persona.ts --export <folder> --user <id|name> --out <folder> [--describe | --describe-only] [--notes <text>] [--about <text>] [--name <name>] [--max 3000] [--model <provider:model>] [--label-model <provider:model>] [--label-cache <file>] [--seed <text>]",
     );
     process.exit(1);
   }
@@ -599,7 +484,13 @@ void (async () => {
   }
   const locale = botLocale();
 
-  const exports = await readExports(args.export);
+  const describeOnly = args["describe-only"];
+  const describing = args.describe || describeOnly;
+  // Media rates need attachments, stickers and reactions, which only the draft uses
+  const exports = await readExports(
+    args.export,
+    describing ? { keepAttachments: true, keepMedia: true } : {},
+  );
   const target = resolveTarget(exports, args.user);
   const name = args.name ?? target.name;
   const ownMessages = exports
@@ -609,19 +500,25 @@ void (async () => {
   const allExchanges = collectExchanges(exports, target.id, Infinity);
   const exchanges = allExchanges.slice(0, max);
   if (!exchanges.length) throw new Error(`No usable messages from ${name} in the export`);
-  const stats = typingStats(exchanges);
+  // Typing stats, style rules, slur share and name address count every reply, repeats and all:
+  // the bank drops repeated replies, and short ones ("lol", "ok") repeat most, so the bank alone
+  // reads longer and more multi-line than the person really is
+  const everyReply = exports.flatMap((e) => buildExchanges(e, target.id));
+  const stats = typingStats(everyReply);
+  const seed = args.seed ?? target.id;
 
   console.log(`\n${name} (${target.id}): ${ownMessages} messages > ${exchanges.length} exchanges`);
   console.log(
-    `  with context: ${exchanges.filter((e) => e.context.length).length}, median reply ${stats.medianReplyChars} chars`,
+    `  every reply: ${everyReply.length}, with context: ${exchanges.filter((e) => e.context.length).length}, median reply ${stats.medianReplyChars} chars`,
   );
   console.log("\nFive random exchanges, to check the grouping:");
-  for (const ex of sample(exchanges, 5)) console.log(`\n${exchangeText(ex, name)}`);
+  for (const ex of sample(exchanges, 5, seededRandom(`${seed}:preview`))) {
+    console.log(`\n${exchangeText(ex, name)}`);
+  }
   console.log("");
 
-  const describeOnly = args["describe-only"];
-  const describing = args.describe || describeOnly;
   const draftModel = args.model ?? getOptional("AI_MODEL", DEFAULT_DRAFT_MODEL);
+  const labelModel = args["label-model"] ?? DEFAULT_LABEL_MODEL;
   // Fail on a missing key or unknown provider before any paid call
   if (!describeOnly) {
     checkModelConfig(
@@ -631,7 +528,10 @@ void (async () => {
     );
   }
   if (describing) {
-    checkModelConfig(LABEL_MODEL, "AI_MODEL");
+    checkModelConfig(
+      labelModel,
+      args["label-model"] ? "--label-model" : "the insult labelling model",
+    );
     checkModelConfig(draftModel, args.model ? "--model" : "AI_MODEL");
   }
   // Drafting is one long JSON answer that only arrives when it is finished, which can take
@@ -642,12 +542,21 @@ void (async () => {
   if (!describeOnly) await writeBank(ai, name, exchanges, args.out, bankSources(exports));
 
   if (describing) {
-    const phrases = repeatedPhrases(() => phraseMessages(exports), target.id);
+    const ownDays = new Set(
+      exports
+        .flatMap((e) => e.messages.filter((m) => m.author.id === target.id))
+        .map((m) => m.timestamp.slice(0, 10)),
+    ).size;
+    const allPhrases = repeatedPhrases(() => phraseMessages(exports), target.id);
+    // The same day-spread bar as the media habits, so a one-week bit never reads as a catchphrase
+    const phrases = allPhrases.filter((p) => isMediaHabit(p, ownDays));
+    const topics = groupTopics(() => phraseMessages(exports), target.id);
+    console.log(`Group words they avoid: ${topics.map((t) => t.word).join(", ")}`);
     const names = new Map(
       exports.flatMap((e) => e.messages).map((m) => [m.author.id, m.author.name]),
     );
     console.log(
-      `Repeated phrases:\n  ${phrases
+      `Repeated phrases, ${phrases.length} of ${allPhrases.length} habits over ${ownDays} active days:\n  ${phrases
         .slice(0, 20)
         .map((p) => phraseLine(p, names))
         .join("\n  ")}`,
@@ -657,26 +566,83 @@ void (async () => {
     console.log(`Pushback exchanges: ${pushback.length}`);
     // Every insult aimed at them, unanswered ones too, which exchanges never hold
     const incidents = exports.flatMap((e) => insultIncidents(e, target.id));
-    console.log(`Insults aimed at ${name}: ${incidents.length}; labelling with ${LABEL_MODEL}...`);
-    const labels = await labelIncidents(ai, target.name, incidents);
-    const reactions = measureReactions(incidents, labels);
-    if (reactions) console.log(`Reactions ${sharesText(reactions)}`);
-    if (reactions?.kys) console.log(`kys ${sharesText(reactions.kys)}`);
-    if (reactions?.slurBack)
-      console.log(
-        `Slur thrown back: ${Math.round(reactions.slurBack.share * 100)}% of ${reactions.slurBack.n} answered slurs`,
+    const labelCacheFile = args["label-cache"] ?? path.join(args.out, LABEL_CACHE_FILE);
+    const { cache, note } = readLabelCache(labelCacheFile, labelModel);
+    console.log(
+      `Insults aimed at ${name}: ${incidents.length}; labelling with ${labelModel} (${note})...`,
+    );
+    const labelled = await labelInsults(incidents, ai, {
+      name: target.name,
+      model: labelModel,
+      seed: `${seed}:labels`,
+      cache,
+    });
+    writeLabelCache(labelCacheFile, cache);
+    const { counts } = labelled;
+    console.log(`  ${passCountsText("gate", counts.gate)}`);
+    console.log(`  ${passCountsText("reaction", counts.reaction)}`);
+    console.log(
+      `  ${counts.labelled} labelled (${counts.unanswered} unanswered, no call needed), ${counts.notInsult} not an insult, ${counts.gate.cached + counts.reaction.cached} labels from ${labelCacheFile}`,
+    );
+    if (counts.batchesFailed) {
+      throw new Error(
+        `Labelling failed: ${counts.batchesFailed} batch call(s) threw after retries, so the shares would be incomplete. No draft written; the labels so far are cached in ${labelCacheFile}, so a re-run asks only for the rest.`,
       );
-    const labelled = incidents.flatMap((incident, i) => {
+    }
+    const { labels } = labelled;
+    const measured = measureReactions(incidents, labels);
+    const reactions = measured?.reactions;
+    if (reactions) console.log(`Reactions ${sharesText(reactions)}`);
+    if (measured?.kysRaw) {
+      console.log(
+        `kys raw ${sharesText(measured.kysRaw)}${measured.kysPrior ? `; prior (the other insults) ${sharesText(measured.kysPrior)} at weight ${measured.kysWeight!.toFixed(1)}` : "; no other insults to lean on"}`,
+      );
+    }
+    if (reactions?.kys) console.log(`kys ${sharesText(reactions.kys)}`);
+    if (reactions?.slurBack) {
+      console.log(
+        `Slur thrown back: ${Math.round(reactions.slurBack.share * reactions.slurBack.n)} of ${reactions.slurBack.n} times they hit back at a slur`,
+      );
+    }
+    const shown = incidents.flatMap((incident, i) => {
       const label = labels[i];
       return label ? [{ incident, label }] : [];
     });
-    // Spread across reactions so a rare one still shows, then oldest first
+    const unanswered = shown.filter((x) => x.incident.answer === undefined).length;
+    // Split by their real shares, at least one of each reaction they showed, then oldest first
+    const byLabel = (r: InsultReaction): typeof shown => shown.filter((x) => x.label === r);
+    const take = reactions
+      ? spreadByShares(
+          Object.fromEntries(INSULT_REACTIONS.map((r) => [r, byLabel(r).length])) as Record<
+            InsultReaction,
+            number
+          >,
+          reactions.shares,
+          DESCRIBE_INSULTS,
+        )
+      : null;
     const insults = INSULT_REACTIONS.flatMap((r) =>
-      sample(
-        labelled.filter((x) => x.label === r),
-        Math.ceil(DESCRIBE_INSULTS / INSULT_REACTIONS.length),
-      ),
+      take ? sample(byLabel(r), take[r], seededRandom(`${seed}:insults:${r}`)) : [],
     ).sort((a, b) => a.incident.at - b.incident.at);
+    const targetNames = new Set<string>();
+    for (const m of exports.flatMap((e) => e.messages)) {
+      if (m.author.id !== target.id) continue;
+      targetNames.add(m.author.name.toLowerCase());
+      if (m.author.nickname?.trim()) targetNames.add(m.author.nickname.trim().toLowerCase());
+    }
+    const media = measureMediaRates(exports, target.id, targetNames);
+    if (media) console.log(`Media rates:\n  ${mediaRatesText(media).join("\n  ")}`);
+    const listed = new Map([...loadPeople()].map(([id, p]) => [id, p.names]));
+    const nameAddress = measureNameAddress(
+      everyReply,
+      participantNames(exports, target.id, listed),
+      target.name,
+    );
+    if (nameAddress) {
+      console.log(
+        `Call someone by name: ${(nameAddress.share * 100).toFixed(1)}% of ${nameAddress.replies} replies to someone`,
+      );
+    }
     const ownTexts = exports
       .flatMap((e) => e.messages)
       .filter((m) => m.author.id === target.id)
@@ -695,16 +661,23 @@ void (async () => {
       name,
       exchanges,
       {
-        stats,
+        replies: everyReply.map((ex) => ex.reply),
         phrases,
+        topics,
         names,
-        pushback: sample(pushback, DESCRIBE_PUSHBACK).sort((a, b) => a.at - b.at),
+        pushback: sample(pushback, DESCRIBE_PUSHBACK, seededRandom(`${seed}:pushback`)).sort(
+          (a, b) => a.at - b.at,
+        ),
+        pushbackTotal: pushback.length,
+        unanswered,
         reactions,
         insults,
+        media,
       },
       args.notes,
       about,
       locale,
+      seed,
     );
     // Audit: a quote they barely said is a one-off the model treated as a trait
     const rare = countQuotes(
@@ -729,7 +702,17 @@ void (async () => {
       },
       baseDescription: drafted.baseDescription,
       ...(drafted.caricature ? { caricature: drafted.caricature } : {}),
+      typingStats: roundStats(stats),
       ...(reactions ? { insultReactions: roundReactions(reactions) } : {}),
+      ...(media ? { mediaRates: media } : {}),
+      ...(nameAddress
+        ? {
+            nameAddress: {
+              replies: nameAddress.replies,
+              share: Math.round(nameAddress.share * 1000) / 1000,
+            },
+          }
+        : {}),
     };
     const draftFile = path.join(args.out, "persona.draft.json");
     writeFileSync(draftFile, `${JSON.stringify(draft, null, 2)}\n`);
