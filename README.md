@@ -12,7 +12,7 @@ rotating logs.
 
 ```txt
 src/
-├─ commands/         Slash commands (ask, setCooldown, stop, ...)
+├─ commands/         Slash commands (ask, settings, stop, ...)
 ├─ controllers/      Event handlers (messages, interactions)
 ├─ services/         Core logic (prompt builder, LaTeX renderer, persona)
 ├─ store/            In-memory + encrypted persistence (user & clone memory)
@@ -40,13 +40,21 @@ priority). On macOS/Linux use `cp` and forward slashes.
 
 ## ⚙️ Usage
 
-| Command            | Who         | What it does                             |
-| ------------------ | ----------- | ---------------------------------------- |
-| `/ask`             | Anyone      | Ask privately (ephemeral reply)          |
-| `/setbot`          | Owner       | Change the bot's username and/or avatar  |
-| `/setCooldown`     | Owner/Admin | Adjust rate limits per server            |
-| `/setinterjection` | Owner/Admin | Set how often the bot joins in uninvited |
-| `/stop`            | Owner       | Shut the bot down gracefully             |
+| Command     | Who         | What it does                                      |
+| ----------- | ----------- | ------------------------------------------------- |
+| `/ask`      | Anyone      | Ask privately (ephemeral reply)                   |
+| `/setbot`   | Owner       | Change the bot's username and/or avatar           |
+| `/settings` | Owner/Admin | View or change this server's settings (see below) |
+| `/stop`     | Owner       | Shut the bot down gracefully                      |
+
+`/settings` has four subcommands, and each answers with the settings now in force:
+
+| Subcommand                            | What it does                                                            |
+| ------------------------------------- | ----------------------------------------------------------------------- |
+| `/settings view`                      | Show the cooldown and interjection settings, plus version, mode, model  |
+| `/settings cooldown [time] [peruser]` | Seconds between replies (0 = off), per user or shared by the server     |
+| `/settings interjection [rate] [gap]` | 1 in `rate` chance per message (0 = off, else 25+); `gap` minutes apart |
+| `/settings reset [setting]`           | Back to defaults: 2.5s per user, 1 in 100, at most one every 10 min     |
 
 Mention the bot (or wait for an interjection) to get a reply. Maths in `\[ ... \]` comes back as an
 image.

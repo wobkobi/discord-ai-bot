@@ -3,14 +3,17 @@
 // the pure logic that would otherwise need a live bot (maths extraction, the markdown
 // guide sent to the model, private-host blocking, memory trimming and rendering, prompt
 // text helpers, encryption, corrupt-file recovery, emoji resolution, GIF slugs, API failure
-// classification, persona validation, reply-chain building, partial chunked sends).
+// classification, persona validation, reply-chain building, partial chunked sends, the
+// /settings command and the guild settings behind it).
 // Needs no token and makes no network calls. Exits 1 on any failure.
 //
 //   npx tsx scripts/smoke-test.ts
 
 import "./smoke-env";
 
+import { changeLines, describeSettings, data as settingsData } from "@/commands/settings";
 import { modelHasVision, resolveBotMode } from "@/config/botMode";
+import { defaultGuildConfig, guildConfigs, sanitiseGuildConfig } from "@/config/index";
 import { botLocale } from "@/config/locale";
 import {
   type AiClient,
@@ -125,6 +128,7 @@ import {
   slugToQuery,
   stripGifReferences,
 } from "@/utils/gifResolver";
+import { getInterjectionChance, interjectionGapOpen, noteInterjection } from "@/utils/rateControl";
 import { trimMemory } from "@/utils/trimMemory";
 import { giphyIdFromLink } from "@/utils/urlExtractor/extractGifs";
 import { isPrivateHost } from "@/utils/urlExtractor/extractInlineImages";
@@ -135,6 +139,7 @@ import {
   Guild,
   Message,
   MessageType,
+  PermissionFlagsBits,
   SlashCommandBuilder,
 } from "discord.js";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "fs";
@@ -220,6 +225,144 @@ async function checkCommandsLoad(): Promise<void> {
     }
     check("commands", `${file} exports data + execute`, ok);
   }
+}
+
+/**
+ * Verify /settings and the guild settings behind it: the command's shape, how a saved entry
+ * is read (0 as off, a missing gap as the default), the interjection chance and gap, and the
+ * wording the embed shows.
+ */
+function checkSettings(): void {
+  const json = settingsData.toJSON();
+  check(
+    "settings",
+    "/settings has view, cooldown, interjection and reset",
+    (json.options ?? []).map((o) => o.name).join(",") === "view,cooldown,interjection,reset",
+  );
+  check(
+    "settings",
+    "/settings is hidden from non-admins",
+    json.default_member_permissions === PermissionFlagsBits.Administrator.toString(),
+  );
+
+  const older = sanitiseGuildConfig("smoke", {
+    cooldown: { useCooldown: false, cooldownTime: 0, perUserCooldown: false },
+    interjectionRate: 200,
+  });
+  check(
+    "settings",
+    "an entry saved without a gap takes the default gap",
+    older.interjectionRate === 200 && older.interjectionGapMinutes === 10,
+  );
+  const off = sanitiseGuildConfig("smoke", { interjectionRate: 0, interjectionGapMinutes: 0 });
+  check(
+    "settings",
+    "a rate and a gap of 0 are kept, not clamped or defaulted",
+    off.interjectionRate === 0 && off.interjectionGapMinutes === 0,
+  );
+  const bad = sanitiseGuildConfig("smoke", {
+    interjectionRate: -3,
+    interjectionGapMinutes: "soon",
+  });
+  check(
+    "settings",
+    "a negative rate and a bad gap both take the default",
+    bad.interjectionRate === 100 && bad.interjectionGapMinutes === 10,
+  );
+
+  const guildId = "smoke-settings-guild";
+  const channel = "smoke-settings-channel";
+  const start = 1_000_000;
+  try {
+    guildConfigs.set(guildId, { ...defaultGuildConfig(), interjectionRate: 0 });
+    check(
+      "settings",
+      "interjections that are off never roll",
+      getInterjectionChance(guildId) === 0,
+    );
+    guildConfigs.set(guildId, { ...defaultGuildConfig(), interjectionRate: 200 });
+    check(
+      "settings",
+      "a rate of 200 is a 1 in 200 chance",
+      getInterjectionChance(guildId) === 1 / 200,
+    );
+    check(
+      "settings",
+      "a guild with no entry rolls the default 1 in 100",
+      getInterjectionChance("smoke-settings-unsaved") === 1 / 100,
+    );
+
+    check(
+      "settings",
+      "a channel with no interjection yet is open",
+      interjectionGapOpen(guildId, channel, start),
+    );
+    noteInterjection(channel, start);
+    check(
+      "settings",
+      "the gap is closed 9 minutes after an interjection",
+      !interjectionGapOpen(guildId, channel, start + 9 * 60_000),
+    );
+    check(
+      "settings",
+      "the gap is open again at 10 minutes",
+      interjectionGapOpen(guildId, channel, start + 10 * 60_000),
+    );
+    check(
+      "settings",
+      "the gap is per channel",
+      interjectionGapOpen(guildId, `${channel}-other`, start + 1),
+    );
+    guildConfigs.set(guildId, { ...defaultGuildConfig(), interjectionGapMinutes: 0 });
+    check("settings", "a gap of 0 is always open", interjectionGapOpen(guildId, channel, start));
+  } finally {
+    guildConfigs.delete(guildId);
+  }
+
+  const defaults = describeSettings(defaultGuildConfig());
+  check(
+    "settings",
+    "the defaults read as 2.5 seconds per user, 1 in 100, one every 10 minutes",
+    defaults.cooldown === "2.5 seconds, per user" &&
+      defaults.interjections === "1 in 100 per message, at most one every 10 minutes",
+  );
+  const quiet = describeSettings({
+    cooldown: { useCooldown: false, cooldownTime: 0, perUserCooldown: false },
+    interjectionRate: 0,
+    interjectionGapMinutes: 10,
+  });
+  check(
+    "settings",
+    "a disabled cooldown and disabled interjections both read as off",
+    quiet.cooldown === "off" && quiet.interjections === "off",
+  );
+  const custom = describeSettings({
+    cooldown: { useCooldown: true, cooldownTime: 60, perUserCooldown: false },
+    interjectionRate: 200,
+    interjectionGapMinutes: 0,
+  });
+  check(
+    "settings",
+    "a shared cooldown and a rate with no gap are worded without one",
+    custom.cooldown === "1 minute, shared by the server" &&
+      custom.interjections === "1 in 200 per message",
+  );
+  const lines = changeLines(defaultGuildConfig(), {
+    ...defaultGuildConfig(),
+    interjectionRate: 200,
+  });
+  check(
+    "settings",
+    "a change lists only the setting that moved, before > after",
+    lines.length === 1 &&
+      lines[0] ===
+        "**Interjections:** 1 in 100 per message, at most one every 10 minutes > 1 in 200 per message, at most one every 10 minutes",
+  );
+  check(
+    "settings",
+    "an unchanged setting lists nothing",
+    changeLines(defaultGuildConfig(), defaultGuildConfig()).length === 0,
+  );
 }
 
 /**
@@ -3424,6 +3567,7 @@ void (async () => {
   let exitCode = 0;
   try {
     await checkCommandsLoad();
+    checkSettings();
     checkFormulaRegex();
     checkDiscordRestUndici();
     checkMarkdownGuide();

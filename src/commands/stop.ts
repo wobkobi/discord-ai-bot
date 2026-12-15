@@ -1,17 +1,10 @@
 // src/commands/stop.ts
 // Slash command to safely shut down the bot; restricted to the owner only.
 
-import { getRequired } from "@/utils/env";
 import logger from "@/utils/logger";
+import { isOwner, ownerConfigured } from "@/utils/owner";
 import { shutdown, SHUTDOWN_TIMEOUT_MS } from "@/utils/shutdown";
 import { ChatInputCommandInteraction, MessageFlags, SlashCommandBuilder } from "discord.js";
-
-let OWNER_ID = "";
-try {
-  OWNER_ID = getRequired("OWNER_ID");
-} catch (err) {
-  logger.warn("[stop] OWNER_ID not configured; /stop will refuse every caller.", err);
-}
 
 /**
  * Slash command registration data for /stop. Hidden from non-administrators by default;
@@ -30,7 +23,7 @@ export const data = new SlashCommandBuilder()
  * @returns A promise that resolves only when the caller is refused or a shutdown is already under way; otherwise the process exits first.
  */
 export async function execute(interaction: ChatInputCommandInteraction): Promise<void> {
-  if (!OWNER_ID) {
+  if (!ownerConfigured()) {
     await interaction.reply({
       content: "⚠️ Bot owner is not configured.",
       flags: MessageFlags.Ephemeral,
@@ -38,7 +31,7 @@ export async function execute(interaction: ChatInputCommandInteraction): Promise
     return;
   }
 
-  if (interaction.user.id !== OWNER_ID) {
+  if (!isOwner(interaction.user.id)) {
     await interaction.reply({
       content: "🚫 You are not allowed to shut me down.",
       flags: MessageFlags.Ephemeral,
@@ -46,7 +39,7 @@ export async function execute(interaction: ChatInputCommandInteraction): Promise
     return;
   }
 
-  logger.info(`[stop] Authorised shutdown by ownerId=${OWNER_ID}`);
+  logger.info(`[stop] Authorised shutdown by ownerId=${interaction.user.id}`);
   // The owner asked to stop, so a failed acknowledgement must not cancel the shutdown
   try {
     await interaction.reply({
