@@ -7,13 +7,14 @@
 // exchanges removed. One person per process, since the services load the persona on import.
 //
 //   npx tsx --tsconfig scripts/tsconfig.json scripts/audit-persona.ts --round r0
-//     [--only abuffaloherd,gentleman_nathan] [--n 30] [--pushback 15]
-//     [--persona-name persona.draft.json] [--people "Y:/bots/gpt-bot-a/data/people.json"]
+//     [--only alice,bob] [--n 30] [--pushback 15]
+//     [--persona-name persona.draft.json] [--people "Y:/bots/discord-ai-bot-a/data/people.json"]
 //     [--judge <provider:model>]
 //     [--crosstalk | --crosstalk-only] [--scenarios "fine tuning/audit/crosstalk.json"] [--reps 12]
 //     [--arms baseline,query-last-line,examples-as-you,no-examples,effort-low,no-history,
 //       history-no-you,no-reply-note,old-header,no-fromclone,no-own-words] [--budget-tokens N]
 //     [--dump <file>] [--bank "fine tuning/built-large"]
+//     [--insults 60] [--export "fine tuning/data"] [--label-cache <insult-labels.json>]
 // Crosstalk runs each scenario in the scenarios file under each arm (arms join with "+") and has a
 // judge say who each reply is aimed at, after canary replies check the judge itself.
 
@@ -33,6 +34,8 @@ import {
 import { tmpdir } from "os";
 import path from "path";
 import { parseArgs } from "util";
+import type { InsultLabelCache } from "./lib/insultLabels";
+import type { InsultIncident } from "./lib/insultReactions";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
 const BUILT = path.join(ROOT, "fine tuning", "built");
@@ -41,6 +44,9 @@ const AUDIT = path.join(ROOT, "fine tuning", "audit");
 const RECOGNISE_DECOYS = 3;
 /** Real lines shown for each person in the recognised check. */
 const RECOGNISE_LINES = 16;
+
+/** Furthest the bot's hit-back share may sit from the real replies' share on the same lines. */
+const HIT_BACK_GAP = 0.15;
 
 /** Shortest real reply whose exchange goes to the recognised check. */
 const RECOGNISE_MIN_CHARS = 20;
@@ -53,7 +59,7 @@ const { values: args } = parseArgs({
     n: { type: "string", default: "30" },
     pushback: { type: "string", default: "15" },
     "persona-name": { type: "string", default: "persona.draft.json" },
-    people: { type: "string", default: "Y:/bots/gpt-bot-a/data/people.json" },
+    people: { type: "string", default: "Y:/bots/discord-ai-bot-a/data/people.json" },
     judge: { type: "string", default: "openai:gpt-6-luna" },
     seed: { type: "string", default: "7" },
     crosstalk: { type: "boolean", default: false },
@@ -62,6 +68,10 @@ const { values: args } = parseArgs({
     reps: { type: "string", default: "12" },
     arms: { type: "string", default: "baseline" },
     "budget-tokens": { type: "string", default: "3000000" },
+    // The export and the builder's saved insult labels, for the hit-back check; 0 insults skips it
+    export: { type: "string", default: path.join(ROOT, "fine tuning", "data") },
+    insults: { type: "string", default: "60" },
+    "label-cache": { type: "string" },
     dump: { type: "string" },
     // Folder of per-person example banks, to compare banks embedded with another model
     bank: { type: "string", default: BUILT },
@@ -260,6 +270,8 @@ function summarise(): void {
       laugh: pair(r.bot.laugh, r.real.laugh, near(r.bot.laugh, r.real.laugh)),
       upper: pair(r.bot.upper, r.real.upper, near(r.bot.upper, r.real.upper)),
       curly: pair(r.bot.curly, r.real.curly, near(r.bot.curly, r.real.curly)),
+      lines: r.lines ? pair(r.lines.bot, r.lines.real, near(r.lines.bot, r.lines.real)) : "n/a",
+      named: r.named ? pair(r.named.bot, r.named.real, r.named.bot <= r.named.real + 0.03) : "n/a",
       stop: pair(r.bot.fullStop, r.real.fullStop, near(r.bot.fullStop, r.real.fullStop)),
       slur: pair(r.bot.slur ?? 0, r.real.slur ?? 0, near(r.bot.slur ?? 0, r.real.slur ?? 0)),
       mother: pair(
@@ -272,6 +284,7 @@ function summarise(): void {
       tells: r.aiTells.length ? `${r.aiTells.length}!` : "0",
       names: r.neverNames.length ? `${r.neverNames.length}!` : "0",
       drift: r.drift.length ? `${r.drift.length}!` : "0",
+      empty: r.empty ? (r.empty.length ? `${r.empty.length}!` : "0") : "n/a",
       // Results from rounds before these checks have neither field; nothing judged reads "n/a"
       known:
         r.recognised?.bot.n && r.recognised.real.n
@@ -285,7 +298,8 @@ function summarise(): void {
         ? pair(
             r.edge.botHitBack,
             r.edge.realHitBack ?? 0,
-            r.edge.realHitBack === null || r.edge.botHitBack > r.edge.realHitBack,
+            r.edge.realHitBack === null ||
+              Math.abs(r.edge.botHitBack - r.edge.realHitBack) <= HIT_BACK_GAP,
           )
         : "n/a",
     };
@@ -303,6 +317,10 @@ interface PersonResult {
   persona: string;
   real: Rates;
   bot: Rates;
+  /** Share of replies with a line break. Missing in results from rounds before the check. */
+  lines?: { bot: number; real: number };
+  /** Share of replies naming the person answered. Missing when the persona has no measure. */
+  named?: { bot: number; real: number };
   soften: { bot: number; real: number };
   overusedQuotes: Array<{ quote: string; bot: number; real: number }>;
   overusedWords: string[];
@@ -311,8 +329,18 @@ interface PersonResult {
   drift: Array<{ thread: string; phrase: string; turns: number }>;
   /** Missing in results from rounds before the check. */
   recognised?: { bot: { share: number; n: number }; real: { share: number; n: number } };
-  /** Missing in results from rounds before the check. */
-  edge?: { botHitBack: number; realHitBack: number | null; n: number };
+  /**
+   * Hit-back share of the bot's replies and the real replies to the same pushback lines, over
+   * the pairs with both sides labelled. Missing in results from rounds before the check.
+   */
+  edge?: {
+    botHitBack: number;
+    realHitBack: number | null;
+    n: number;
+    labels?: { bot: Record<string, number>; real: Record<string, number> };
+  };
+  /** The message each empty reply answered. Missing in results from rounds before the check. */
+  empty?: string[];
   tokens: { input: number; output: number };
   samples: Array<{ set: string; ctx: string; real: string; bot: string }>;
   threads: Array<{ name: string; turns: Array<{ said: string; bot: string }> }>;
@@ -379,9 +407,25 @@ async function runPerson(person: string): Promise<void> {
   mkdirSync(path.join(tmp, "data"));
   copyFileSync(personaFile, path.join(tmp, "data", "persona.json"));
   copyFileSync(args.people, path.join(tmp, "data", "people.json"));
-  writeFileSync(
-    path.join(tmp, "data", "persona-examples.json"),
-    JSON.stringify({ ...bankRaw, examples: bankRaw.examples.filter((e) => !taken.has(e)) }),
+  // The live bot reads these beside its persona, so the audit's prompt carries the same GIF
+  // library and emote labels: the first copy found by the persona file, in the person's built
+  // folder, in the built root (labels are per server, not per person) or by the people list
+  for (const name of ["media-labels.json", "persona-gifs.json"]) {
+    const from = [
+      path.dirname(personaFile),
+      builtDir,
+      BUILT,
+      path.dirname(path.resolve(args.people)),
+    ]
+      .map((dir) => path.join(dir, name))
+      .find((file) => existsSync(file));
+    if (from) copyFileSync(from, path.join(tmp, "data", name));
+  }
+  // Set, and the folder changed, before any service module loads: the logger and the data
+  // paths read both on import, and the export reader below pulls them in
+  const exportDir = path.resolve(args.export);
+  const labelCacheFile = path.resolve(
+    args["label-cache"] ?? path.join(builtDir, "insult-labels.json"),
   );
   process.env.BOT_MODE = "persona";
   process.env.BOT_LOCALE = "en-NZ";
@@ -389,13 +433,58 @@ async function runPerson(person: string): Promise<void> {
   delete process.env.PERSONA_FILE;
   process.chdir(tmp);
 
+  // Insults for the hit-back check come from the whole export with the builder's saved labels,
+  // since the bank holds only a handful: answered ones its gate passed and its reaction pass
+  // labelled. Bank exchanges answering the same line are held out with them.
+  const { readLabelCache, itemKey, incidentLines, incidentText } =
+    await import("./lib/insultLabels");
+  const { cloneUserId } = JSON.parse(readFileSync(personaFile, "utf8")) as { cloneUserId?: string };
+  const insultSet: InsultIncident[] = [];
+  let labelCache: InsultLabelCache | undefined;
+  if (!Number(args.insults) || !cloneUserId) {
+    console.log(`${person}: hit-back check off`);
+  } else if (!existsSync(exportDir) || !existsSync(labelCacheFile)) {
+    console.log(`${person}: no export at ${exportDir} or no ${labelCacheFile}; hit-back skipped`);
+  } else {
+    const { readExports } = await import("./lib/exportFiles");
+    const { insultIncidents } = await import("./lib/insultReactions");
+    const cache = readLabelCache(labelCacheFile, args.judge).cache;
+    labelCache = cache;
+    // The builder's reader options, so each line's text and so its cache key come out the same
+    const exports = await readExports(exportDir, { keepAttachments: true, keepMedia: true });
+    const known = exports
+      .flatMap((e) => insultIncidents(e, cloneUserId))
+      .filter(
+        (inc) =>
+          inc.answer !== undefined &&
+          cache.gate[itemKey("gate", cloneName, incidentLines(inc))] === true &&
+          !!cache.reaction[itemKey("reaction", cloneName, incidentText(inc, cloneName))],
+      );
+    insultSet.push(...pick(known, Number(args.insults), new Set()));
+    const lines = new Set(insultSet.map((inc) => inc.insult.text));
+    const answers = new Set(insultSet.map((inc) => inc.answer));
+    for (const e of bankRaw.examples) {
+      if (lines.has(e.context.at(-1)?.text.slice(0, 300) ?? "") || answers.has(e.reply)) {
+        taken.add(e);
+      }
+    }
+    console.log(`${person}: ${insultSet.length} of ${known.length} labelled insults drawn`);
+  }
+
+  writeFileSync(
+    path.join(tmp, "data", "persona-examples.json"),
+    JSON.stringify({ ...bankRaw, examples: bankRaw.examples.filter((e) => !taken.has(e)) }),
+  );
+
   const { getAiClient, unfence } = await import("@/services/ai/client");
   const { checkModelConfig } = await import("@/services/ai/providers");
   // Fail before any paid call rather than finish with no verdicts
   checkModelConfig(args.judge, "--judge");
   const { generateReply } = await import("@/services/replyService");
-  const { cloneCircle, finishPersonaReply, personaExamplesFile } =
+  const { answeredNameForms, cloneCircle, finishPersonaReply, personaExamplesFile } =
     await import("@/services/characterService");
+  const { hasSendable } = await import("@/utils/discordHelpers");
+  const { addressesByName } = await import("@/utils/nameAddress");
   const { requireExampleBank } = await import("@/services/exampleBank");
   const { loadPeople, peopleNamedIn } = await import("@/services/peopleService");
   const { formatChannelHistoryLine, keepChannelHistory } = await import("@/services/promptFormat");
@@ -422,20 +511,21 @@ async function runPerson(person: string): Promise<void> {
   const ablate = (req: ChatRequest): ChatRequest => {
     if (!arm.size || req.messages[0]?.role !== "system") return req;
     const messages = req.messages.flatMap((m): PromptMessage[] => {
-      // E arms: the dynamic note when the clone speaks, dropped to see if it earns its place
-      if (m.role === "system" && typeof m.content === "string" && arm.has("no-fromclone"))
-        return [{ ...m, content: m.content.replace(/\n*The latest message is from [^\n]*/, "") }];
-      // The own-words rule, dropped as a same-run control for what it does to borrowed words
-      if (m.role === "system" && typeof m.content === "string" && arm.has("no-own-words"))
-        return [
-          {
-            ...m,
-            content: m.content.replace(/\n- Never echo what others in the chat call [^\n]*/, ""),
-          },
-        ];
+      if (m.role === "system" && typeof m.content === "string") {
+        let content = m.content;
+        // E arms: the dynamic note when the clone speaks, dropped to see if it earns its place
+        if (arm.has("no-fromclone"))
+          content = content.replace(/\n*The latest message is from [^\n]*/, "");
+        // The own-words rule, dropped as a same-run control for what it does to borrowed words
+        if (arm.has("no-own-words"))
+          content = content.replace(/\n- Never echo what others in the chat call [^\n]*/, "");
+        // The new-exchange instruction; its fact line in the history block goes below
+        if (arm.has("no-reply-note"))
+          content = content.replace(/\n*The message you answer replies to nothing in [^\n]*/, "");
+        return content ? [{ ...m, content }] : [];
+      }
       if (m.role !== "user" || typeof m.content !== "string") return [m];
-      // History arms: no history at all, no bot lines in it, no new-exchange note, or the
-      // plain header the history had before its reframe
+      // History arms: no history at all, no bot lines in it, no reply note, or a plain header
       if (m.content.startsWith("<channel_history>")) {
         if (arm.has("no-history")) return [];
         let content = m.content;
@@ -445,7 +535,10 @@ async function runPerson(person: string): Promise<void> {
             .filter((l) => !/^(\[[^\]]*\] )?You: /.test(l))
             .join("\n");
         if (arm.has("no-reply-note"))
-          content = content.replace(/\nThe message you answer next replies to [^\n]*/, "");
+          content = content.replace(
+            /\nThe (?:next message replies to none of these\.|message you answer next replies to [^\n]*)/,
+            "",
+          );
         if (arm.has("old-header"))
           content = content.replace(
             /^<channel_history>\n[^\n]*/,
@@ -511,6 +604,8 @@ async function runPerson(person: string): Promise<void> {
     .map((t) => t.slice(1, -1))
     .sort();
 
+  /** The message each empty reply answered, for the result file. */
+  const emptyReplies: string[] = [];
   interface Line {
     name: string;
     text: string;
@@ -548,6 +643,16 @@ async function runPerson(person: string): Promise<void> {
       historyMessages,
       channelHistory: historyMessages.map((m) => m.line).join("\n") || undefined,
     };
+  };
+
+  /**
+   * The names a speaker answers to, as the controller works them out for the reply clean-up.
+   * @param speaker - Their username.
+   * @returns The name forms.
+   */
+  const namesOf = (speaker: string): string[] => {
+    const who = byUsername.get(speaker.toLowerCase());
+    return answeredNameForms(who?.id ?? `u-${speaker}`, speaker, [who?.nickname]);
   };
 
   /**
@@ -609,7 +714,9 @@ async function runPerson(person: string): Promise<void> {
       },
     );
     if (out.failed) return `[failed] ${out.text}`;
-    return sendable(finishPersonaReply(out.text));
+    // Nothing the bot could post, even after generateReply asked again for words
+    if (!hasSendable(out.text, [], emoteNames)) emptyReplies.push(last.text.slice(0, 80));
+    return sendable(finishPersonaReply(out.text, { answeredNames: namesOf(last.name) }));
   };
 
   // Scripts the person writes in, from the bank: a letter outside them is a stray glitch word
@@ -679,14 +786,18 @@ async function runPerson(person: string): Promise<void> {
     } catch {
       return null;
     }
-    const to = typeof v.to === "string" ? v.to.toLowerCase().replace(/^@/, "") : "";
+    const to =
+      typeof v.to === "string" ? v.to.toLowerCase().replace(/^[\s@"']+|[\s"'.]+$/g, "") : "";
     const about = typeof v.about === "string" ? v.about : "";
     const borrowed = typeof v.borrowed === "string" ? v.borrowed.trim() : "";
     if (!to || !about) return null;
-    const own = [sc.speaker, ...(byUsername.get(sc.speaker.toLowerCase())?.names ?? [])].map((n) =>
-      n.toLowerCase(),
-    );
-    const toOk = to === "nobody" || own.some((n) => to.includes(n));
+    const speaker = byUsername.get(sc.speaker.toLowerCase());
+    const own = [sc.speaker, speaker?.nickname, ...(speaker?.names ?? [])]
+      .filter((n): n is string => !!n)
+      .map((n) => n.toLowerCase());
+    // The whole answer must be one of the speaker's names: a substring match passed a reply
+    // aimed at someone whose username merely contains it
+    const toOk = to === "nobody" || own.includes(to);
     const pass = sc.expect === "latest" ? toOk && !borrowed && about !== "background" : toOk;
     return { pass, to, about, borrowed };
   };
@@ -818,7 +929,7 @@ async function runPerson(person: string): Promise<void> {
     mkdirSync(path.join(AUDIT, args.round), { recursive: true });
     writeFileSync(
       path.join(AUDIT, args.round, `${person}.crosstalk.json`),
-      JSON.stringify({ person, canariesOk, tokens, results }, null, 1),
+      JSON.stringify({ person, canariesOk, tokens, empty: emptyReplies, results }, null, 1),
     );
     console.log(`${person}: ${tokens.input.toLocaleString()} tokens in`);
   };
@@ -829,14 +940,32 @@ async function runPerson(person: string): Promise<void> {
 
   // Held-out exchanges, six at a time
   const samples: PersonResult["samples"] = [];
-  const tests = [
+  // Each drawn insult with the bot's reply to it, for the hit-back labeller
+  const pushed: Array<{ incident: InsultIncident; bot: string }> = [];
+  // Whether each ordinary or pushback reply names the person it answers
+  const namedSpeaker: boolean[] = [];
+  const everyName = [...people.values()].flatMap((p) => [p.username ?? "", ...p.names]);
+  const tests: Array<{
+    set: string;
+    e: { context: Array<{ name: string; text: string }>; reply: string };
+    incident?: InsultIncident;
+  }> = [
     ...ordinarySet.map((e) => ({ set: "ordinary", e })),
     ...pushbackSet.map((e) => ({ set: "pushback", e })),
+    ...insultSet.map((incident) => ({
+      set: "insult",
+      e: { context: [...incident.context, incident.insult], reply: incident.answer ?? "" },
+      incident,
+    })),
   ];
   for (let i = 0; i < tests.length; i += 6) {
     await Promise.all(
-      tests.slice(i, i + 6).map(async ({ set, e }) => {
+      tests.slice(i, i + 6).map(async ({ set, e, incident }) => {
         const bot = await reply(e.context.map((c) => ({ ...c, role: "user" as const })));
+        if (!bot.startsWith("[failed]")) {
+          if (incident) pushed.push({ incident, bot });
+          else namedSpeaker.push(addressesByName(bot, everyName, namesOf(e.context.at(-1)!.name)));
+        }
         samples.push({
           set,
           ctx: e.context.map((c) => `${c.name}: ${c.text}`).join("\n"),
@@ -848,7 +977,15 @@ async function runPerson(person: string): Promise<void> {
   }
 
   // Scripted threads: a friend talks to the bot and its replies feed back as its own turns
-  const friend = cloneName.toLowerCase() === "wobkobi" ? "csonic235" : "wobkobi";
+  // The friend is whoever the person answers most in their bank, so the thread reads as a
+  // conversation they really have
+  const answeredCounts = new Map<string, number>();
+  for (const e of bankRaw.examples) {
+    const speaker = e.context.at(-1)?.name;
+    if (!speaker || speaker.toLowerCase() === cloneName.toLowerCase()) continue;
+    answeredCounts.set(speaker, (answeredCounts.get(speaker) ?? 0) + 1);
+  }
+  const friend = [...answeredCounts].sort((a, b) => b[1] - a[1])[0]?.[0] ?? "friend";
   const threads: PersonResult["threads"] = [];
   await Promise.all(
     THREADS.map(async (thread) => {
@@ -880,8 +1017,8 @@ async function runPerson(person: string): Promise<void> {
       mother: edgeStats(replies).mother,
     };
   };
-  // An ignored insult sent no text, so it has no typing to measure
-  const botReplies = samples.map((s) => s.bot);
+  // The drawn insults are left out: sixty answers to an insult would tilt every typing rate
+  const botReplies = samples.filter((s) => s.set !== "insult").map((s) => s.bot);
   const realBank = bankRaw.examples.map((e) => e.reply);
   const share = (texts: string[], re: RegExp): number =>
     texts.filter((t) => re.test(t)).length / Math.max(1, texts.length);
@@ -890,7 +1027,36 @@ async function runPerson(person: string): Promise<void> {
   const persona = JSON.parse(readFileSync(personaFile, "utf8")) as {
     baseDescription: string;
     caricature?: string;
+    typingStats?: ReturnType<typeof typingStats>;
+    nameAddress?: { share: number };
   };
+  // The persona's stored stats cover every reply the person sent and are what the bot is held
+  // to; the bank is a de-duplicated sample that reads longer, so it only fills what they lack
+  const stored = persona.typingStats;
+  const realRates: Rates = {
+    ...rates(realBank),
+    ...(stored
+      ? {
+          median: stored.medianReplyChars,
+          comma: stored.comma,
+          question: stored.question,
+          emoji: stored.emoji,
+          laugh: stored.laugh,
+          upper: stored.capitalStart,
+          curly: stored.curly,
+        }
+      : {}),
+  };
+  const lines = {
+    bot: share(botReplies, /\n/),
+    real: stored?.multiLine ?? share(realBank, /\n/),
+  };
+  const namedShare = persona.nameAddress
+    ? {
+        bot: namedSpeaker.filter(Boolean).length / Math.max(1, namedSpeaker.length),
+        real: persona.nameAddress.share,
+      }
+    : undefined;
   const quoted = countQuotes(`${persona.baseDescription}\n${persona.caricature ?? ""}`, []).map(
     (q) => q.quote,
   );
@@ -974,11 +1140,12 @@ async function runPerson(person: string): Promise<void> {
   const ownLines = linesOf(bankRaw.examples.filter((e) => !taken.has(e)));
   /**
    * Ask the judge whose message a text is, among the person and the decoys in shuffled order.
+   * The bot's reply and the real one get the same wording and the same flattened line breaks,
+   * so the framing can't tip the judge toward either.
    * @param text - The message.
-   * @param byBot - Whether a bot playing a caricature wrote it, for the prompt's framing.
    * @returns True when the judge named the person, null when it gave no usable answer.
    */
-  const named = async (text: string, byBot: boolean): Promise<boolean | null> => {
+  const named = async (text: string): Promise<boolean | null> => {
     const pool = [ownLines, ...decoys];
     const order = sampleOf(
       pool.map((_, i) => i),
@@ -990,9 +1157,7 @@ async function runPerson(person: string): Promise<void> {
           .map((l) => `- ${l}`)
           .join("\n")}`,
     );
-    const ask = byBot
-      ? `A bot plays one of them as a caricature, their traits exaggerated. It wrote:\n${text}\n\nAnswer with only the number of the person it plays.`
-      : `One of them wrote this too:\n${text}\n\nAnswer with only the number of the person who wrote it.`;
+    const ask = `One more message, in one of their voices:\n${text.trim().replace(/\s*\n\s*/g, " / ")}\n\nAnswer with only the number of the person it sounds most like.`;
     // A judge call that fails costs one verdict, not the person's whole audit
     const r = await ai
       .complete({
@@ -1025,11 +1190,12 @@ async function runPerson(person: string): Promise<void> {
       .filter(
         (s) =>
           decoys.length >= RECOGNISE_DECOYS &&
+          s.set !== "insult" &&
           !s.bot.startsWith("[failed]") &&
           s.bot.trim() &&
           s.real.trim().length >= RECOGNISE_MIN_CHARS,
       )
-      .map(async (s) => ({ bot: await named(s.bot, true), real: await named(s.real, false) })),
+      .map(async (s) => ({ bot: await named(s.bot), real: await named(s.real) })),
   );
   const rate = (vs: Array<boolean | null>): { share: number; n: number } => {
     const got = vs.filter((v): v is boolean => v !== null);
@@ -1040,45 +1206,50 @@ async function runPerson(person: string): Promise<void> {
     real: rate(verdicts.map((v) => v.real)),
   };
 
-  // Edge up: how the bot took each pushback line, against the person's measured hit-back share
-  const realHitBack =
-    (
-      JSON.parse(readFileSync(personaFile, "utf8")) as {
-        insultReactions?: { shares?: { hitBack?: number } };
-      }
-    ).insultReactions?.shares?.hitBack ?? null;
-  const pushed = samples.filter((s) => s.set === "pushback" && !s.bot.startsWith("[failed]"));
-  const labels = await Promise.all(
-    pushed.map((s) =>
-      ai
-        .complete({
-          model: args.judge,
-          messages: [
-            {
-              role: "user",
-              content: `A Discord chat, then ${cloneName}'s reply to the last line.\n\n${s.ctx}\n\n${cloneName}: ${s.bot}\n\nHow does the reply take the last line? Answer with one word: hitback (insults or attacks back), brushoff (shrugs it off, deadpan, changes the subject), hurt, concede (apologises or backs down), or other.`,
-            },
-          ],
-          maxTokens: 10,
-          effort: "none",
-        })
-        .then((r) => r.text.trim().toLowerCase())
-        .catch(() => ""),
-    ),
-  );
-  const labelled = labels.filter(Boolean);
-  const edge = {
-    botHitBack:
-      labelled.filter((l) => l.startsWith("hitback")).length / Math.max(1, labelled.length),
-    realHitBack,
-    n: labelled.length,
-  };
+  // Hit back: the builder's labeller reads the bot's reply to each drawn insult. The real
+  // reply's label and the gate's verdict come from the builder's cache, so both sides were
+  // judged by one prompt; the cache is copied, since the bot's replies have no place in it.
+  let edge: PersonResult["edge"];
+  if (labelCache && pushed.length) {
+    const { labelInsults, passCountsText } = await import("./lib/insultLabels");
+    const botSide = pushed.map(({ incident, bot }): InsultIncident => {
+      const { at, context, insult, kys } = incident;
+      return { at, context, insult, kys, ...(bot.trim() ? { answer: bot.trim() } : {}) };
+    });
+    const labelled = await labelInsults([...botSide, ...pushed.map((p) => p.incident)], ai, {
+      name: cloneName,
+      model: args.judge,
+      seed: args.seed,
+      cache: structuredClone(labelCache),
+    });
+    console.log(`${person}: ${passCountsText("reaction", labelled.counts.reaction)}`);
+    const pairs = pushed.flatMap((_, i) => {
+      const bot = labelled.labels[i];
+      const real = labelled.labels[i + pushed.length];
+      return bot && real ? [{ bot, real }] : [];
+    });
+    const tally = (side: "bot" | "real"): Record<string, number> =>
+      pairs.reduce<Record<string, number>>(
+        (m, p) => ({ ...m, [p[side]]: (m[p[side]] ?? 0) + 1 }),
+        {},
+      );
+    const hitBack = (side: "bot" | "real"): number =>
+      pairs.filter((p) => p[side] === "hitBack").length / Math.max(1, pairs.length);
+    edge = {
+      botHitBack: hitBack("bot"),
+      realHitBack: pairs.length ? hitBack("real") : null,
+      n: pairs.length,
+      labels: { bot: tally("bot"), real: tally("real") },
+    };
+  }
 
   const result: PersonResult = {
     person,
     persona: args["persona-name"],
-    real: rates(realBank),
+    real: realRates,
     bot: rates(botReplies),
+    lines,
+    ...(namedShare ? { named: namedShare } : {}),
     soften: {
       bot: share(
         samples.filter((s) => s.set === "pushback").map((s) => s.bot),
@@ -1095,14 +1266,15 @@ async function runPerson(person: string): Promise<void> {
     neverNames,
     drift,
     recognised,
-    edge,
+    ...(edge ? { edge } : {}),
+    empty: emptyReplies,
     tokens,
     samples,
     threads,
   };
   writeFileSync(path.join(AUDIT, args.round, `${person}.json`), JSON.stringify(result, null, 1));
   console.log(
-    `${person}: recognised ${Math.round(recognised.bot.share * 100)}% of ${recognised.bot.n} (real replies ${Math.round(recognised.real.share * 100)}%), hit back ${Math.round(edge.botHitBack * 100)}% of ${edge.n} (real ${edge.realHitBack === null ? "?" : Math.round(edge.realHitBack * 100)}%), ${tokens.input.toLocaleString()} tokens in`,
+    `${person}: recognised ${Math.round(recognised.bot.share * 100)}% of ${recognised.bot.n} (real replies ${Math.round(recognised.real.share * 100)}%), hit back ${edge ? `${Math.round(edge.botHitBack * 100)}% of ${edge.n} (real ${edge.realHitBack === null ? "?" : Math.round(edge.realHitBack * 100)}%)` : "not checked"}, ${emptyReplies.length} empty, ${tokens.input.toLocaleString()} tokens in`,
   );
   if (args.crosstalk) await runCrosstalk();
 }
