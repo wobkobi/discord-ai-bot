@@ -176,13 +176,14 @@ export function guildEmoteNames(guild: Guild): string[] {
 /**
  * List the guild's own sticker names, sorted for a cacheable roster like
  * {@link guildEmoteNames}. Stickers the guild cannot use right now (lost boost slots) are
- * left out, since sending one fails.
+ * left out, since sending one fails, and so is a name with a bracket in it: members write
+ * these names, the sticker tag could never carry one, and it could pass for a tag in the roster.
  * @param guild - The Discord guild.
  * @returns Sticker names in code-point order.
  */
 export function guildStickerNames(guild: Guild): string[] {
   return guild.stickers.cache
-    .filter((s) => s.available !== false)
+    .filter((s) => s.available !== false && !/[[\]<>\n]/.test(s.name))
     .map((s) => s.name)
     .sort();
 }
@@ -272,6 +273,38 @@ function reactionFor(raw: string, guild: Guild | null): ResolvedReaction["reacti
     return { id: raw, label: raw };
   }
   return null;
+}
+
+/**
+ * Whether a reply still has something to send once its tags are acted on: words, a sticker
+ * the server has, or a reaction that can be added. A GIF with no match or an invented sticker
+ * name leaves none of these.
+ * @param text - Reply text, GIF references already resolved or stripped.
+ * @param stickerNames - Stickers the server has.
+ * @param emoteNames - Emotes the server has.
+ * @returns False when sending it would send nothing.
+ */
+export function hasSendable(
+  text: string,
+  stickerNames: readonly string[],
+  emoteNames: readonly string[],
+): boolean {
+  const stickers = new Set(stickerNames.map((n) => n.toLowerCase()));
+  const emotes = new Set(emoteNames.map((n) => n.toLowerCase()));
+  let usable = false;
+  const rest = text
+    .replace(STICKER_TAG_RE, (_tag, raw: string) => {
+      usable ||= stickers.has(raw.toLowerCase());
+      return "";
+    })
+    .trimEnd()
+    .replace(CUT_REACT_TAG_RE, "")
+    .replace(REACT_TAG_RE, (_tag, raw: string) => {
+      const name = /^<a?:(\w+):\d+>$/.exec(raw)?.[1] ?? /^:?(\w+):?$/.exec(raw)?.[1];
+      usable ||= name ? emotes.has(name.toLowerCase()) : !!reactionFor(raw, null);
+      return "";
+    });
+  return usable || !!rest.trim();
 }
 
 /**
