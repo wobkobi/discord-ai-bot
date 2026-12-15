@@ -7043,7 +7043,7 @@ async function checkSendHabits(): Promise<void> {
   check(
     "gif",
     "a GIF sent lately in the channel is never picked again, however its link is written",
-    free.includes(favourite) &&
+    free.some((url) => url === favourite) &&
       skipped.every((url) => url === runnerUp) &&
       selectGif(library, query, rng, new Set([favourite, runnerUp])) === null &&
       libraryGifsIn(library, `lol ${favourite}/ and https://tenor.com/view/other-3`).length === 1,
