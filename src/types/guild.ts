@@ -8,5 +8,8 @@ export interface GuildCooldownConfig {
 
 export interface GuildConfig {
   cooldown: GuildCooldownConfig;
+  /** N of the "1 in N" chance rolled per unmentioned message; 0 turns interjections off. */
   interjectionRate: number;
+  /** Least minutes between two interjections in one channel; 0 means no minimum. */
+  interjectionGapMinutes: number;
 }

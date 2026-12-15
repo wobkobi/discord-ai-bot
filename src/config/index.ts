@@ -1,5 +1,6 @@
 // src/config/index.ts
-// Defines, loads and persists per-guild settings: cooldown configuration and interjection rate.
+// Defines, loads and persists per-guild settings: the reply cooldown, and how often and how
+// close together the bot interjects.
 
 import { DATA_DIR, GUILD_CONFIG_FILE } from "@/config/paths";
 import { GuildConfig, GuildCooldownConfig } from "@/types/guild";
@@ -17,6 +18,15 @@ export const defaultCooldownConfig: GuildCooldownConfig = {
 /** Default interjection rate: once in 100 messages. */
 export const defaultInterjectionRate = 100;
 
+/** Most frequent rate /settings accepts: 1 in 25, so an admin cannot make the bot flood a channel. */
+export const MIN_INTERJECTION_RATE = 25;
+
+/** Default least gap between two interjections in one channel, in minutes. */
+export const defaultInterjectionGapMinutes = 10;
+
+/** Longest gap /settings accepts: one day. */
+export const MAX_INTERJECTION_GAP_MINUTES = 1440;
+
 /** In-memory cache of all guilds' settings. */
 export const guildConfigs = new Map<string, GuildConfig>();
 
@@ -30,15 +40,35 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /**
+ * The settings a guild without a saved entry runs on.
+ * @returns A fresh config holding every default.
+ */
+export function defaultGuildConfig(): GuildConfig {
+  return {
+    cooldown: { ...defaultCooldownConfig },
+    interjectionRate: defaultInterjectionRate,
+    interjectionGapMinutes: defaultInterjectionGapMinutes,
+  };
+}
+
+/**
+ * The settings in force for a guild: its saved entry, else the defaults.
+ * @param guildId - The guild, or null in a DM.
+ * @returns The config to apply.
+ */
+export function effectiveGuildConfig(guildId: string | null): GuildConfig {
+  return (guildId ? guildConfigs.get(guildId) : undefined) ?? defaultGuildConfig();
+}
+
+/**
  * Build a valid config from one guild's saved entry. Each bad field falls back to its
- * default on its own, so one hand-edited typo does not reset the whole guild. The
- * interjection rate is the denominator of a 1-in-N chance, so it is clamped to at least 1
- * to keep the chance a probability.
+ * default on its own, so one hand-edited typo does not reset the whole guild. A field the
+ * entry lacks takes its default too, which is how an older entry gains the gap.
  * @param guildId - Guild the entry belongs to, for the warning.
  * @param raw - Parsed JSON for that guild.
  * @returns A config with every field present and well-typed.
  */
-function sanitiseGuildConfig(guildId: string, raw: unknown): GuildConfig {
+export function sanitiseGuildConfig(guildId: string, raw: unknown): GuildConfig {
   const bad: string[] = [];
   const entry = isRecord(raw) ? raw : {};
   if (!isRecord(raw)) bad.push("entry");
@@ -62,12 +92,23 @@ function sanitiseGuildConfig(guildId: string, raw: unknown): GuildConfig {
     bad.push("cooldown.cooldownTime");
   }
 
+  // 0 is the off switch. Any other rate is the N of a 1-in-N chance, so it must be at least 1
+  // to stay a probability. A lower one takes the default rather than a clamp to 1, which
+  // would turn a hand-typed -1 meant as "off" into an interjection at every chance.
   let interjectionRate = defaultInterjectionRate;
-  if (typeof entry.interjectionRate === "number" && Number.isFinite(entry.interjectionRate)) {
-    interjectionRate = Math.max(1, entry.interjectionRate);
-    if (entry.interjectionRate < 1) bad.push("interjectionRate (clamped to 1)");
-  } else if (entry.interjectionRate !== undefined) {
+  const rate = entry.interjectionRate;
+  if (typeof rate === "number" && Number.isFinite(rate) && (rate === 0 || rate >= 1)) {
+    interjectionRate = rate;
+  } else if (rate !== undefined) {
     bad.push("interjectionRate");
+  }
+
+  let interjectionGapMinutes = defaultInterjectionGapMinutes;
+  const gap = entry.interjectionGapMinutes;
+  if (typeof gap === "number" && Number.isFinite(gap) && gap >= 0) {
+    interjectionGapMinutes = gap;
+  } else if (gap !== undefined) {
+    bad.push("interjectionGapMinutes");
   }
 
   const config: GuildConfig = {
@@ -77,6 +118,7 @@ function sanitiseGuildConfig(guildId: string, raw: unknown): GuildConfig {
       perUserCooldown: pickBool("perUserCooldown", cd.perUserCooldown),
     },
     interjectionRate,
+    interjectionGapMinutes,
   };
   if (bad.length) {
     logger.warn(
@@ -135,4 +177,27 @@ export function saveGuildConfigs(): Promise<void> {
   // Keep the queue alive after a failure so later saves still run
   saveQueue = write.catch(() => {});
   return write;
+}
+
+/**
+ * Replace one guild's settings and write them to disk. When the write fails, memory is put
+ * back to what is on disk before the error is passed on.
+ * @param guildId - The guild to update.
+ * @param next - The new settings, or null to drop the entry so the guild runs on defaults.
+ * @returns Promise that resolves once saved; rejects if the write fails.
+ */
+export async function updateGuildConfig(guildId: string, next: GuildConfig | null): Promise<void> {
+  const previous = guildConfigs.get(guildId);
+  if (next) guildConfigs.set(guildId, next);
+  else guildConfigs.delete(guildId);
+  try {
+    await saveGuildConfigs();
+  } catch (err: unknown) {
+    // Roll back only if this change is still the one in memory; a later command's wins
+    if (guildConfigs.get(guildId) === (next ?? undefined)) {
+      if (previous) guildConfigs.set(guildId, previous);
+      else guildConfigs.delete(guildId);
+    }
+    throw err;
+  }
 }

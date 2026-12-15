@@ -1,7 +1,7 @@
 // src/utils/rateControl.ts
-// Per-guild message cooldowns and interjection probabilities.
+// Per-guild message cooldowns, interjection probabilities and the gap between interjections.
 
-import { defaultCooldownConfig, defaultInterjectionRate, guildConfigs } from "@/config/index";
+import { defaultCooldownConfig, effectiveGuildConfig, guildConfigs } from "@/config/index";
 import { GuildConfig } from "@/types/guild";
 import logger from "@/utils/logger";
 
@@ -75,15 +75,46 @@ export function manageCooldown(guildId: string | null, userId: string): void {
   );
 }
 
+/** Non-bot messages a channel needs since a bot last spoke before an interjection can roll. */
+export const INTERJECTION_MIN_MESSAGES = 5;
+
 /**
  * Retrieves the random interjection probability for a given guild or DM.
  * @param guildId - The ID of the guild, or null when in a DM.
  * @returns A number between 0 and 1 representing the chance that the bot will interject.
  */
 export function getInterjectionChance(guildId: string | null): number {
-  const rate =
-    guildId && guildConfigs.get(guildId)?.interjectionRate !== undefined
-      ? guildConfigs.get(guildId)!.interjectionRate
-      : defaultInterjectionRate;
-  return 1 / rate;
+  const rate = effectiveGuildConfig(guildId).interjectionRate;
+  // A rate of 0 means off. Dividing by it gives Infinity, which no roll can reach, so every
+  // message would interject.
+  return rate > 0 ? 1 / rate : 0;
+}
+
+/** When each channel last had an interjection queued, in epoch ms. A restart clears it. */
+const lastInterjectionAt = new Map<string, number>();
+
+/**
+ * Whether a channel is past the guild's minimum gap since its last interjection.
+ * @param guildId - The ID of the guild, or null when in a DM.
+ * @param channelId - The channel the interjection would go to.
+ * @param now - Current time in epoch ms.
+ * @returns True when another interjection may be queued.
+ */
+export function interjectionGapOpen(
+  guildId: string | null,
+  channelId: string,
+  now = Date.now(),
+): boolean {
+  const last = lastInterjectionAt.get(channelId);
+  if (last === undefined) return true;
+  return now - last >= effectiveGuildConfig(guildId).interjectionGapMinutes * 60_000;
+}
+
+/**
+ * Record that a channel has an interjection queued, starting its gap.
+ * @param channelId - The channel interjected in.
+ * @param now - Current time in epoch ms.
+ */
+export function noteInterjection(channelId: string, now = Date.now()): void {
+  lastInterjectionAt.set(channelId, now);
 }

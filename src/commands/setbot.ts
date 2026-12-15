@@ -1,16 +1,9 @@
 // src/commands/setbot.ts
 // Slash command to change the bot's username and/or avatar image. Owner only.
 
-import { getRequired } from "@/utils/env";
 import logger from "@/utils/logger";
+import { isOwner, ownerConfigured } from "@/utils/owner";
 import { ChatInputCommandInteraction, MessageFlags, SlashCommandBuilder } from "discord.js";
-
-let OWNER_ID = "";
-try {
-  OWNER_ID = getRequired("OWNER_ID");
-} catch (err) {
-  logger.warn("[setbot] OWNER_ID not configured; the command will refuse every user.", err);
-}
 
 /**
  * Slash command definition for /setbot. Hidden from non-admins by default.
@@ -35,7 +28,7 @@ export const data = new SlashCommandBuilder()
  * @returns Promise that resolves once the identity update reply has been sent.
  */
 export async function execute(interaction: ChatInputCommandInteraction): Promise<void> {
-  if (!OWNER_ID) {
+  if (!ownerConfigured()) {
     await interaction.reply({
       content: "⚠️ Bot owner is not configured. Identity cannot be changed right now.",
       flags: MessageFlags.Ephemeral,
@@ -43,7 +36,7 @@ export async function execute(interaction: ChatInputCommandInteraction): Promise
     return;
   }
 
-  if (interaction.user.id !== OWNER_ID) {
+  if (!isOwner(interaction.user.id)) {
     await interaction.reply({
       content: "🚫 You are not allowed to change my identity.",
       flags: MessageFlags.Ephemeral,

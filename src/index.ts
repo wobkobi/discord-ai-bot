@@ -94,7 +94,7 @@ void (async () => {
   const commit = shortCommit(getOptional("GIT_SHA")) ?? "local (no GIT_SHA)";
   logger.info(`🏷️ Version: v${botVersion()} (build ${commit})`);
 
-  // Load per-guild configurations (cooldown + interjectionRate)
+  // Load per-guild configurations (cooldown and interjection settings)
   try {
     await loadGuildConfigs();
     logger.info("✅ Guild configurations loaded");

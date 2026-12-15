@@ -58,8 +58,11 @@ import {
   getCooldownConfig,
   getCooldownContext,
   getInterjectionChance,
+  INTERJECTION_MIN_MESSAGES,
+  interjectionGapOpen,
   isCooldownActive,
   manageCooldown,
+  noteInterjection,
 } from "@/utils/rateControl";
 import { extractInputs } from "@/utils/urlExtractor/index";
 import { Client, Message } from "discord.js";
@@ -877,9 +880,17 @@ export function handleNewMessage(
 
     if (!interjectionTimers.has(key)) {
       const userCount = messagesSinceBot.get(chanId) ?? 0;
-      if (userCount < 5 || Math.random() >= getInterjectionChance(message.guild.id)) return;
-      // Start the count again so a busy channel cannot queue several interjections at once
+      if (
+        userCount < INTERJECTION_MIN_MESSAGES ||
+        !interjectionGapOpen(message.guild.id, chanId) ||
+        Math.random() >= getInterjectionChance(message.guild.id)
+      ) {
+        return;
+      }
+      // Start the count and the gap again so a busy channel cannot queue several
+      // interjections at once, from this user or another
       messagesSinceBot.set(chanId, 0);
+      noteInterjection(chanId);
     }
 
     // Debounce: further messages from the same user within 2s push the interjection back
