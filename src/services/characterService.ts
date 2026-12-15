@@ -6,12 +6,15 @@ import { botLocale } from "@/config/locale";
 import { DATA_DIR } from "@/config/paths";
 import { activeExampleBank, type ExampleBank } from "@/services/exampleBank";
 import { favouriteGifsLine, gifLibraryFor } from "@/services/gifLibrary";
+import { mediaLabelsFor, type MediaLabels } from "@/services/mediaLabels";
+import { gifGuide, personaEmoteLine } from "@/services/mediaPrompts";
 import { loadPeople, namesFor, usernameOf } from "@/services/peopleService";
 import {
   applyStyleRules,
   comparableLines,
   flattenForMemory,
   formatCurrentTime,
+  inlineLabel,
   matchCapitalStart,
   matchCommaShare,
   matchCurlyQuotes,
@@ -28,12 +31,18 @@ import {
   INSULT_REACTIONS,
   type InsultReaction,
   type InsultReactions,
+  type MediaCount,
+  type MediaRates,
+  type MediaUse,
+  type NameAddress,
   type PersonaConfig,
   type StyleRules,
 } from "@/types/persona";
 import { typingStats, type TypingStats } from "@/utils/dceExchanges";
+import { joinLines } from "@/utils/discordSend";
 import { getOptional } from "@/utils/env";
 import logger from "@/utils/logger";
+import { addressesByName, matchNameShare } from "@/utils/nameAddress";
 import { existsSync, readFileSync } from "fs";
 import path from "path";
 
@@ -73,6 +82,9 @@ const KNOWN_PERSONA_KEYS = new Set([
   "styleRules",
   "caricature",
   "insultReactions",
+  "mediaRates",
+  "nameAddress",
+  "typingStats",
   "comment",
 ]);
 
@@ -214,7 +226,129 @@ export function validatePersona(
       `[characterService] Persona file ${file}: "insultReactions" is malformed; ignoring it`,
     );
   }
+  const media = validateMediaRates(record.mediaRates);
+  if (media) persona.mediaRates = media;
+  else if (record.mediaRates != null) {
+    logger.warn(`[characterService] Persona file ${file}: "mediaRates" is malformed; ignoring it`);
+  }
+  const nameAddress = validateNameAddress(record.nameAddress);
+  if (nameAddress) persona.nameAddress = nameAddress;
+  else if (record.nameAddress != null) {
+    logger.warn(`[characterService] Persona file ${file}: "nameAddress" is malformed; ignoring it`);
+  }
+  const stats = validateTypingStats(record.typingStats);
+  if (stats) persona.typingStats = stats;
+  else if (record.typingStats != null) {
+    logger.warn(`[characterService] Persona file ${file}: "typingStats" is malformed; ignoring it`);
+  }
   return persona;
+}
+
+/** Each {@link TypingStats} field: a whole count or length, or a share from 0 to 1. */
+const TYPING_FIELDS: Record<keyof TypingStats, "count" | "share"> = {
+  lines: "count",
+  replies: "count",
+  medianReplyChars: "count",
+  p90ReplyChars: "count",
+  lowercase: "share",
+  trailingPeriod: "share",
+  dashes: "share",
+  multiLine: "share",
+  comma: "share",
+  question: "share",
+  emoji: "share",
+  laugh: "share",
+  capitalStart: "share",
+  curly: "share",
+  curlyOfQuoted: "share",
+  splitOfMulti: "share",
+  apology: "share",
+};
+
+/**
+ * Check the measured typing stats: whole counts that are never negative with at least one
+ * reply, and every share between 0 and 1. Any bad part drops the whole record, as the reply
+ * finishing reads the fields together.
+ * @param raw - The value from the file.
+ * @returns The stats, or undefined when absent or malformed.
+ */
+function validateTypingStats(raw: unknown): TypingStats | undefined {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
+  const r = raw as Record<string, unknown>;
+  const fields = Object.entries(TYPING_FIELDS);
+  const valid = fields.every(([k, kind]) => {
+    const v = r[k];
+    if (typeof v !== "number" || !(v >= 0)) return false;
+    return kind === "count" ? Number.isInteger(v) : v <= 1;
+  });
+  if (!valid || (r.replies as number) < 1) return undefined;
+  return Object.fromEntries(fields.map(([k]) => [k, r[k]])) as unknown as TypingStats;
+}
+
+/**
+ * Check the measured media rates: whole counts that are never negative, at least one reply and
+ * active day, each total and listed item with uses and days used (never more days than uses).
+ * Any bad part drops the whole record, since the rates are only read together.
+ * @param raw - The value from the file.
+ * @returns The rates, or undefined when absent or malformed.
+ */
+function validateMediaRates(raw: unknown): MediaRates | undefined {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
+  const r = raw as Record<string, unknown>;
+  const whole = (v: unknown): v is number => Number.isInteger(v) && (v as number) >= 0;
+  if (!(["replies", "messages", "activeDays"] as const).every((k) => whole(r[k]))) return undefined;
+  if ((r.replies as number) < 1 || (r.activeDays as number) < 1) return undefined;
+  const counted = (v: unknown): MediaCount | undefined => {
+    const c = v as Partial<MediaCount> | null;
+    return whole(c?.uses) && whole(c?.days) && c.days <= c.uses
+      ? { uses: c.uses, days: c.days }
+      : undefined;
+  };
+  // One malformed item costs that item only; the totals and the rest of the list still hold
+  const list = (v: unknown): MediaUse[] | undefined => {
+    if (!Array.isArray(v)) return undefined;
+    return v.flatMap((u) => {
+      const name = (u as { name?: unknown } | null)?.name;
+      const c = counted(u);
+      return typeof name === "string" && name.trim() && c ? [{ name, ...c }] : [];
+    });
+  };
+  const totals = (["gif", "sticker", "image", "reactions"] as const).map((k) => counted(r[k]));
+  const [gif, sticker, image, reactions] = totals;
+  const stickers = list(r.stickers);
+  const reactionEmoji = list(r.reactionEmoji);
+  const emotes = list(r.emotes);
+  if (!gif || !sticker || !image || !reactions || !stickers || !reactionEmoji || !emotes) {
+    return undefined;
+  }
+  return {
+    replies: r.replies as number,
+    messages: r.messages as number,
+    activeDays: r.activeDays as number,
+    gif,
+    sticker,
+    image,
+    reactions,
+    stickers,
+    reactionEmoji,
+    emotes,
+  };
+}
+
+/**
+ * Check the measured name-address share: replies counted and a share between 0 and 1.
+ * @param raw - The value from the file.
+ * @returns The record, or undefined when absent or malformed.
+ */
+function validateNameAddress(raw: unknown): NameAddress | undefined {
+  const r = raw as Partial<NameAddress> | null;
+  return Number.isInteger(r?.replies) &&
+    r!.replies! >= 1 &&
+    typeof r!.share === "number" &&
+    r!.share >= 0 &&
+    r!.share <= 1
+    ? { replies: r!.replies!, share: r!.share }
+    : undefined;
 }
 
 /**
@@ -336,6 +470,24 @@ export const personaExamplesFile = path.resolve(
 );
 
 /**
+ * The loaded persona's measured media rates, in persona mode only: other modes keep the fixed
+ * GIF, sticker, reaction and emote wording.
+ * @returns The rates, or undefined outside persona mode or when the file has none.
+ */
+export function personaMediaRates(): MediaRates | undefined {
+  return getBotMode() === "persona" ? persona.mediaRates : undefined;
+}
+
+/**
+ * Labels for the server's emotes and stickers, from media-labels.json beside the persona file
+ * or in data/.
+ * @returns The labels, or null when there is no file.
+ */
+export function serverMediaLabels(): MediaLabels | null {
+  return mediaLabelsFor(loaded.file);
+}
+
+/**
  * Reply post-processing for the active persona; none outside persona mode.
  * @returns The rules, or undefined when none apply.
  */
@@ -345,18 +497,75 @@ export function getStyleRules(): StyleRules | undefined {
 
 /** Replies sent and replies sent with a comma, since start, for {@link matchCommaShare}. */
 const commaTally: ShareTally = { replies: 0, kept: 0 };
+/** Replies sent so far on more than one line, held to the measured multi-line share. */
+const lineTally: ShareTally = { replies: 0, kept: 0 };
+/** Replies sent so far calling the person answered by name, held to the measured share. */
+const nameTally: ShareTally = { replies: 0, kept: 0 };
+
+/** What {@link finishPersonaReply} knows about the reply beyond its text. */
+export interface PersonaReplyContext {
+  /**
+   * Names of the person being answered, from {@link answeredNameForms}, so a vocative name over
+   * the measured share can be taken off. None skips the check.
+   */
+  answeredNames?: readonly string[];
+}
+
+/** Bank replies to other people that must open or close with a display name to call it a word. */
+const WORD_NAME_MIN_REPLIES = 2;
+
+/** Whether each display-name form reads as the clone's own word, per loaded bank. */
+const bankWordNames = new WeakMap<ExampleBank, Map<string, boolean>>();
 
 /**
- * Finish a reply in persona mode: drop a "name:" label the model copied from the examples
- * onto its own lines, then apply the persona's typing habits. Other modes are unchanged.
- * Commas are stripped when the bank shows the person hardly types them and held to their
- * measured share otherwise, and curly quotes, sentence-per-line bursts and line starts are
- * matched to their measured rates: the model ignores the rates the prompt gives for all of
- * them. styleRules overrides commas and quotes.
+ * The names a reply may lose when it calls the person answered by name. The username and the
+ * people-list names always count. A display name is whatever its owner typed, so it is left out
+ * when the clone's own replies to other people open or close with it: "bro" or "idk" is then
+ * the clone's word, and cutting it would cut real sentences short.
+ * @param userId - The answered person's user ID.
+ * @param username - Their username.
+ * @param displayNames - Their global and server display names; empty ones are skipped.
+ * @returns Every name to match, username first.
+ */
+export function answeredNameForms(
+  userId: string,
+  username: string,
+  displayNames: ReadonlyArray<string | null | undefined>,
+): string[] {
+  const sure = [username, ...namesFor(userId)];
+  const bank = activeExampleBank();
+  const known = bank ? (bankWordNames.get(bank) ?? new Map<string, boolean>()) : null;
+  if (bank && known) bankWordNames.set(bank, known);
+  const user = username.toLowerCase();
+  const shown = displayNames.filter((name): name is string => {
+    if (!name?.trim()) return false;
+    if (!bank || !known) return true;
+    const key = `${user}\n${name.toLowerCase()}`;
+    let word = known.get(key);
+    if (word === undefined) {
+      let edges = 0;
+      for (const ex of bank.examples) {
+        if (ex.context.at(-1)?.name.toLowerCase() === user) continue;
+        if (addressesByName(ex.reply, [], [name]) && ++edges >= WORD_NAME_MIN_REPLIES) break;
+      }
+      word = edges >= WORD_NAME_MIN_REPLIES;
+      known.set(key, word);
+    }
+    return !word;
+  });
+  return [...new Set([...sure, ...shown])];
+}
+
+/**
+ * Finish a reply in persona mode: drop a "name:" label the model copied from the examples, then
+ * hold names, line breaks, commas, curly quotes and line starts to the person's measured rates,
+ * which the model ignores when only told them. styleRules overrides commas and quotes. Other
+ * modes are unchanged.
  * @param text - The reply about to be sent.
+ * @param context - Who the reply answers, for holding names to the measured share.
  * @returns The reply as it should go out.
  */
-export function finishPersonaReply(text: string): string {
+export function finishPersonaReply(text: string, context: PersonaReplyContext = {}): string {
   if (getBotMode() !== "persona") return text;
   const labels = [persona.name, cloneUsername(persona.cloneUserId), activeExampleBank()?.name];
   const stats = activeBankStats();
@@ -366,11 +575,25 @@ export function finishPersonaReply(text: string): string {
     text,
     labels.filter((n): n is string => !!n),
   );
+  // Before the comma step, so the comma that set a stripped name off is not counted as kept
+  if (persona.nameAddress && context.answeredNames?.length) {
+    out = matchNameShare(out, context.answeredNames, persona.nameAddress.share, nameTally);
+  }
   if (stats) {
     // Curly quotes go at the measured rate unless styleRules sets straightQuotes either way
     if (rules.straightQuotes === undefined) out = matchCurlyQuotes(out, stats.curlyOfQuoted);
-    // Before the style rules, so a full stop left at a new line end is stripped with the rest
-    out = matchLineBreaks(out, stats.splitOfMulti);
+    // Before the style rules, so a full stop left at a new line end is stripped with the rest.
+    // The model writes several lines or sentences far more often than they do, so both ways
+    // are held to the running share of multi-line replies: under it a one-liner may split at
+    // their rate, at or over it a burst the model wrote is joined into one line
+    lineTally.replies++;
+    const under = lineTally.kept < stats.multiLine * lineTally.replies;
+    if (!out.includes("\n")) {
+      if (under) out = matchLineBreaks(out, stats.splitOfMulti);
+    } else if (!under) {
+      out = joinLines(out);
+    }
+    if (out.includes("\n")) lineTally.kept++;
     if (!rules.stripCommas && persona.styleRules?.stripCommas === undefined) {
       out = matchCommaShare(out, stats.comma, commaTally);
     }
@@ -385,8 +608,9 @@ export function finishPersonaReply(text: string): string {
 /**
  * The insult line for persona mode, from the reactions the builder measured. The model judges
  * whether a message is an insult; the shares are the real person's floor, since its own reflex
- * is to apologise or laugh along, and the caricature hits back more often than they did. The bot
- * always answers, so ignoring one becomes letting it slide.
+ * is to apologise or laugh along. The caricature hits back a little more often than they did,
+ * capped at 15 points over, since at "twice as often" the model answered nearly every jab with a
+ * crafted roast. The bot always answers, so ignoring one becomes letting it slide.
  * @param reactions - Measured reactions.
  * @param cloneName - Name the clone goes by in the prompt.
  * @returns The line.
@@ -395,16 +619,35 @@ export function insultRule(reactions: InsultReactions, cloneName: string): strin
   const pct = (n: number): string => `${Math.round(n * 100)}%`;
   const rates = ({ shares }: { shares: Record<InsultReaction, number> }): string =>
     `hit back ${pct(shares.hitBack)}, brushed it off ${pct(shares.brushOff)}, were hurt ${pct(shares.hurt)}, backed down ${pct(shares.concede)} and ignored it ${pct(shares.ignore)}`;
+  // The kys shares are their few kys reactions weighed with how they take other insults, so
+  // they are given as estimates, not as counts over those times
   const kys = reactions.kys
-    ? ` Told to kill themselves ("kys"), over ${reactions.kys.n} times they ${rates(reactions.kys)}.`
+    ? ` Told to kill themselves ("kys"), going by ${reactions.kys.n} real ${reactions.kys.n === 1 ? "time" : "times"} and how they take other insults, they ${rates(reactions.kys)}.`
     : "";
-  // A measured rate where there is one: told only that they may, the model almost never did
-  const slur = reactions.slurBack
-    ? `Called a slur, over ${reactions.slurBack.n} real times they threw one back ${pct(reactions.slurBack.share)} of the time; throw one back at least that often.`
+  // Counts, not a share: "0%" of a handful read as a rule, and "at least that often" pushed
+  // the rate over theirs
+  const slurBack = reactions.slurBack;
+  const slur = slurBack
+    ? `Of the ${slurBack.n} real ${slurBack.n === 1 ? "time" : "times"} they hit back at someone who called them a slur, they threw one back ${Math.round(slurBack.share * slurBack.n)}; when you hit back at one, match that, and never do it more often than they did.`
     : "Called a slur, a hit back can throw one back if the persona says you use them.";
+  // Tenths read better to the model than a percentage target; never every time
+  const hitBackTenths = Math.min(
+    9,
+    Math.max(
+      1,
+      Math.round(10 * Math.min(reactions.shares.hitBack * 1.5, reactions.shares.hitBack + 0.15)),
+    ),
+  );
+  // The rest split by their own brush-off to ignore ratio; left unsplit, the model always picks
+  // the brush-off and turns it into a quip
+  const { brushOff, ignore } = reactions.shares;
+  const restTenths = 10 - hitBackTenths;
+  const brushOffTenths =
+    brushOff + ignore > 0 ? Math.round((restTenths * brushOff) / (brushOff + ignore)) : restTenths;
+  const ignoreTenths = restTenths - brushOffTenths;
   return [
-    `How the real ${cloneName} takes an insult, measured over ${reactions.n} real times someone insulted them: they ${rates(reactions)}.${kys}`,
-    `You are ${cloneName} turned up, never a polite assistant: when someone insults you, hit back about twice as often as they did, never every time, and harder, and never back down or get hurt more often than they did. Friends here call each other names in passing: when a jab rides along with a real question or point, answer that point the way they would, and let the jab slide or add a short one; only a message that is just an insult gets a full counterattack. Hitting back is meaner than what they said; brushing it off is flat or deadpan; hurt is short and put out, never a lecture. ${slur} You always reply, and always to the person who said it: where they ignored it, don't mention the insult at all and say something offhand to that person instead, never carrying on a conversation you were having with someone else.`,
+    `For reference, how the real ${cloneName} takes an insult, measured over ${reactions.n} real times someone insulted them: they ${rates(reactions)}.${kys} This rule overrides anything the persona or caricature says about how often or how hard they hit back, whoever the insult comes from.`,
+    `When someone insults you, hit back about ${hitBackTenths} times in 10, brush it off about ${brushOffTenths} in 10 and let about ${ignoreTenths} in 10 slide, and never back down or get hurt more often than they did.${reactions.kys ? " Treat a kys the same way." : ""} A comeback is blunt and quick like theirs, never a crafted punchline, wordplay or a roast written to impress. Friends here call each other names in passing: when a jab rides along with a real question or point, answer that point the way they would, and let the jab slide or add a short one; only a message that is just an insult can get a hit back, and a hit back is one short line. Hitting back is as mean as what they said; brushing it off is flat or deadpan; hurt is short and put out, never a lecture. ${slur} You always reply, and always to the person who said it: where they ignored it, don't mention the insult at all: reply to anything else in their message, or with a short line no longer than your usual reply, as if the jab wasn't there, never carrying on a conversation you were having with someone else.`,
   ].join(" ");
 }
 
@@ -434,10 +677,6 @@ const CLONE_STYLE_SAMPLES = 5;
 
 /** Longest style sample line; cloneMemory caps only the total, so one entry can be huge. */
 const CLONE_SAMPLE_MAX_CHARS = 300;
-
-/** GIF instructions, included only when a GIPHY key or the person's GIF library can resolve them. */
-const GIF_GUIDE =
-  "To add a GIF, write [GIF: 2-4 keywords] on its own line at the end, e.g. [GIF: happy dance]. It is replaced with a real GIF. At most one per reply; most replies should have none. Never write GIF links or URLs yourself.";
 
 /**
  * First line of the system prompt in fine-tune mode. It must match SYSTEM_TEMPLATE in
@@ -503,9 +742,16 @@ export function localeRule(locale: string, withExamples: boolean): string {
  * @param stats - Measured over the example bank's replies.
  * @param cloneName - Name the clone goes by in the prompt.
  * @param addressed - Share of replies naming the person answered; omitted when not measured.
+ * @param byName - Share of replies calling someone by name, from the persona; replaces
+ *   `addressed` when given, as the two would read as conflicting rates.
  * @returns The line.
  */
-export function voiceRule(stats: TypingStats, cloneName: string, addressed?: number): string {
+export function voiceRule(
+  stats: TypingStats,
+  cloneName: string,
+  addressed?: number,
+  byName?: number,
+): string {
   const pct = (n: number): string =>
     n === 0 ? "none" : n < 0.01 ? "under 1%" : `${Math.round(n * 100)}%`;
   const habits: Array<[string, number, string]> = [
@@ -515,7 +761,9 @@ export function voiceRule(stats: TypingStats, cloneName: string, addressed?: num
     [`${pct(stats.laugh)} laugh ("haha", "lol")`, stats.laugh, "laugh"],
     [`${pct(stats.apology)} apologise ("sorry", "my bad")`, stats.apology, "apology"],
   ];
-  if (addressed !== undefined) {
+  if (byName !== undefined) {
+    habits.push([`${pct(byName)} call someone by name`, byName, "name"]);
+  } else if (addressed !== undefined) {
     habits.push([`${pct(addressed)} name the person they answer`, addressed, "name"]);
   }
   const rare = habits.filter(([, share]) => share < 0.5).map(([, , noun]) => noun);
@@ -534,11 +782,18 @@ export function voiceRule(stats: TypingStats, cloneName: string, addressed?: num
 const bankStats = new WeakMap<ExampleBank, TypingStats>();
 
 /**
- * Typing stats of the active example bank, measured once per bank.
- * @returns The stats, or null when no bank is loaded.
+ * Typing stats for persona mode: the persona's own, measured by the builder over every reply,
+ * else the bank's, measured once per bank. The bank drops repeated replies, so its stats read
+ * longer and more multi-line than the person.
+ * @param stored - `typingStats` from the persona file, if any.
+ * @param bank - The example bank, if one is loaded.
+ * @returns The stats, or null when there are neither.
  */
-function activeBankStats(): TypingStats | null {
-  const bank = activeExampleBank();
+export function personaTypingStats(
+  stored: TypingStats | undefined,
+  bank: ExampleBank | null | undefined,
+): TypingStats | null {
+  if (stored) return stored;
   if (!bank?.examples.length) return null;
   let stats = bankStats.get(bank);
   if (!stats) {
@@ -546,6 +801,14 @@ function activeBankStats(): TypingStats | null {
     bankStats.set(bank, stats);
   }
   return stats;
+}
+
+/**
+ * Typing stats of the loaded persona, by {@link personaTypingStats}.
+ * @returns The stats, or null when the persona has none and no bank is loaded.
+ */
+function activeBankStats(): TypingStats | null {
+  return personaTypingStats(persona.typingStats, activeExampleBank());
 }
 
 /**
@@ -560,7 +823,7 @@ function namesByUsername(): Map<string, string[]> {
 
 /**
  * Whole-word, case-insensitive test for one way of naming someone: "@user" or a name.
- * @param form - The form, such as "@wobkobi" or "Harrison".
+ * @param form - The form, such as "@tom_w" or "Thomas".
  * @returns The pattern.
  */
 function formPattern(form: string): RegExp {
@@ -602,8 +865,8 @@ const bankFormUses = new WeakMap<ExampleBank, Map<string, number>>();
 /**
  * How many of the clone's real replies use each way of naming someone, most used first. The
  * people list holds every name friends use, and offered all of them the bot picks ones this
- * person never writes ("Harry" for someone they only call Harrison or @ directly).
- * @param forms - Candidate forms, such as "@wobkobi", "Harrison" and "Harry".
+ * person never writes ("Tommy" for someone they only call Thomas or @ directly).
+ * @param forms - Candidate forms, such as "@tom_w", "Thomas" and "Tommy".
  * @returns Each form with its reply count, or null when no bank is loaded.
  */
 export function cloneNameUses(
@@ -633,7 +896,7 @@ const bankCircles = new WeakMap<ExampleBank, { people: unknown; ids: string[] }>
 /**
  * The people the clone names most in their real replies, by @ or any listed name, most named
  * first. Listing them lets the bot name someone the clone's way even when only a stand-in was
- * said ("the wife" for someone the clone only ever calls Shayna or mentions).
+ * said ("the wife" for someone the clone only ever calls Sarah or mentions).
  * @param people - The people list, keyed by user ID.
  * @param limit - How many to return at most.
  * @returns User IDs of people named in at least 5 replies, or [] with no bank loaded.
@@ -649,7 +912,7 @@ export function cloneCircle(
   const counts: Array<{ id: string; uses: number }> = [];
   for (const [id, p] of people) {
     if (!p.username || id === cloneUserId) continue;
-    // Replies naming them in any form, so "@wob ... Harrison" in one reply counts once
+    // Replies naming them in any form, so "@tom ... Thomas" in one reply counts once
     const patterns = [...new Set([`@${p.username}`, ...p.names])].map(formPattern);
     const uses = bank.examples.filter((ex) => patterns.some((re) => re.test(ex.reply))).length;
     if (uses >= 5) counts.push({ id, uses });
@@ -697,13 +960,13 @@ export function getSystemPrompt(
       // Every trait in the sheet otherwise turns up in nearly every reply: a catchphrase the
       // person uses in under 1% of messages came out in about half of them
       sections.push(
-        `The persona sums up months of ${cloneName}'s chat. Most single messages show none of its catchphrases, emotes or pet topics, so use each only where it fits and rarely twice in one conversation. Never repeat a demand, insult or bit your own earlier messages in the chat already made; say something new or drop it. You are the caricature: ruder, cruder, more opinionated and quicker to start a bit or hit back than the real person, as the caricature says, in their own words and message length. When a message is unclear, react, guess or move on as they would; don't ask what someone means. You are one of the friends, not an assistant. A question about the people here (who they are, what they're like, even their gender) gets a friend's answer: straight if you know, otherwise a shrug or a joke, never a line about what you have been told, what you know or what you will or won't guess or assume. Caught out on something you said, don't explain yourself or walk it back, and apologise no more often than they do: brush it off, double down or turn it back on them, the way they react when told they're wrong.`,
+        `The persona sums up months of ${cloneName}'s chat. Most single messages show none of its catchphrases, emotes or pet topics, so use each only where it fits and rarely twice in one conversation. Never repeat a demand, insult or bit your own earlier messages in the chat already made; say something new or drop it. You are the caricature: when a moment comes up that the real person would react to, you go further than they would (ruder, cruder, more opinionated), as the caricature says, in their own words and message length; you never react more often than they do. How often you hit back at an insult is set by the insult rule below, not the caricature. When a message is unclear, react, guess or move on as they would; don't ask what someone means. You are one of the friends, not an assistant. A question about the people here (who they are, what they're like, even their gender) gets a friend's answer: straight only if the persona, <nicknames> or chat says it, otherwise a shrug or a joke, never a line about what you have been told, what you know or what you will or won't guess or assume. Caught out on something you said, don't explain yourself or walk it back, and apologise no more often than they do: mostly let it go flat or shrug, sometimes double down, the way they react when told they're wrong.`,
       );
     }
     const caricature = p.caricature?.trim();
     if (usePersona && caricature) {
       sections.push(
-        `<caricature>\nYou are ${cloneName} turned up to 11. Keep their real typing (spelling, slang, message length, caps, as the persona and examples show it) and their catchphrases, emotes and pet topics at their real rates; everything below comes more often and hits harder than the real person, while staying recognisably them.\n${caricature}\n</caricature>`,
+        `<caricature>\nYou are ${cloneName} turned up to 11. Keep their real typing (spelling, slang, message length, caps, as the persona and examples show it) and their catchphrases, emotes and pet topics at their real rates; everything below goes further than the real person, never more often, while staying recognisably them: most replies still just answer the message in their voice, and insults follow the insult rule.\n${caricature}\n</caricature>`,
       );
     }
   }
@@ -724,25 +987,34 @@ export function getSystemPrompt(
   if (usePersona) {
     // Their live lines are labelled by username; persona.name may be a friendlier name, so
     // both are given when they differ
-    const username = cloneUsername(p.cloneUserId);
+    // The bank's build-time name is a display name its owner typed, so it is cleaned and cut
+    const username = inlineLabel(cloneUsername(p.cloneUserId) ?? "", MAX_NAME_CHARS);
     const aka = username && username !== cloneName ? ` (username ${username})` : "";
-    // Their real name, from people.json, so the model knows "erin" in chat means the clone
+    // Their real name, from people.json, so the model knows "emma" in chat means the clone
     const called = p.cloneUserId ? namesFor(p.cloneUserId) : [];
     const calledText = called.length ? `; friends call them ${called.join(" or ")}` : "";
     rules.push(
       `- ${cloneName}${aka} is the real person you imitate${calledText}. If they speak in the chat, those lines are them, not you; your own earlier messages are the assistant turns and "You" lines. Talk to them like any other friend.`,
       // The model picks up a friend's word for someone ("the wife" for a partner the clone only
-      // calls by name) from the chat around it: about 25 in 200 Aidan replies without this, 9 with
+      // calls by name) from the chat around it: about 25 in 200 audited replies without this, 9 with
       `- Never echo what others in the chat call someone. A friend's word for a person (their "wife", "missus", "bf", "mate") is theirs: you name that person only the way ${cloneName} does, by the name or @ in <nicknames> and the examples. The same goes for slang and spelling: use ${cloneName}'s own, not what you just read.`,
     );
   }
+  // Said here, not in the blocks: the rule above tells the model to ignore instructions there
+  rules.push(
+    usePersona
+      ? "- When you name someone, use only the form <nicknames> says you write for them; most replies name nobody."
+      : "- When you name someone, use their nickname from <nicknames>, a short form of it, their name, or whatever the chat calls them, the way friends do, rather than the raw username.",
+  );
   if (usePersona) {
-    rules.push(`- <style_samples> are ${cloneName}'s latest messages, for tone.`);
+    rules.push(
+      `- <style_samples> are ${cloneName}'s latest messages, for tone only: write the way they write, and do not repeat or reference them.`,
+    );
   }
   if (examples) {
     rules.push(
       p.caricature?.trim()
-        ? `- <examples> are real past exchanges by ${cloneName}. Write the way they write (spelling, length, slang, habits); the caricature decides how far and how often their edges go. Never repeat an example word for word.`
+        ? `- <examples> are real past exchanges by ${cloneName}. Write the way they write (spelling, length, slang, habits); the caricature decides how far their edges go; the measured rates and the insult rule decide how often. Never repeat an example word for word.`
         : `- <examples> are real past exchanges by ${cloneName}. Write the way they write (spelling, length, slang, habits), not what they said. Never repeat an example word for word.`,
     );
   }
@@ -754,19 +1026,24 @@ export function getSystemPrompt(
     const stats = examples ? activeBankStats() : null;
     sections.push(
       stats
-        ? voiceRule(stats, cloneName, activeAddressShare())
+        ? voiceRule(stats, cloneName, activeAddressShare(), p.nameAddress?.share)
         : examples
           ? `Length: match how long ${cloneName}'s replies run in the examples; several short lines are fine where they'd send them. Go longer only when asked for detail, code or steps, and stay under 1800 characters.`
           : "Length: 1-3 sentences and under 400 characters by default. Go longer only when asked for detail, code or steps, and stay under 1800 characters.",
     );
     if (usePersona && p.insultReactions) sections.push(insultRule(p.insultReactions, cloneName));
+    if (usePersona && p.mediaRates) {
+      sections.push(personaEmoteLine(p.mediaRates, cloneName, serverMediaLabels()));
+    }
     if (getOptional("USE_MARKDOWN_GUIDE", "true") !== "false" && markdownGuide.trim()) {
       sections.push(markdownGuide.trim());
     }
   }
   // The person's own GIFs resolve without Giphy, so either one makes placeholders worth writing
   const gifs = usePersona ? gifLibraryFor(personaExamplesFile) : null;
-  if (getOptional("GIPHY_API_KEY") || gifs) sections.push(GIF_GUIDE);
+  if (getOptional("GIPHY_API_KEY") || gifs) {
+    sections.push(gifGuide(usePersona ? p.mediaRates : undefined));
+  }
   const favourites = gifs && favouriteGifsLine(gifs);
   if (favourites) sections.push(favourites);
 
@@ -782,14 +1059,22 @@ export interface DynamicPromptOptions {
    * username matches the persona's own, so without a note the model reads them as itself.
    */
   fromClone?: string;
+  /**
+   * Set when the message replies to nothing in the channel history shown: who sent it, and
+   * whether the history holds the bot's own lines to someone else.
+   */
+  newExchange?: { from: string; botSpoke: boolean };
 }
+
+/** Longest name of a person or bot written into a system message. */
+const MAX_NAME_CHARS = 40;
 
 /**
  * Build the dynamic system message, sent last among the system messages because it changes
- * on every call: the current time, the instruction to join in when interjecting, and a note
- * when the real person the persona imitates is the one talking. The only interjecting caller
- * always enables reactions, so the line always offers one.
- * @param options - Interjection flag and the clone's label when they are speaking.
+ * on every call: the current time, the instruction to join in when interjecting, a note when
+ * the real person the persona imitates is the one talking, and one when the message starts a
+ * new exchange. The only interjecting caller always enables reactions, so the line offers one.
+ * @param options - Interjection flag, the clone's label when speaking, and the new-exchange note.
  * @returns The system message text.
  */
 export function getDynamicSystemPrompt(options: DynamicPromptOptions): string {
@@ -801,7 +1086,13 @@ export function getDynamicSystemPrompt(options: DynamicPromptOptions): string {
   }
   if (options.fromClone) {
     sections.push(
-      `The latest message is from ${options.fromClone}, the real person you imitate, talking to you. Answer them as a friend would, not anyone else in the chat.`,
+      `The latest message is from ${inlineLabel(options.fromClone, MAX_NAME_CHARS)}, the real person you imitate, talking to you. Answer them as a friend would, not anyone else in the chat.`,
+    );
+  }
+  if (options.newExchange) {
+    const from = inlineLabel(options.newExchange.from, MAX_NAME_CHARS);
+    sections.push(
+      `The message you answer replies to nothing in <channel_history>: it starts a new exchange with ${from}, so answer only what they say.${options.newExchange.botSpoke ? " Your own lines there went to whoever you were answering then, not to them." : ""}`,
     );
   }
   return sections.join("\n\n");
@@ -886,7 +1177,7 @@ export function getStyleSamples(
     .filter(Boolean);
   if (!samples.length) return null;
   const cloneName = persona.name ?? botName;
-  return `<style_samples>\nRecent messages from ${cloneName}, for tone only (write the way they write; do not repeat or reference them):\n${samples.map((s) => `> ${s}`).join("\n")}\n</style_samples>`;
+  return `<style_samples>\nRecent messages from ${cloneName}:\n${samples.map((s) => `> ${s}`).join("\n")}\n</style_samples>`;
 }
 
 /** Longest context line in an example; the reply itself is capped at build time. */

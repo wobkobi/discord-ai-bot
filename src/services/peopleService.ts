@@ -5,7 +5,7 @@
 // filled in by hand and never touched by the bot. IDs survive username and nickname changes, so
 // an entry never goes stale on a rename:
 //   { "123456789012345678": { "username": "sam_99", "nickname": "Sammy", "names": ["Sam"],
-//     "about": "erin's brother; the group calls him the landlord" } }
+//     "about": "emma's brother; the group calls him the landlord" } }
 
 import { DATA_DIR } from "@/config/paths";
 import { ensureDir, withKeyLock, writeFileAtomic } from "@/utils/fileUtils";
@@ -140,8 +140,8 @@ export function aboutFor(userId: string): string | undefined {
 }
 
 /**
- * People from the list whose name appears in some text, so the model can tie "erin said"
- * to the right person even when Erin isn't in the conversation. A name matches as a whole
+ * People from the list whose name appears in some text, so the model can tie "emma said"
+ * to the right person even when Emma isn't in the conversation. A name matches as a whole
  * word, ignoring case; letters and digits on either side (including accented ones) rule a
  * match out, so "Sam" doesn't match "Samuel" or "salsam".
  * @param text - Text the model will see.

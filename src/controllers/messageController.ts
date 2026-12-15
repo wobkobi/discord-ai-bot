@@ -6,6 +6,7 @@ import { getBotMode } from "@/config/botMode";
 import type { AiClient } from "@/services/ai/client";
 import { followCloneMessage } from "@/services/bankCatchUp";
 import {
+  answeredNameForms,
   cloneCircle,
   cloneUserId,
   finishPersonaReply,
@@ -381,7 +382,7 @@ function mentionTargets(
 
 /**
  * Other names of the people {@link mentionTargets} finds, then of anyone from the people
- * list named in the thread or channel history, so "erin said" ties to Erin even when she
+ * list named in the thread or channel history, so "emma said" ties to Emma even when she
  * isn't in the conversation, then in persona mode the clone's most-named friends. Nicknames
  * come from the member cache, or the people list's last sighting for someone not cached; real
  * names and about notes come from the people list. People known only by username are left out.
@@ -696,7 +697,13 @@ async function replyInThread(
   }
 
   // Persona typing habits, applied before anything is stored so history matches what was sent
-  if (!failed) output = finishPersonaReply(output);
+  if (!failed) {
+    const answeredNames = answeredNameForms(message.author.id, message.author.username, [
+      message.author.globalName,
+      displayNameOf(message),
+    ]);
+    output = finishPersonaReply(output, { answeredNames });
+  }
 
   // Only the sent text carries <@id> tags; history and memory keep "@Name", since stored
   // mention tags are stripped from the prompt and the model would lose who was named
@@ -705,7 +712,9 @@ async function replyInThread(
   // keeps each person to one ping per reply
   const linked = new Set<string>();
   const linkedOutput = mapOutsideCode(output, (prose) => linkMentions(prose, people, linked));
-  const sent = await replyChunked(message, linkedOutput, attachments, sticker?.id);
+  // A persona's lines go out as separate messages, the way the real person sends a burst
+  const byLine = !failed && getBotMode() === "persona";
+  const sent = await replyChunked(message, linkedOutput, attachments, sticker?.id, byLine);
   const [first] = sent;
   if (!first) {
     logger.warn(`[messageController] Empty reply for message ${message.id}; nothing sent`);
