@@ -30,6 +30,18 @@ export interface ChatRequest {
   json?: boolean;
   /** End-user tag OpenAI uses for abuse monitoring; other providers ignore it. */
   user?: string;
+  /**
+   * Cache the prompt up to the end of the first system message, for callers that send the
+   * same one many times (the reply path, batched labelling). Left off, nothing is written to
+   * the cache: a one-off prompt would pay the write price and never be read back.
+   */
+  cachePrefix?: boolean;
+  /**
+   * With {@link ChatRequest.cachePrefix}, a second cache point after this many leading system
+   * messages, for text that is the same across one server's replies but not across servers
+   * (its emote and sticker rosters). Ignored when under 2 or past the system messages.
+   */
+  cacheSystemCount?: number;
 }
 
 /** Why the model stopped, as the AI SDK reports it. */
@@ -39,7 +51,8 @@ export type FinishReason = "stop" | "length" | "content-filter" | "other";
 export interface ChatResult {
   text: string;
   finish: FinishReason;
-  usage: { input?: number; output?: number };
+  /** Token counts; `cacheRead` and `cacheWrite` are the parts of `input` read from and written to the prompt cache. */
+  usage: { input?: number; output?: number; cacheRead?: number; cacheWrite?: number };
 }
 
 /** An embedding request. */
@@ -95,6 +108,12 @@ const OPENAI_REASONING_RE = /^(?:ft:)?(?:o\d|gpt-[56])/i;
  * "medium", which makes a chat reply slower and dearer for no gain.
  */
 const OPENAI_NO_REASONING_RE = /^(?:ft:)?gpt-6/i;
+
+/**
+ * OpenAI models with prompt-cache options (GPT-5.6 and later). In explicit mode they cache
+ * only blocks marked with a breakpoint, instead of writing every prompt to the cache.
+ */
+const OPENAI_CACHE_OPTIONS_RE = /^(?:ft:)?gpt-(?:6|5\.(?:[6-9]|\d{2}))/i;
 
 /**
  * Providers that map the SDK's provider-neutral `reasoning` setting onto their own, and send
@@ -247,9 +266,12 @@ function narrowFinish(reason: string): FinishReason {
 function openaiOptions(
   modelId: string,
   req: ChatRequest,
-): Record<string, string | number | boolean> {
+): Record<string, string | number | boolean | Record<string, string>> {
   const reasoning = OPENAI_REASONING_RE.test(modelId);
   return {
+    // Implicit mode writes every prompt to the cache and bills the write, and most prompts
+    // here are never sent again; explicit mode caches only what cacheOptions marks
+    ...(OPENAI_CACHE_OPTIONS_RE.test(modelId) ? { promptCacheOptions: { mode: "explicit" } } : {}),
     // Sent as max_completion_tokens, which reasoning models require and the rest accept
     maxCompletionTokens: req.maxTokens,
     // The SDK only knows the reasoning traits of models it lists, and a fine-tune id or an
@@ -264,8 +286,9 @@ function openaiOptions(
 
 /**
  * Prompt-cache marker for the static system message, on providers that only cache when asked:
- * Claude directly, through OpenRouter or on Bedrock (Nova too). Other providers cache
- * automatically or not at all, and a Bedrock model without caching may reject the marker.
+ * Claude directly, through OpenRouter or on Bedrock (Nova too), and OpenAI models sent in
+ * explicit mode. Other providers cache automatically or not at all, and a Bedrock model
+ * without caching may reject the marker.
  * @param provider - Provider id.
  * @param modelId - Model id within the provider.
  * @returns The provider options, or undefined when the provider needs none.
@@ -275,6 +298,9 @@ function cacheOptions(
   modelId: string,
 ): SystemModelMessage["providerOptions"] | undefined {
   if (provider === "anthropic") return { anthropic: { cacheControl: { type: "ephemeral" } } };
+  if (OPENAI_OPTION_PROVIDERS.has(provider) && OPENAI_CACHE_OPTIONS_RE.test(modelId)) {
+    return { openai: { promptCacheBreakpoint: { mode: "explicit" } } };
+  }
   if (provider === "openrouter" && modelId.startsWith("anthropic/")) {
     return { openrouter: { cacheControl: { type: "ephemeral" } } };
   }
@@ -310,7 +336,7 @@ export function createAiClient(
       const { provider, modelId } = parseModelSpec(req.model);
       const leading = req.messages.findIndex((m) => m.role !== "system");
       const systemCount = leading === -1 ? req.messages.length : leading;
-      const cache = cacheOptions(provider, modelId);
+      const cache = req.cachePrefix ? cacheOptions(provider, modelId) : undefined;
       const system = req.messages
         .slice(0, systemCount)
         .map((m) => toModelMessage(m) as SystemModelMessage);
@@ -322,8 +348,11 @@ export function createAiClient(
           : system.map((m, i) => ({
               ...m,
               // The first system message is the static prompt, identical per bot and mode, so
-              // a cache marker there covers everything up to it
-              ...(i === 0 && cache ? { providerOptions: cache } : {}),
+              // a cache marker there covers everything up to it; a second marker closes the
+              // per-server text after it
+              ...(cache && (i === 0 || i === (req.cacheSystemCount ?? 0) - 1)
+                ? { providerOptions: cache }
+                : {}),
             }));
       const messages = req.messages.slice(systemCount).map(toModelMessage);
       const isOpenAI = OPENAI_OPTION_PROVIDERS.has(provider);
@@ -351,7 +380,12 @@ export function createAiClient(
         return {
           text: result.text,
           finish: narrowFinish(result.finishReason),
-          usage: { input: result.usage.inputTokens, output: result.usage.outputTokens },
+          usage: {
+            input: result.usage.inputTokens,
+            output: result.usage.outputTokens,
+            cacheRead: result.usage.inputTokenDetails?.cacheReadTokens,
+            cacheWrite: result.usage.inputTokenDetails?.cacheWriteTokens,
+          },
         };
       } catch (err) {
         // A JSON request whose text does not parse still has text, which the caller checks
