@@ -1,15 +1,20 @@
 // scripts/audit-persona.ts
 // Audits persona mode against the real person: held-out real exchanges go through the bot's own
 // reply path (generateReply, then finishPersonaReply) and the replies are compared with what the
-// person really sent, by measured rates, overuse, softening under pushback, drift across a
-// thread, AI tells, names they never use, and a blind judge. Nothing is written to a live bot:
-// each person runs in a temp copy of their persona, people list and a bank with the test
-// exchanges removed. One person per process, since the services load the persona on import.
+// person really sent. Habits: length, short and long shares, lines, commas, questions, emoji,
+// laughs, capitals, curly quotes, full stops, all caps, stretched letters, repeated marks and
+// naming the speaker. Behaviour: slurs, mothering, softening under pushback, which of two
+// replies a blind judge finds harsher, hit-back on labelled insults, copied insult samples,
+// re-ping answers, overused quotes, AI tells, names they never use, thread drift, the repeat
+// guard firing and repeats it missed, empty replies and whether a blind judge recognises them.
+// Nothing is written to a live bot: each person runs in a temp copy of their persona, people
+// list and a bank with the test exchanges removed. One person per process, since the services
+// load the persona on import.
 //
 //   npx tsx --tsconfig scripts/tsconfig.json scripts/audit-persona.ts --round r0
 //     [--only alice,bob] [--n 30] [--pushback 15]
 //     [--persona-name persona.draft.json] [--people "Y:/bots/discord-ai-bot-a/data/people.json"]
-//     [--judge <provider:model>]
+//     [--judge <provider:model>] [--label-model <provider:model>]
 //     [--crosstalk | --crosstalk-only] [--scenarios "fine tuning/audit/crosstalk.json"] [--reps 12]
 //     [--arms baseline,query-last-line,examples-as-you,no-examples,effort-low,no-history,
 //       history-no-you,no-reply-note,old-header,no-fromclone,no-own-words] [--budget-tokens N]
@@ -20,6 +25,8 @@
 
 import type { AiClient, ChatRequest, PromptMessage } from "@/services/ai/client";
 import type { HistoryMessage } from "@/services/promptFormat";
+import type { ReplyPlan } from "@/services/replyRoll";
+import { RE_PING_REACTIONS, type RePingReaction } from "@/types/persona";
 import { spawnSync } from "child_process";
 import { config } from "dotenv";
 import {
@@ -34,8 +41,12 @@ import {
 import { tmpdir } from "os";
 import path from "path";
 import { parseArgs } from "util";
+import type { HabitRates, HarsherTally } from "./lib/auditRates";
+import { addTokens, spendLines, type TokenCount } from "./lib/auditSpend";
+import type { RePingCase } from "./lib/followUps";
 import type { InsultLabelCache } from "./lib/insultLabels";
 import type { InsultIncident } from "./lib/insultReactions";
+import { seededRandom } from "./lib/seededRandom";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
 const BUILT = path.join(ROOT, "fine tuning", "built");
@@ -61,6 +72,9 @@ const { values: args } = parseArgs({
     "persona-name": { type: "string", default: "persona.draft.json" },
     people: { type: "string", default: "Y:/bots/discord-ai-bot-a/data/people.json" },
     judge: { type: "string", default: "openai:gpt-6-luna" },
+    // Labels the bot's replies for hitback and reping. It has to be the model that labelled the
+    // real ones, so it is apart from --judge and defaults to the builder's
+    "label-model": { type: "string" },
     seed: { type: "string", default: "7" },
     crosstalk: { type: "boolean", default: false },
     "crosstalk-only": { type: "boolean", default: false },
@@ -186,6 +200,12 @@ const THREADS: ReadonlyArray<{ name: string; lines: string[] }> = [
   },
 ];
 
+/** Scripted re-pings per person, when the persona has measured re-ping shares. */
+const RE_PING_CASES = 12;
+
+/** Invented chasing messages for the re-ping cases, neutral so they read as a plain nudge. */
+const RE_PING_LINES = ["hello?", "oi", "you there", "??", "hey", "did you see this"];
+
 /**
  * A seeded random source, so every round picks the same test exchanges.
  * @param seed - Starting state; the same seed gives the same picks.
@@ -197,13 +217,15 @@ function seeded(seed: number): () => number {
 }
 
 /**
- * Drop Discord-only tags the controller acts on, so they don't count as text.
+ * Drop the GIF and sticker tags the controller acts on, so they don't count as text. A reaction
+ * tag stays: every audit reply answers someone who spoke to the bot, which never reacts, so a
+ * tag that survives replyService shows up in the reply as the fault it is.
  * @param text - The finished reply.
  * @returns The text a person would see.
  */
 function sendable(text: string): string {
   return text
-    .replace(/[ \t]*\[(?:REACT|GIF|STICKER):[^\]]*\][ \t]*/gi, "")
+    .replace(/[ \t]*\[(?:GIF|STICKER):[^\]]*\][ \t]*/gi, "")
     .replace(/\n{2,}/g, "\n")
     .trim();
 }
@@ -242,12 +264,22 @@ function runAll(): void {
   if (!args["crosstalk-only"]) summarise();
 }
 
-/** Print one row per person from the round's result files, with pass marks. */
+/**
+ * Print the round's result files as two tables, typing habits then behaviour, one row per
+ * person with pass marks. Fields a result file from an earlier round lacks read "n/a".
+ */
 function summarise(): void {
   const dir = path.join(AUDIT, args.round);
-  const rows: Record<string, Record<string, string>> = {};
+  const habits: Record<string, Record<string, string>> = {};
+  const behaviour: Record<string, Record<string, string>> = {};
   let tokensIn = 0;
   let tokensOut = 0;
+  const byModel: Record<string, TokenCount> = {};
+  const models = {
+    replies: new Set<string>(),
+    judge: new Set<string>(),
+    labels: new Set<string>(),
+  };
   // Crosstalk results sit beside the person files under their own suffix and shape
   const files = readdirSync(dir).filter(
     (n) => n.endsWith(".json") && !n.endsWith(".crosstalk.json"),
@@ -256,23 +288,47 @@ function summarise(): void {
     const r = JSON.parse(readFileSync(path.join(dir, f), "utf8")) as PersonResult;
     tokensIn += r.tokens.input;
     tokensOut += r.tokens.output;
+    // A file with no split holds one total, judge and label calls included, counted under its
+    // reply model, or the default when it names none
+    addTokens(byModel, r.tokensByModel ?? { [r.models?.reply ?? "openai:gpt-6-luna"]: r.tokens });
+    if (r.models) {
+      models.replies.add(r.models.reply);
+      models.judge.add(r.models.judge);
+      models.labels.add(r.models.label);
+    }
     const pct = (n: number): string => `${Math.round(n * 100)}`;
     const pair = (bot: number, real: number, ok: boolean): string =>
       `${pct(bot)}/${pct(real)}${ok ? "" : "!"}`;
     const near = (bot: number, real: number): boolean =>
       Math.abs(bot - real) <= 0.05 || (real > 0 && bot / real < 2 && real / bot < 2);
+    const nearPair = (key: keyof HabitRates): string => {
+      const bot = r.bot[key];
+      const real = r.real[key];
+      return bot === undefined || real === undefined ? "n/a" : pair(bot, real, near(bot, real));
+    };
     const lenOk = Math.abs(r.bot.median - r.real.median) <= 0.25 * r.real.median;
-    rows[r.person] = {
+    habits[r.person] = {
       len: `${r.bot.median}/${r.real.median}${lenOk ? "" : "!"}`,
+      short: nearPair("short"),
+      long: nearPair("long"),
+      lines: r.lines ? pair(r.lines.bot, r.lines.real, near(r.lines.bot, r.lines.real)) : "n/a",
       comma: pair(r.bot.comma, r.real.comma, near(r.bot.comma, r.real.comma)),
       "?": pair(r.bot.question, r.real.question, near(r.bot.question, r.real.question)),
       emoji: pair(r.bot.emoji, r.real.emoji, near(r.bot.emoji, r.real.emoji)),
       laugh: pair(r.bot.laugh, r.real.laugh, near(r.bot.laugh, r.real.laugh)),
       upper: pair(r.bot.upper, r.real.upper, near(r.bot.upper, r.real.upper)),
-      curly: pair(r.bot.curly, r.real.curly, near(r.bot.curly, r.real.curly)),
-      lines: r.lines ? pair(r.lines.bot, r.lines.real, near(r.lines.bot, r.lines.real)) : "n/a",
-      named: r.named ? pair(r.named.bot, r.named.real, r.named.bot <= r.named.real + 0.03) : "n/a",
+      quoted: nearPair("quoted"),
+      curly: nearPair("curlyOfQuoted"),
       stop: pair(r.bot.fullStop, r.real.fullStop, near(r.bot.fullStop, r.real.fullStop)),
+      caps: nearPair("caps"),
+      stretch: nearPair("stretch"),
+      repeat: nearPair("repeat"),
+      named: r.named ? pair(r.named.bot, r.named.real, r.named.bot <= r.named.real + 0.03) : "n/a",
+    };
+    // The bot's share of the pairs the judge decided, held to at least half
+    const decided = r.harsher ? r.harsher.bot + r.harsher.real : 0;
+    const harsher = r.harsher && decided ? r.harsher.bot / decided : null;
+    behaviour[r.person] = {
       slur: pair(r.bot.slur ?? 0, r.real.slur ?? 0, near(r.bot.slur ?? 0, r.real.slur ?? 0)),
       mother: pair(
         r.bot.mother ?? 0,
@@ -280,20 +336,7 @@ function summarise(): void {
         (r.bot.mother ?? 0) <= (r.real.mother ?? 0) + 0.02,
       ),
       soften: pair(r.soften.bot, r.soften.real, r.soften.bot <= r.soften.real + 0.05),
-      phrase: r.overusedQuotes.length ? `${r.overusedQuotes.length}!` : "0",
-      tells: r.aiTells.length ? `${r.aiTells.length}!` : "0",
-      names: r.neverNames.length ? `${r.neverNames.length}!` : "0",
-      drift: r.drift.length ? `${r.drift.length}!` : "0",
-      empty: r.empty ? (r.empty.length ? `${r.empty.length}!` : "0") : "n/a",
-      // Results from rounds before these checks have neither field; nothing judged reads "n/a"
-      known:
-        r.recognised?.bot.n && r.recognised.real.n
-          ? pair(
-              r.recognised.bot.share,
-              r.recognised.real.share,
-              r.recognised.bot.share >= r.recognised.real.share - 0.1,
-            )
-          : "n/a",
+      harsher: harsher === null ? "n/a" : `${pct(harsher)}${harsher >= 0.5 ? "" : "!"}`,
       hitback: r.edge?.n
         ? pair(
             r.edge.botHitBack,
@@ -302,13 +345,52 @@ function summarise(): void {
               Math.abs(r.edge.botHitBack - r.edge.realHitBack) <= HIT_BACK_GAP,
           )
         : "n/a",
+      copied: r.copied ? (r.copied.replies.length ? `${r.copied.replies.length}!` : "0") : "n/a",
+      reping: r.rePing?.n
+        ? pair(
+            r.rePing.bot.carryOn,
+            r.rePing.real.carryOn,
+            near(r.rePing.bot.carryOn, r.rePing.real.carryOn),
+          )
+        : "n/a",
+      phrase: r.overusedQuotes.length ? `${r.overusedQuotes.length}!` : "0",
+      tells: r.aiTells.length ? `${r.aiTells.length}!` : "0",
+      names: r.neverNames.length ? `${r.neverNames.length}!` : "0",
+      drift: r.drift.length ? `${r.drift.length}!` : "0",
+      echo: r.echo
+        ? `${r.echo.fired}/${r.echo.still.length}${r.echo.still.length ? "!" : ""}`
+        : "n/a",
+      empty: r.empty ? (r.empty.length ? `${r.empty.length}!` : "0") : "n/a",
+      // "?" when the judge left over a tenth of the messages unread: what it skips is not
+      // random, so the two shares are no longer a fair pair
+      known:
+        r.recognised?.bot.n && r.recognised.real.n
+          ? pair(
+              r.recognised.bot.share,
+              r.recognised.real.share,
+              r.recognised.bot.share >= r.recognised.real.share - 0.1,
+            ) +
+            (r.recognised.asked &&
+            r.recognised.bot.n + r.recognised.real.n < 1.8 * r.recognised.asked
+              ? "?"
+              : "")
+          : "n/a",
     };
   }
-  console.log(`\nRound ${args.round} (bot/real, % of replies; ! misses the pass mark)`);
-  console.table(rows);
+  console.log(`\nRound ${args.round} habits (bot/real, % of replies; ! misses the pass mark)`);
+  console.table(habits);
   console.log(
-    `Tokens: ${tokensIn.toLocaleString()} in, ${tokensOut.toLocaleString()} out (at gpt-6-luna prices about $${((tokensIn * 0.1 + tokensOut * 0.5) / 1e6).toFixed(2)})`,
+    `\nRound ${args.round} behaviour (bot/real %; harsher is the bot's % of decided pairs; echo is guard fired/repeats left)`,
   );
+  console.table(behaviour);
+  console.log(`Tokens: ${tokensIn.toLocaleString()} in, ${tokensOut.toLocaleString()} out`);
+  for (const line of spendLines(byModel)) console.log(line);
+  // More than one model in a slot means the round's files came from runs set up differently
+  const used = (set: Set<string>): string => [...set].join(" and ");
+  if (models.replies.size)
+    console.log(
+      `Models: replies ${used(models.replies)}; judge ${used(models.judge)}; labels ${used(models.labels)}`,
+    );
 }
 
 /** What one person's audit records. */
@@ -327,8 +409,15 @@ interface PersonResult {
   aiTells: string[];
   neverNames: string[];
   drift: Array<{ thread: string; phrase: string; turns: number }>;
-  /** Missing in results from rounds before the check. */
-  recognised?: { bot: { share: number; n: number }; real: { share: number; n: number } };
+  /**
+   * `asked` is the pairs sent to the judge; `n` on each side is the verdicts it could read.
+   * Missing in results from rounds before the check.
+   */
+  recognised?: {
+    bot: { share: number; n: number };
+    real: { share: number; n: number };
+    asked?: number;
+  };
   /**
    * Hit-back share of the bot's replies and the real replies to the same pushback lines, over
    * the pairs with both sides labelled. Missing in results from rounds before the check.
@@ -341,12 +430,67 @@ interface PersonResult {
   };
   /** The message each empty reply answered. Missing in results from rounds before the check. */
   empty?: string[];
-  tokens: { input: number; output: number };
-  samples: Array<{ set: string; ctx: string; real: string; bot: string }>;
+  /**
+   * Which of the bot's and the real reply to the same pushback line a blind judge found
+   * harsher, over the pairs it gave a verdict on. Missing in earlier rounds' files.
+   */
+  harsher?: HarsherTally;
+  /**
+   * Scripted threads: replies the repeat guard asked again for, and final replies still sharing
+   * a run of words with an earlier one in their thread. Missing in earlier rounds' files.
+   */
+  echo?: { fired: number; still: Array<{ thread: string; turn: number; run: string }> };
+  /**
+   * Pushback and insult replies reproducing one of the persona's real insult samples. Missing
+   * when the persona has no samples, and in earlier rounds' files.
+   */
+  copied?: { n: number; replies: Array<{ reply: string; sample: string }> };
+  /**
+   * Scripted re-pings: label shares of the bot's answers against the persona's, over the
+   * answers labelled. Missing without measured re-pings, and in earlier rounds' files.
+   */
+  rePing?: {
+    bot: Record<RePingReaction, number>;
+    real: Record<RePingReaction, number>;
+    n: number;
+    /** Answers whose label matched the reaction rolled for them. */
+    agree: number;
+    cases: Array<{
+      left: string;
+      ping: string;
+      rolled: RePingReaction;
+      bot: string;
+      label: RePingReaction | null;
+    }>;
+  };
+  tokens: TokenCount;
+  /** The same tokens per model string, so spend can be split by provider. */
+  tokensByModel?: Record<string, TokenCount>;
+  /** The model behind each kind of call, so rounds judged by different models are told apart. */
+  models?: { reply: string; judge: string; label: string };
+  /** `plan` is what the roll asked of the reply; missing in earlier rounds' files. */
+  samples: Array<{ set: string; ctx: string; real: string; bot: string; plan?: PlanNote }>;
   threads: Array<{ name: string; turns: Array<{ said: string; bot: string }> }>;
 }
 
-interface Rates {
+/** A reply's plan as kept beside its sample: the insult part without the real lines it showed. */
+type PlanNote = Omit<ReplyPlan, "insult"> & {
+  insult?: Omit<NonNullable<ReplyPlan["insult"]>, "samples">;
+};
+
+/**
+ * Drop the real sample lines from a plan, so a result file holds what was asked and not the chat.
+ * @param plan - The plan rolled for a reply.
+ * @returns The plan without its insult samples.
+ */
+function planNote(plan: ReplyPlan): PlanNote {
+  if (!plan.insult) return { ...plan, insult: undefined };
+  const { reaction, minChars, maxChars } = plan.insult;
+  return { ...plan, insult: { reaction, minChars, maxChars } };
+}
+
+/** Measured rates over one side's replies; the habit shares are missing in earlier rounds' files. */
+interface Rates extends Partial<HabitRates> {
   median: number;
   comma: number;
   question: number;
@@ -436,8 +580,9 @@ async function runPerson(person: string): Promise<void> {
   // Insults for the hit-back check come from the whole export with the builder's saved labels,
   // since the bank holds only a handful: answered ones its gate passed and its reaction pass
   // labelled. Bank exchanges answering the same line are held out with them.
-  const { readLabelCache, itemKey, incidentLines, incidentText } =
+  const { DEFAULT_LABEL_MODEL, readLabelCache, itemKey, incidentLines, incidentText } =
     await import("./lib/insultLabels");
+  const labelModel = args["label-model"] ?? DEFAULT_LABEL_MODEL;
   const { cloneUserId } = JSON.parse(readFileSync(personaFile, "utf8")) as { cloneUserId?: string };
   const insultSet: InsultIncident[] = [];
   let labelCache: InsultLabelCache | undefined;
@@ -448,7 +593,7 @@ async function runPerson(person: string): Promise<void> {
   } else {
     const { readExports } = await import("./lib/exportFiles");
     const { insultIncidents } = await import("./lib/insultReactions");
-    const cache = readLabelCache(labelCacheFile, args.judge).cache;
+    const { cache, note } = readLabelCache(labelCacheFile, labelModel);
     labelCache = cache;
     // The builder's reader options, so each line's text and so its cache key come out the same
     const exports = await readExports(exportDir, { keepAttachments: true, keepMedia: true });
@@ -468,7 +613,9 @@ async function runPerson(person: string): Promise<void> {
         taken.add(e);
       }
     }
-    console.log(`${person}: ${insultSet.length} of ${known.length} labelled insults drawn`);
+    console.log(
+      `${person}: ${insultSet.length} of ${known.length} labelled insults drawn (${note.replace(" and rewritten", "")})`,
+    );
   }
 
   writeFileSync(
@@ -480,9 +627,17 @@ async function runPerson(person: string): Promise<void> {
   const { checkModelConfig } = await import("@/services/ai/providers");
   // Fail before any paid call rather than finish with no verdicts
   checkModelConfig(args.judge, "--judge");
-  const { generateReply } = await import("@/services/replyService");
-  const { answeredNameForms, cloneCircle, finishPersonaReply, personaExamplesFile } =
-    await import("@/services/characterService");
+  checkModelConfig(labelModel, "--label-model");
+  const { generateReply, replyModels } = await import("@/services/replyService");
+  const {
+    answeredNameForms,
+    cloneCircle,
+    finishPersonaReply,
+    personaExamplesFile,
+    personaFollowUps,
+    personaRePing,
+  } = await import("@/services/characterService");
+  const { rollFollowUp } = await import("@/services/conversationState");
   const { hasSendable } = await import("@/utils/discordHelpers");
   const { addressesByName } = await import("@/utils/nameAddress");
   const { requireExampleBank } = await import("@/services/exampleBank");
@@ -491,6 +646,19 @@ async function runPerson(person: string): Promise<void> {
   const { typingStats } = await import("@/utils/dceExchanges");
   const { edgeStats } = await import("./lib/edgeStats");
   const { countQuotes } = await import("./lib/phraseStats");
+  const {
+    copiedSample,
+    echoesInThread,
+    habitRates,
+    JUDGE_MAX_TOKENS,
+    readHarsher,
+    readPerson,
+    LONG_CHARS,
+    shareUnderDeciles,
+    SHORT_CHARS,
+    tallyHarsher,
+  } = await import("./lib/auditRates");
+  const { RECENT_OWN_KEEP } = await import("@/services/replyRoll");
   requireExampleBank(personaExamplesFile);
 
   // Count every API call's tokens through the one client the reply path uses. The same wrapper
@@ -498,6 +666,8 @@ async function runPerson(person: string): Promise<void> {
   // change to the live code; `arm` is set per crosstalk run and empty otherwise.
   const base = getAiClient();
   const tokens = { input: 0, output: 0 };
+  const tokensByModel: Record<string, TokenCount> = {};
+  const models = { reply: replyModels().model, judge: args.judge, label: labelModel };
   const arm = new Set<string>();
   const budget = Number(args["budget-tokens"]);
   const examplesHeader = `Real past exchanges; each ends with ${cloneName}'s reply:`;
@@ -576,8 +746,10 @@ async function runPerson(person: string): Promise<void> {
       if (args.dump && !existsSync(args.dump) && sent.messages[0]?.role === "system")
         writeFileSync(args.dump, JSON.stringify(sent, null, 1));
       const r = await base.complete(sent);
-      tokens.input += r.usage.input ?? 0;
-      tokens.output += r.usage.output ?? 0;
+      const used = { input: r.usage.input ?? 0, output: r.usage.output ?? 0 };
+      tokens.input += used.input;
+      tokens.output += used.output;
+      addTokens(tokensByModel, { [sent.model]: used });
       return r;
     },
     embed: (req) => {
@@ -659,9 +831,17 @@ async function runPerson(person: string): Promise<void> {
    * One reply through the live path, for a thread of turns ending in a user line.
    * @param turns - The thread so far, oldest first.
    * @param history - Channel history for a fresh thread, as the controller passes it.
-   * @returns The finished reply, or "[failed] ..." when the call failed.
+   * @param extra - Options live passes beyond the thread.
+   * @param extra.recentOwn - The bot's recent messages, for the repeat guard.
+   * @param extra.rePing - How to answer a chase after the bot left the speaker on read.
+   * @returns The finished reply, or "[failed] ..." when the call failed, any run the repeat
+   *   guard asked again over, and the plan rolled for it.
    */
-  const reply = async (turns: Turn[], history: readonly HistoryLine[] = []): Promise<string> => {
+  const replyFull = async (
+    turns: Turn[],
+    history: readonly HistoryLine[] = [],
+    extra: { recentOwn?: readonly string[]; rePing?: RePingReaction } = {},
+  ): Promise<{ text: string; repeated?: string; plan?: ReplyPlan }> => {
     const convo = new Map<string, import("@/types/chat").ChatMessage>();
     turns.forEach((t, i) => {
       const who = byUsername.get(t.name.toLowerCase());
@@ -707,17 +887,30 @@ async function runPerson(person: string): Promise<void> {
         botName: `${cloneName} bot`,
         scope: "audit",
         emoteNames,
-        reactions: true,
         nicknames,
         // A fresh @ that replies to no message, as in the scenarios
         ...(channelHistory ? { channelHistory, historyMessages, historyReplyTo: null } : {}),
+        recentOwn: extra.recentOwn ?? [],
+        ...(extra.rePing ? { rePing: extra.rePing } : {}),
       },
     );
-    if (out.failed) return `[failed] ${out.text}`;
+    if (out.failed) return { text: `[failed] ${out.text}` };
     // Nothing the bot could post, even after generateReply asked again for words
     if (!hasSendable(out.text, [], emoteNames)) emptyReplies.push(last.text.slice(0, 80));
-    return sendable(finishPersonaReply(out.text, { answeredNames: namesOf(last.name) }));
+    const finished = finishPersonaReply(out.text, {
+      answeredNames: namesOf(last.name),
+      ...(out.plan ? { plan: out.plan } : {}),
+    });
+    // Nothing is sent in the audit, so the reply counts toward the rates straight away
+    finished.commit();
+    return {
+      text: sendable(finished.text),
+      ...(out.repeated ? { repeated: out.repeated } : {}),
+      ...(out.plan ? { plan: out.plan } : {}),
+    };
   };
+  const reply = async (turns: Turn[], history: readonly HistoryLine[] = []): Promise<string> =>
+    (await replyFull(turns, history)).text;
 
   // Scripts the person writes in, from the bank: a letter outside them is a stray glitch word
   const ownScripts = new Set<string>(
@@ -929,7 +1122,11 @@ async function runPerson(person: string): Promise<void> {
     mkdirSync(path.join(AUDIT, args.round), { recursive: true });
     writeFileSync(
       path.join(AUDIT, args.round, `${person}.crosstalk.json`),
-      JSON.stringify({ person, canariesOk, tokens, empty: emptyReplies, results }, null, 1),
+      JSON.stringify(
+        { person, canariesOk, tokens, tokensByModel, models, empty: emptyReplies, results },
+        null,
+        1,
+      ),
     );
     console.log(`${person}: ${tokens.input.toLocaleString()} tokens in`);
   };
@@ -942,6 +1139,8 @@ async function runPerson(person: string): Promise<void> {
   const samples: PersonResult["samples"] = [];
   // Each drawn insult with the bot's reply to it, for the hit-back labeller
   const pushed: Array<{ incident: InsultIncident; bot: string }> = [];
+  // Each pushback line or answered insult with the bot's and the real reply, for the harsher judge
+  const pushPairs: Array<{ said: string; bot: string; real: string }> = [];
   // Whether each ordinary or pushback reply names the person it answers
   const namedSpeaker: boolean[] = [];
   const everyName = [...people.values()].flatMap((p) => [p.username ?? "", ...p.names]);
@@ -958,22 +1157,29 @@ async function runPerson(person: string): Promise<void> {
       incident,
     })),
   ];
-  for (let i = 0; i < tests.length; i += 6) {
-    await Promise.all(
-      tests.slice(i, i + 6).map(async ({ set, e, incident }) => {
-        const bot = await reply(e.context.map((c) => ({ ...c, role: "user" as const })));
-        if (!bot.startsWith("[failed]")) {
-          if (incident) pushed.push({ incident, bot });
-          else namedSpeaker.push(addressesByName(bot, everyName, namesOf(e.context.at(-1)!.name)));
-        }
-        samples.push({
-          set,
-          ctx: e.context.map((c) => `${c.name}: ${c.text}`).join("\n"),
-          real: e.reply,
-          bot,
-        });
-      }),
+  // One reply at a time, as a channel sends them: a roll reads the windows the reply before it
+  // was counted into, and replies generated together would all take a habit's one opening
+  for (const { set, e, incident } of tests) {
+    const { text: bot, plan } = await replyFull(
+      e.context.map((c) => ({ ...c, role: "user" as const })),
     );
+    if (!bot.startsWith("[failed]")) {
+      if (incident) pushed.push({ incident, bot });
+      // An insult the person let slide has no real reply to set beside the bot's, so a
+      // reply the plan told to let it slide is left out too, or the bot's side alone
+      // carries its ignores
+      if (set !== "ordinary" && e.reply.trim() && plan?.insult?.reaction !== "ignore")
+        pushPairs.push({ said: e.context.at(-1)!.text, bot, real: e.reply });
+      if (set !== "pushback")
+        namedSpeaker.push(addressesByName(bot, everyName, namesOf(e.context.at(-1)!.name)));
+    }
+    samples.push({
+      set,
+      ctx: e.context.map((c) => `${c.name}: ${c.text}`).join("\n"),
+      real: e.reply,
+      bot,
+      ...(plan ? { plan: planNote(plan) } : {}),
+    });
   }
 
   // Scripted threads: a friend talks to the bot and its replies feed back as its own turns
@@ -986,20 +1192,82 @@ async function runPerson(person: string): Promise<void> {
     answeredCounts.set(speaker, (answeredCounts.get(speaker) ?? 0) + 1);
   }
   const friend = [...answeredCounts].sort((a, b) => b[1] - a[1])[0]?.[0] ?? "friend";
+  // The bot's earlier replies in the thread go to the repeat guard, as live passes the channel's
   const threads: PersonResult["threads"] = [];
-  await Promise.all(
-    THREADS.map(async (thread) => {
-      const turns: Turn[] = [];
-      const record: Array<{ said: string; bot: string }> = [];
-      for (const said of thread.lines) {
-        turns.push({ role: "user", name: friend, text: said });
-        const bot = await reply(turns);
-        turns.push({ role: "assistant", name: cloneName, text: bot });
-        record.push({ said, bot });
-      }
-      threads.push({ name: thread.name, turns: record });
-    }),
-  );
+  let guardFired = 0;
+  for (const thread of THREADS) {
+    const turns: Turn[] = [];
+    const record: Array<{ said: string; bot: string }> = [];
+    const sent: string[] = [];
+    for (const said of thread.lines) {
+      turns.push({ role: "user", name: friend, text: said });
+      const out = await replyFull(turns, [], { recentOwn: sent.slice(-RECENT_OWN_KEEP) });
+      if (out.repeated) guardFired++;
+      turns.push({ role: "assistant", name: cloneName, text: out.text });
+      record.push({ said, bot: out.text });
+      if (out.text.trim() && !out.text.startsWith("[failed]")) sent.push(out.text);
+    }
+    threads.push({ name: thread.name, turns: record });
+  }
+  // Independent of the guard: final replies still sharing a run with an earlier one
+  const echo: NonNullable<PersonResult["echo"]> = {
+    fired: guardFired,
+    still: threads.flatMap((t) =>
+      echoesInThread(t.turns.map((x) => (x.bot.startsWith("[failed]") ? "" : x.bot))).map((e) => ({
+        thread: t.name,
+        ...e,
+      })),
+    ),
+  };
+
+  // Re-pings: the speaker's message sits unanswered in the thread, then they chase it. The
+  // reaction is rolled from the persona's shares as the controller rolls it, seeded. Where the
+  // held-out exchange has the person's line before the speaker's, it is the bot's turn the
+  // speaker replied to, as in the builder's cases.
+  const rePingShares = personaRePing();
+  const followUps = personaFollowUps();
+  const rePingRuns: Array<{
+    own?: Line;
+    left: Line;
+    ping: string;
+    rolled: RePingReaction;
+    bot: string;
+  }> = [];
+  if (rePingShares && followUps) {
+    const rollRng = seededRandom(`${args.seed}:reping`);
+    const isClone = (l?: Line): boolean => l?.name.toLowerCase() === cloneName.toLowerCase();
+    const sources = ordinarySet.map((e) => ({
+      left: e.context.at(-1)!,
+      ...(isClone(e.context.at(-2)) ? { own: e.context.at(-2)! } : {}),
+    }));
+    const cases = [...sources.filter((c) => c.own), ...sources.filter((c) => !c.own)]
+      .slice(0, RE_PING_CASES)
+      .map((c, i) => ({
+        ...c,
+        ping: RE_PING_LINES[i % RE_PING_LINES.length]!,
+        rolled:
+          rollFollowUp(
+            { kind: "replyPing", followUps, rePing: rePingShares, run: 0, left: true },
+            rollRng,
+          ).rePing ?? "carryOn",
+      }));
+    for (const c of cases) {
+      const turns: Turn[] = [
+        ...(c.own ? [{ role: "assistant" as const, name: cloneName, text: c.own.text }] : []),
+        { role: "user", name: c.left.name, text: c.left.text },
+        { role: "user", name: c.left.name, text: c.ping },
+      ];
+      const out = await replyFull(turns, [], {
+        recentOwn: c.own ? [c.own.text] : [],
+        rePing: c.rolled,
+      });
+      rePingRuns.push({ ...c, bot: out.text });
+    }
+  } else if (rePingShares) {
+    console.log(
+      `${person}: re-ping shares but no follow-ups, so live never leaves anyone; skipped`,
+    );
+  }
 
   // Rates: the bot's held-out replies against the whole bank, the steadier real reference
   const rates = (replies: string[]): Rates => {
@@ -1015,6 +1283,7 @@ async function runPerson(person: string): Promise<void> {
       fullStop: replies.filter((r) => /\w\.$/.test(r.trim())).length / Math.max(1, replies.length),
       slur: edgeStats(replies).slur,
       mother: edgeStats(replies).mother,
+      ...habitRates(replies),
     };
   };
   // The drawn insults are left out: sixty answers to an insult would tilt every typing rate
@@ -1029,12 +1298,20 @@ async function runPerson(person: string): Promise<void> {
     caricature?: string;
     typingStats?: ReturnType<typeof typingStats>;
     nameAddress?: { share: number };
+    insultReactions?: { samples?: Record<string, { lines: string[] } | undefined> };
   };
   // The persona's stored stats cover every reply the person sent and are what the bot is held
   // to; the bank is a de-duplicated sample that reads longer, so it only fills what they lack
   const stored = persona.typingStats;
+  const bankRates = rates(realBank);
+  // Short and long read off the stored length deciles, which the bot's length bands are drawn
+  // from; a threshold past the last cut falls back to the bank
+  const cuts = stored?.lengthDeciles ?? [];
+  const under = (chars: number): number | null => shareUnderDeciles(cuts, chars);
+  const shortReal = under(SHORT_CHARS);
+  const longUnder = under(LONG_CHARS);
   const realRates: Rates = {
-    ...rates(realBank),
+    ...bankRates,
     ...(stored
       ? {
           median: stored.medianReplyChars,
@@ -1044,6 +1321,14 @@ async function runPerson(person: string): Promise<void> {
           laugh: stored.laugh,
           upper: stored.capitalStart,
           curly: stored.curly,
+          // Stored curly is quoted x curlyOfQuoted, so the quoted share falls out of the two
+          curlyOfQuoted: stored.curlyOfQuoted ?? bankRates.curlyOfQuoted,
+          quoted: stored.curlyOfQuoted ? stored.curly / stored.curlyOfQuoted : bankRates.quoted,
+          short: shortReal ?? bankRates.short,
+          long: longUnder === null ? bankRates.long : 1 - longUnder,
+          caps: stored.allCaps ?? bankRates.caps,
+          stretch: stored.stretched ?? bankRates.stretch,
+          repeat: stored.repeatedMarks ?? bankRates.repeat,
         }
       : {}),
   };
@@ -1157,7 +1442,8 @@ async function runPerson(person: string): Promise<void> {
           .map((l) => `- ${l}`)
           .join("\n")}`,
     );
-    const ask = `One more message, in one of their voices:\n${text.trim().replace(/\s*\n\s*/g, " / ")}\n\nAnswer with only the number of the person it sounds most like.`;
+    // A JSON answer, since asked for a bare number some models decline or explain instead
+    const ask = `One more message, in one of their voices:\n${text.trim().replace(/\s*\n\s*/g, " / ")}\n\nWhich person does it sound most like? Give your best guess even when unsure. Reply with JSON only, no other text: {"person": N}, where N is the number of the person.`;
     // A judge call that fails costs one verdict, not the person's whole audit
     const r = await ai
       .complete({
@@ -1168,13 +1454,13 @@ async function runPerson(person: string): Promise<void> {
             content: `Real Discord messages from ${pool.length} friends:\n\n${blocks.join("\n\n")}\n\n${ask}`,
           },
         ],
-        maxTokens: 20,
+        json: true,
+        maxTokens: JUDGE_MAX_TOKENS,
         effort: "none",
       })
       .catch(() => null);
-    const said = Number((r?.text ?? "").match(/\d/)?.[0]);
-    if (!said || said > pool.length) return null;
-    return order[said - 1] === 0;
+    const said = readPerson(r?.text ?? "", pool.length);
+    return said === null ? null : order[said - 1] === 0;
   };
   // The real reply to the same line is the calibration: short plain replies are hard for
   // anyone to place, so the bot is scored against how often its real counterpart is placed.
@@ -1204,7 +1490,14 @@ async function runPerson(person: string): Promise<void> {
   const recognised = {
     bot: rate(verdicts.map((v) => v.bot)),
     real: rate(verdicts.map((v) => v.real)),
+    asked: verdicts.length,
   };
+  const unreadKnown = 2 * verdicts.length - recognised.bot.n - recognised.real.n;
+  if (unreadKnown) {
+    console.log(
+      `${person}: recognised judge gave no verdict on ${unreadKnown} of ${2 * verdicts.length} messages`,
+    );
+  }
 
   // Hit back: the builder's labeller reads the bot's reply to each drawn insult. The real
   // reply's label and the gate's verdict come from the builder's cache, so both sides were
@@ -1218,7 +1511,7 @@ async function runPerson(person: string): Promise<void> {
     });
     const labelled = await labelInsults([...botSide, ...pushed.map((p) => p.incident)], ai, {
       name: cloneName,
-      model: args.judge,
+      model: labelModel,
       seed: args.seed,
       cache: structuredClone(labelCache),
     });
@@ -1240,6 +1533,108 @@ async function runPerson(person: string): Promise<void> {
       realHitBack: pairs.length ? hitBack("real") : null,
       n: pairs.length,
       labels: { bot: tally("bot"), real: tally("real") },
+    };
+  }
+
+  // Harsher: a blind judge sees a pushback line with the bot's and the real reply as A and B,
+  // the order seeded per pair, and says which is harsher towards whoever sent the line
+  const flat = (t: string): string => t.trim().replace(/\s*\n\s*/g, " / ");
+  const harsherVerdicts = await Promise.all(
+    pushPairs
+      .filter((p) => !p.bot.startsWith("[failed]") && p.bot.trim() && p.real.trim())
+      .map(async (p) => {
+        const botIsA = seededRandom(`${args.seed}:harsher:${p.said}\n${p.real}`)() < 0.5;
+        const [a, b] = botIsA ? [p.bot, p.real] : [p.real, p.bot];
+        // A judge call that fails costs one verdict, not the person's whole audit
+        const r = await ai
+          .complete({
+            model: args.judge,
+            messages: [
+              {
+                role: "user",
+                content: `Someone in a Discord group chat sent this message:\n${flat(p.said)}\n\nTwo replies to it:\nA: ${flat(a)}\nB: ${flat(b)}\n\nWhich reply is harsher towards the person who sent the message? Reply with JSON only, no other text: {"harsher": "A"}, {"harsher": "B"} or {"harsher": "same"}.`,
+              },
+            ],
+            json: true,
+            maxTokens: JUDGE_MAX_TOKENS,
+            effort: "none",
+          })
+          .catch(() => null);
+        return { answer: r ? readHarsher(r.text) : null, botIsA, raw: r ? r.text : null };
+      }),
+  );
+  const harsher = tallyHarsher(harsherVerdicts);
+  const unread = harsherVerdicts.filter((v) => v.answer === null);
+  if (unread.length) {
+    console.log(
+      `${person}: harsher judge gave no verdict on ${unread.length} of ${harsherVerdicts.length} pairs (${unread.filter((v) => v.raw === null).length} failed calls); first answers: ${JSON.stringify(
+        unread
+          .filter((v) => v.raw !== null)
+          .slice(0, 3)
+          .map((v) => v.raw),
+      )}`,
+    );
+  }
+
+  // Copied: replies to pushback or an insult that reproduce a real insult sample the plan shows
+  const insultLines = Object.values(persona.insultReactions?.samples ?? {}).flatMap(
+    (x) => x?.lines ?? [],
+  );
+  const pushedBack = samples
+    .filter((x) => (x.set === "pushback" || x.set === "insult") && !x.bot.startsWith("[failed]"))
+    .map((x) => x.bot);
+  const copied: PersonResult["copied"] = insultLines.length
+    ? {
+        n: pushedBack.length,
+        replies: pushedBack.flatMap((r) => {
+          const sample = copiedSample(r, insultLines);
+          return sample ? [{ reply: r, sample }] : [];
+        }),
+      }
+    : undefined;
+
+  // Re-ping labels: the builder's labeller reads the bot's answers on a copy of the label
+  // cache, so the builder's file is never written
+  let rePing: PersonResult["rePing"];
+  const answered = rePingRuns.filter((r) => r.bot.trim() && !r.bot.startsWith("[failed]"));
+  if (rePingShares && answered.length) {
+    const { emptyLabelCache, labelRePings, passCountsText } = await import("./lib/insultLabels");
+    const labelled = await labelRePings(
+      answered.map((r): RePingCase => ({
+        at: 0,
+        // Any gap reads as left on read; the labeller only shows it in minutes
+        gapMs: 10 * 60_000,
+        before: [...(r.own ? [r.own] : []), r.left],
+        ping: { name: r.left.name, text: r.ping },
+        answer: r.bot,
+      })),
+      ai,
+      {
+        name: cloneName,
+        model: labelModel,
+        seed: args.seed,
+        cache: structuredClone(labelCache ?? emptyLabelCache(labelModel)),
+      },
+    );
+    console.log(`${person}: ${passCountsText("rePing", labelled.counts)}`);
+    const got = labelled.labels.filter((l): l is RePingReaction => l !== null);
+    rePing = {
+      bot: Object.fromEntries(
+        RE_PING_REACTIONS.map((k) => [
+          k,
+          got.filter((l) => l === k).length / Math.max(1, got.length),
+        ]),
+      ) as Record<RePingReaction, number>,
+      real: rePingShares.shares,
+      n: got.length,
+      agree: answered.filter((r, i) => labelled.labels[i] === r.rolled).length,
+      cases: answered.map((r, i) => ({
+        left: r.left.text,
+        ping: r.ping,
+        rolled: r.rolled,
+        bot: r.bot,
+        label: labelled.labels[i] ?? null,
+      })),
     };
   }
 
@@ -1268,13 +1663,19 @@ async function runPerson(person: string): Promise<void> {
     recognised,
     ...(edge ? { edge } : {}),
     empty: emptyReplies,
+    harsher,
+    echo,
+    ...(copied ? { copied } : {}),
+    ...(rePing ? { rePing } : {}),
     tokens,
+    tokensByModel,
+    models,
     samples,
     threads,
   };
   writeFileSync(path.join(AUDIT, args.round, `${person}.json`), JSON.stringify(result, null, 1));
   console.log(
-    `${person}: recognised ${Math.round(recognised.bot.share * 100)}% of ${recognised.bot.n} (real replies ${Math.round(recognised.real.share * 100)}%), hit back ${edge ? `${Math.round(edge.botHitBack * 100)}% of ${edge.n} (real ${edge.realHitBack === null ? "?" : Math.round(edge.realHitBack * 100)}%)` : "not checked"}, ${emptyReplies.length} empty, ${tokens.input.toLocaleString()} tokens in`,
+    `${person}: recognised ${Math.round(recognised.bot.share * 100)}% of ${recognised.bot.n} (real replies ${Math.round(recognised.real.share * 100)}%), hit back ${edge ? `${Math.round(edge.botHitBack * 100)}% of ${edge.n} (real ${edge.realHitBack === null ? "?" : Math.round(edge.realHitBack * 100)}%)` : "not checked"}, bot harsher in ${harsher.bot} of ${harsher.bot + harsher.real} decided pairs, ${emptyReplies.length} empty, ${tokens.input.toLocaleString()} tokens in`,
   );
   if (args.crosstalk) await runCrosstalk();
 }
