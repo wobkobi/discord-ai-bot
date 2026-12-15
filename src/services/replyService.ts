@@ -68,7 +68,7 @@ const MAX_GIF_ATTEMPTS = 3;
 
 /** Added to the request when a reply came out as nothing that could be sent. */
 const WORDS_ONLY_NOTE =
-  "Your last attempt was only a GIF or sticker that could not be sent. Answer in words this time: no [GIF: ...] and no [STICKER: ...].";
+  "Your last attempt was only a GIF, sticker or reaction that could not be sent. Answer in words this time: no [GIF: ...], [STICKER: ...] or [REACT: ...].";
 
 /** One entry of the request's messages array, text-only or multimodal. */
 type RequestMessage = PromptMessage;

@@ -235,6 +235,22 @@ export function resolveStickerTag(text: string, guild: Guild | null): ResolvedSt
 }
 
 /**
+ * Keep a reaction only when it is the whole reply. A person reacts or answers, so words or a
+ * sticker win and the reaction is dropped.
+ * @param reaction - The reaction {@link resolveReactTag} found, if any.
+ * @param text - The reply text with its tags removed.
+ * @param hasSticker - True when a sticker goes out with the reply.
+ * @returns The reaction when nothing else is sent, else undefined.
+ */
+export function reactionAlone<T>(
+  reaction: T | undefined,
+  text: string,
+  hasSticker: boolean,
+): T | undefined {
+  return text.trim() || hasSticker ? undefined : reaction;
+}
+
+/**
  * A reaction tag the model writes to react to the message it is answering. Like the sticker
  * tag, the value stops at `]` or a line break. `[reacted: x]` matches too: that is how history
  * notes a reaction, and a model copying the note would otherwise send it as visible text.

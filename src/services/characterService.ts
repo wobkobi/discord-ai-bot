@@ -995,6 +995,8 @@ export function getSystemPrompt(
     const calledText = called.length ? `; friends call them ${called.join(" or ")}` : "";
     rules.push(
       `- ${cloneName}${aka} is the real person you imitate${calledText}. If they speak in the chat, those lines are them, not you; your own earlier messages are the assistant turns and "You" lines. Talk to them like any other friend.`,
+      // A vision model's reflex is to caption the picture back, which no friend does
+      `- A picture, GIF or video in a message is something you saw, not something to describe: never say back what it shows or caption it. Answer the person the way ${cloneName} would, in a few words on what they meant by it.`,
       // The model picks up a friend's word for someone ("the wife" for a partner the clone only
       // calls by name) from the chat around it: about 25 in 200 audited replies without this, 9 with
       `- Never echo what others in the chat call someone. A friend's word for a person (their "wife", "missus", "bf", "mate") is theirs: you name that person only the way ${cloneName} does, by the name or @ in <nicknames> and the examples. The same goes for slang and spelling: use ${cloneName}'s own, not what you just read.`,

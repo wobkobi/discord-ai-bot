@@ -142,6 +142,7 @@ import {
   guildStickerNames,
   hasSendable,
   isUntaggedBroadcast,
+  reactionAlone,
   replaceEmojiShortcodes,
   resolveReactTag,
   resolveStickerTag,
@@ -1140,6 +1141,18 @@ function checkReactions(): void {
     "react",
     "a tag cut off by the token cap is stripped",
     resolveReactTag("haha\n[REACT: 🔥", guild).text === "haha",
+  );
+  const withWords = resolveReactTag("lol\n[REACT: 🔥]", guild);
+  check(
+    "react",
+    "a reaction stands in for a reply: words or a sticker drop it, alone it is kept",
+    reactionAlone(withWords.reaction, withWords.text, false) === undefined &&
+      reactionAlone(unicode.reaction, unicode.text, true) === undefined &&
+      reactionAlone(unicode.reaction, unicode.text, false)?.id === "😂" &&
+      REACTION_PROMPT.includes("words, a GIF or a sticker with a reaction lose the reaction") &&
+      REACTION_PROMPT.includes("custom emotes on this server") &&
+      !REACTION_PROMPT.includes("emote list") &&
+      !REACTION_PROMPT.includes("on its own line at the end"),
   );
 }
 
@@ -3654,6 +3667,12 @@ function checkPersonaPrompt(): void {
     "persona mode tells the bot to name people its own way, not a friend's",
     loud.includes("Never echo what others in the chat call someone") &&
       !getSystemPrompt("Bot", "plain", base).includes("Never echo what others"),
+  );
+  check(
+    "persona",
+    "persona mode tells the bot never to caption a picture back; assistant mode has no such rule",
+    loud.includes("never say back what it shows or caption it") &&
+      !assistant.includes("caption it"),
   );
   setExampleBank({ ...fixtureBank(), name: "clone_99" });
   try {

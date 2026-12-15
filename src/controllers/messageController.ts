@@ -47,6 +47,7 @@ import {
   isUntaggedBroadcast,
   mapOutsideCode,
   mentionNamesOf,
+  reactionAlone,
   replaceEmojiShortcodes,
   resolveReactTag,
   resolveStickerTag,
@@ -661,12 +662,14 @@ async function replyInThread(
   // The reaction tag comes out at the same point, so a :name: inside it is not resolved
   // as an emote in the text.
   const { text: stickerless, sticker } = resolveStickerTag(text, message.guild);
-  const { text: untagged, reaction } = resolveReactTag(stickerless, message.guild);
+  const { text: untagged, reaction: tagged } = resolveReactTag(stickerless, message.guild);
   const resolved = message.guild ? replaceEmojiShortcodes(untagged, message.guild) : untagged;
   // A reply that was nothing but unresolvable emotes resolves to an empty string, which the
   // Discord API rejects; send the unresolved text rather than throwing away the whole reply.
   // A sticker on its own is a whole reply, so empty text is kept when one is attached.
   let output = resolved || (sticker ? "" : untagged);
+  // A reaction stands in for a reply and never rides along with one
+  const reaction = reactionAlone(tagged, output, !!sticker);
 
   // A failed react (missing permission, emote deleted, message gone) costs the reaction only
   let reacted = false;
@@ -678,10 +681,10 @@ async function replyInThread(
       logger.warn(`[messageController] Could not react ${reaction.label} to ${message.id}:`, err);
     }
   }
-  // A reaction can be the whole reply, as a person might just react and say nothing. With
-  // no sent message there is no thread turn to key it on, so memory alone records it; the
-  // entry has no message ID, so the renderer always shows it and the model knows it reacted.
-  if (reaction && !output && !sticker) {
+  // With no sent message there is no thread turn to key a reaction on, so memory alone
+  // records it; the entry has no message ID, so the renderer always shows it and the model
+  // knows it reacted.
+  if (reaction) {
     if (reacted) {
       logger.info(`👍 Reacted ${reaction.label} to ${message.id} without a reply`);
       await rememberExchange(message, userChat.displayName, promptContent, scope, {
@@ -735,12 +738,10 @@ async function replyInThread(
   // Only when it actually went out: a rejected sticker is dropped on send, and noting it
   // anyway would keep a dead name in history for the model to pick again.
   const stickerSent = !!sticker && (sent.at(-1)?.stickers.size ?? 0) > 0;
-  // A reaction is noted the same way, so the model knows it already reacted.
-  const notes = [
-    stickerSent ? `[sticker: ${sticker.name}]` : "",
-    reacted && reaction ? `[reacted: ${reaction.label}]` : "",
-  ].filter(Boolean);
-  const recorded = [output, ...notes].join("\n").trim();
+  const recorded = [output, stickerSent ? `[sticker: ${sticker.name}]` : ""]
+    .filter(Boolean)
+    .join("\n")
+    .trim();
   conversation.messages.set(first.id, {
     ...createChatMessage(first, "assistant", botName),
     content: recorded,

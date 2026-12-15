@@ -17,9 +17,12 @@ import {
 export const GIF_GUIDE =
   "To add a GIF, write [GIF: 2-4 keywords] on its own line at the end, e.g. [GIF: happy dance]. It is replaced with a real GIF. At most one per reply; most replies should have none. Never write GIF links or URLs yourself.";
 
+/** How to react: a reaction stands in for a reply, as a person reacts or answers, not both. */
+const REACTION_HOW =
+  "To react to the latest message in place of a reply, write only [REACT: x], where x is one standard emoji typed as the character itself and not as a :shortcode:, or one :name: from the custom emotes on this server when it lists any. It is added as a reaction and nothing else is sent. You react or you send something, never both: words, a GIF or a sticker with a reaction lose the reaction. A question, or anything that needs an answer, gets words.";
+
 /** How the model reacts to the message it is answering, the way a person would. */
-export const REACTION_PROMPT =
-  "To react to the latest message, write [REACT: x] on its own line at the end, where x is one emoji character (not a :shortcode:) or one :name: from this server's emote list. It is removed and added as a reaction. At most one per reply; most replies need none.";
+export const REACTION_PROMPT = `${REACTION_HOW} Most replies are words.`;
 
 /**
  * A measured rate as the model reads it.
@@ -119,9 +122,9 @@ export function reactionPrompt(
     occasionalList(usable, rates, (n) => withLabel(n, labels?.emotes)),
   );
   const often = rate
-    ? `At most one per reply, in ${rate} of your replies.${usual ? ` Your usual reactions: ${usual}.` : ""}${others}`
-    : `You react rarely or never, so almost every reply has none.${others}`;
-  return `To react to the latest message, write [REACT: x] on its own line at the end, where x is one emoji character (not a :shortcode:) or one :name: from this server's emote list. It is removed and added as a reaction. ${often}`;
+    ? `You react in ${rate} of your replies; the rest are words.${usual ? ` Your usual reactions: ${usual}.` : ""}${others}`
+    : `You react rarely or never, so almost every reply is words.${others}`;
+  return `${REACTION_HOW} ${often}`;
 }
 
 /**
