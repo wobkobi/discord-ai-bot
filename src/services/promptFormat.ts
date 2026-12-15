@@ -166,6 +166,25 @@ export function stripTag(text: string, tag: string): string {
 }
 
 /**
+ * Make text other people wrote safe to name inline in a prompt: brackets go, so it can't form
+ * a tag the prompt or the reply path acts on ("[GIF: ...]", "</persona>"), line breaks flatten,
+ * and it is cut to a length.
+ * @param text - A label, caption or name.
+ * @param max - Longest result, in characters.
+ * @returns The cleaned text; "" when nothing is left.
+ */
+export function inlineLabel(text: string, max: number): string {
+  const flat = text
+    .replace(/[[\]<>]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (flat.length <= max) return flat;
+  // A cut through an emoji leaves half a surrogate pair, which some providers reject outright
+  const cut = flat.slice(0, max - 1).replace(/[\uD800-\uDBFF]$/, "");
+  return `${cut.trimEnd()}…`;
+}
+
+/**
  * Collapse message text to a single line for memory or channel history. Fenced code becomes
  * "[code block, N lines]", emote tags become ":name:", GIF links become "[GIF]", unresolved
  * mention tags are dropped, and line breaks become " / ".
@@ -541,7 +560,7 @@ export function closeTruncatedReply(text: string): string {
 }
 
 /**
- * Remove a speaker label the model put on its own lines ("wobkobi: yeah"). Examples and
+ * Remove a speaker label the model put on its own lines ("tom_w: yeah"). Examples and
  * history show every line as "Name: text", and models copy the shape however often they are
  * told not to. Only the given names count, at the start of a line, bold or not.
  * @param text - The reply.
@@ -632,7 +651,8 @@ export function matchCommaShare(text: string, share: number, tally: ShareTally):
 /**
  * Capitalise each line's first letter at the person's own rate, and lowercase it otherwise.
  * Told "mostly lowercase", the model writes every line in lowercase, while a phone keyboard
- * capitalises a third or more of a real person's messages. Lines opening with a link, or with
+ * capitalises a third or more of a real person's messages. One draw covers the whole reply, as
+ * a burst is typed on one keyboard: "obviously" over "The measurements..." read as two people. Lines opening with a link, or with
  * a word in capitals ("LOL", "OMG"), are left alone, and so is fenced code.
  * @param text - The finished reply.
  * @param share - Share of the person's real replies that start with a capital.
@@ -644,6 +664,7 @@ export function matchCapitalStart(
   share: number,
   rng: () => number = Math.random,
 ): string {
+  const capital = rng() < share;
   // The lookahead skips a line that opens with a link ("https://...")
   const setLines = (part: string, midLine: boolean): string =>
     part.replace(
@@ -653,7 +674,7 @@ export function matchCapitalStart(
         if ((at === 0 && midLine) || (/\p{Lu}/u.test(rest) && rest === rest.toUpperCase())) {
           return whole;
         }
-        return lead + (rng() < share ? first.toUpperCase() : first.toLowerCase()) + rest;
+        return lead + (capital ? first.toUpperCase() : first.toLowerCase()) + rest;
       },
     );
   let out = "";

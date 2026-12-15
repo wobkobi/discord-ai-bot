@@ -16,8 +16,23 @@ export interface StoredGif {
   uses: number;
   /** ISO time of the latest use. */
   lastUsed: string;
-  /** Unit-length little-endian Float32 vector of keywords plus context, base64-encoded. */
+  /** What happens in it, from a vision model; absent when it couldn't be captioned. */
+  shows?: string;
+  /** The situation it answered, inferred from the context; absent with `shows` or when unclear. */
+  usedFor?: string;
+  /**
+   * Unit-length little-endian Float32 vector of the caption, keywords and context,
+   * base64-encoded.
+   */
   vec: string;
+}
+
+/** A GIF's caption, cached by its URL key so a rebuild only captions new GIFs. */
+export interface GifCaption {
+  /** 6-15 words on what happens in it. */
+  shows: string;
+  /** 4-10 words on the situation it answered; empty when the context doesn't say. */
+  usedFor: string;
 }
 
 /** The file on disk. */
