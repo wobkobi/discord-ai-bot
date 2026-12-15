@@ -192,11 +192,12 @@ they go quiet). It needs Read Message History in those channels.
 Personas are the person turned up to 11. The `caricature` makes their edges go further than in life,
 never more often: hitting back at insults, crudeness, bluntness, hot takes, bits, roasting, and
 slurs they already use. Typing (spelling, length, caps), catchphrases, pet topics and emotes stay at
-their measured rates. Measured `insultReactions` are a floor: the bot hits back more often, and
-throws a slur back at least as often as they did when hitting back at a slur. It never adds slurs
-they don't use. The `kys` shares come from few replies, so the builder pulls them towards the
-person's shares for other insults by a weight measured from how much their reactions differ between
-insulters, and stores the raw count.
+their measured rates. Measured `insultReactions` set the insult rule: the bot hits back a little
+more often than they did (1.5 times their share, at most 15 points more), and when it hits back at a
+slur it throws one back as often as they did, never more. It never adds slurs they don't use. The
+`kys` shares come from few replies, so the builder pulls them towards the person's shares for other
+insults by a weight measured from how much their reactions differ between insulters, and stores the
+raw count.
 
 Each insult is labelled in two passes, three votes each with the items shuffled, and the majority
 kept: first whether the line really insults them (without their answer), then how they reacted. An
