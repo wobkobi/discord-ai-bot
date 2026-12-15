@@ -24,7 +24,7 @@ export const DEFAULT_LABEL_MODEL = "openai:gpt-6-luna";
  * Bump when any pass's prompt changes, so cached labels from the old wording are thrown away.
  * Every pass shares it, so a bump re-asks (and pays for) every pass.
  */
-export const LABEL_PROMPT_VERSION = 1;
+export const LABEL_PROMPT_VERSION = 2;
 /** Insults per labelling request. */
 const LABEL_BATCH = 40;
 /** Votes per pass; an odd count so two of three settle it. */
@@ -88,6 +88,7 @@ export function reactionSystem(name: string): string {
     `Label how ${name} reacted to that insult:`,
     ...INSULT_REACTIONS.map((r) => `- ${r}: ${REACTION_WORDS[r]}`),
     `A death wish ("kys") answered with a flat "yea" or "ok" is brushOff, not concede.`,
+    `A GIF, sticker or picture link sent straight back is an answer, not ignore: judge it by what its link names, and when the link says nothing call it brushOff.`,
     `Reply with a JSON object: {"items": [{"id": "<id>", "label": "<label>"}, ...]}, one entry for every item, each with its id and one of: ${INSULT_REACTIONS.join(", ")}.`,
   ].join("\n");
 }
@@ -256,12 +257,16 @@ export function parseVotes<T>(
   ids: ReadonlySet<string>,
   read: (entry: Record<string, unknown>) => T | undefined,
 ): Map<string, T> {
-  let list: unknown;
-  try {
-    list = (JSON.parse(text || "null") as { items?: unknown } | null)?.items;
-  } catch {
-    return new Map();
-  }
+  // Models with no JSON mode sometimes put a sentence or a fence round the object, so a reply
+  // that doesn't parse whole is read again from its first "{" to its last "}"
+  const parse = (s: string): unknown => {
+    try {
+      return (JSON.parse(s || "null") as { items?: unknown } | null)?.items;
+    } catch {
+      return undefined;
+    }
+  };
+  const list = parse(text) ?? parse(text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1));
   const out = new Map<string, T>();
   if (!Array.isArray(list)) return out;
   const clashing = new Set<string>();
@@ -445,6 +450,12 @@ async function runPass<T>(
         return { results, counts, failed: true };
       }
       const got = parseVotes(text, ids, job.read);
+      // Shown per vote, so a reply format the parser misses can be seen and fixed
+      if (got.size < chunk.length / 2) {
+        console.warn(
+          `  ${job.pass} batch at ${start}: ${got.size} of ${chunk.length} answers readable; reply starts ${JSON.stringify(text.slice(0, 160))}`,
+        );
+      }
       chunk.forEach((it, j) => {
         const value = got.get(it.id);
         if (value === undefined) counts.invalidVotes++;

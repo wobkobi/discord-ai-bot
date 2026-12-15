@@ -148,9 +148,14 @@ export function answerAfter(
  * insult stays in the context either way.
  * @param exp - One exported channel.
  * @param targetId - The person's user ID.
+ * @param presentMs - How recently they must have posted to count as present.
  * @returns The incidents, oldest first.
  */
-export function insultIncidents(exp: DceExport, targetId: string): InsultIncident[] {
+export function insultIncidents(
+  exp: DceExport,
+  targetId: string,
+  presentMs = PRESENT_WINDOW_MS,
+): InsultIncident[] {
   const msgs = timedLines(exp);
   const byId = new Map(msgs.map((x) => [x.m.id, x.m]));
 
@@ -166,7 +171,7 @@ export function insultIncidents(exp: DceExport, targetId: string): InsultInciden
       lastOwnAt = cur.at;
       continue;
     }
-    if (cur.at - lastOwnAt > PRESENT_WINDOW_MS) continue;
+    if (cur.at - lastOwnAt > presentMs) continue;
     if (!isPushback(cur.text)) continue;
     // A follow-up insult from the same person, before any answer, is aimed where the first was
     const prev = out.at(-1);

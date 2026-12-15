@@ -17,7 +17,8 @@ import type { MediaLabelFile } from "@/types/mediaLabels";
 import { readExports } from "./lib/exportFiles";
 import { fetchImage, type ImageFetch } from "./lib/imageFetch";
 import { type MediaItem, mediaItems } from "./lib/mediaRates";
-import { cleanLabel, DEFAULT_VISION_MODEL, labelImages, mapLimit, spendUsd } from "./lib/vision";
+import { costText } from "./lib/modelSpend";
+import { cleanLabel, DEFAULT_VISION_MODEL, labelImages, mapLimit } from "./lib/vision";
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import path from "path";
@@ -119,9 +120,10 @@ void (async () => {
   console.log(
     `${all.length} emotes and stickers in the export, ${fresh.length} not yet labelled (${emotes} emotes, ${fresh.length - emotes} stickers)`,
   );
-  const estimate = spendUsd(fresh.length * EST_IN_PER_ITEM, fresh.length * EST_OUT_PER_ITEM);
+  const estIn = fresh.length * EST_IN_PER_ITEM;
+  const estOut = fresh.length * EST_OUT_PER_ITEM;
   console.log(
-    `Estimate with ${model} at gpt-6-luna list prices: about ${(fresh.length * EST_IN_PER_ITEM).toLocaleString()} input and ${(fresh.length * EST_OUT_PER_ITEM).toLocaleString()} output tokens, about US$${estimate.toFixed(3)} (cap US$${maxUsd})`,
+    `Estimate with ${model}: about ${estIn.toLocaleString()} input and ${estOut.toLocaleString()} output tokens, ${costText(model, estIn, estOut, 3)} (cap US$${maxUsd})`,
   );
   if (args["dry-run"] || !fresh.length) return;
   checkModelConfig(model, "--model");
@@ -161,7 +163,7 @@ void (async () => {
     onBatch: save,
   });
   console.log(
-    `Tokens: ${spent.input.toLocaleString()} in, ${spent.output.toLocaleString()} out, about US$${spendUsd(spent.input, spent.output).toFixed(4)} at gpt-6-luna list prices`,
+    `Tokens: ${spent.input.toLocaleString()} in, ${spent.output.toLocaleString()} out, ${costText(model, spent.input, spent.output)}`,
   );
   console.log(`${Object.keys(store.labels).length} labels in ${file}`);
 })().catch((err: unknown) => {

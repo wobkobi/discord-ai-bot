@@ -254,7 +254,6 @@ import {
   shareUnderDeciles,
   tallyHarsher,
 } from "./lib/auditRates";
-import { addTokens, providerSpend, spendLines } from "./lib/auditSpend";
 import { exportFileNames } from "./lib/exportFiles";
 import {
   followUpCases,
@@ -311,6 +310,14 @@ import {
   spreadByShares,
 } from "./lib/insultReactions";
 import { measureMediaRates, mediaItems } from "./lib/mediaRates";
+import {
+  addTokens,
+  costText,
+  countingClient,
+  providerSpend,
+  spendLines,
+  spendUsd,
+} from "./lib/modelSpend";
 import { measureNameAddress, participantNames } from "./lib/nameStats";
 import {
   countQuotes,
@@ -3457,6 +3464,31 @@ async function checkBankCatchUp(): Promise<void> {
         sources.map((s) => `${s.channelId}:${s.lastMessageId}`).join() ===
           "900:251,901:251,903:240",
     );
+    const big = 3000;
+    writeFileSync(
+      file,
+      JSON.stringify({
+        ...readBank(),
+        sources: [{ channelId: "900", lastMessageId: "251" }],
+        examples: Array.from({ length: big }, (_, i) => ({
+          context: [],
+          reply: `filler ${i}`,
+          vec: encodeVector([0, 1, 0, 0]),
+        })),
+      }),
+    );
+    post(252, clone, "one more for the pile");
+    const grown =
+      (await catchUpExampleBank(client, openai, "1", file, peopleFile)) === 1 && readBank();
+    check(
+      "persona",
+      "a big bank grows with each new exchange and never drops its oldest",
+      !!grown &&
+        grown.examples.length === big + 1 &&
+        grown.examples[0]?.reply === "one more for the pile" &&
+        grown.examples.at(-1)?.reply === `filler ${big - 1}` &&
+        activeExampleBank()?.examples.length === big + 1,
+    );
     check(
       "persona",
       "novel exchanges drop repeats among themselves and against the bank",
@@ -6408,6 +6440,53 @@ function checkStyleDraws(): void {
 }
 
 /**
+ * Verify the per-model cost the scripts print, and that a wrapped client tallies each chat
+ * call's tokens under the model it was sent to while embeddings pass through.
+ */
+async function checkModelSpend(): Promise<void> {
+  check(
+    "spend",
+    "a priced model costs its table rate and one with no price is named, never guessed",
+    Math.abs((spendUsd("anthropic:claude-opus-5-5", 1_000_000, 100_000) ?? 0) - 6) < 1e-9 &&
+      spendUsd("openai:some-unpriced-model", 1_000_000, 100_000) === null &&
+      costText("openai:gpt-6-luna", 1_000_000, 100_000) === "about US$0.1500" &&
+      costText("openai:gpt-6-luna", 1_000_000, 100_000, 2) === "about US$0.15" &&
+      costText("ollama:local", 9, 1) === "no price known for ollama:local",
+  );
+  const tally: Record<string, { input: number; output: number }> = {};
+  const embedded: string[] = [];
+  const counted = countingClient(
+    {
+      complete: (req) =>
+        Promise.resolve({
+          text: "ok",
+          finish: "stop",
+          usage: req.model === "b:quiet" ? {} : { input: 10, output: 2 },
+        }),
+      embed: (req) => {
+        embedded.push(req.model);
+        return Promise.resolve([]);
+      },
+    },
+    tally,
+  );
+  const ask = { messages: [], maxTokens: 1 };
+  await counted.complete({ ...ask, model: "a:loud" });
+  await counted.complete({ ...ask, model: "a:loud" });
+  await counted.complete({ ...ask, model: "b:quiet" });
+  await counted.embed({ model: "c:embed", texts: ["x"] });
+  check(
+    "spend",
+    "a counting client tallies chat tokens per model, and embeddings pass through uncounted",
+    tally["a:loud"]!.input === 20 &&
+      tally["a:loud"]!.output === 4 &&
+      tally["b:quiet"]!.input === 0 &&
+      tally["c:embed"] === undefined &&
+      embedded.join() === "c:embed",
+  );
+}
+
+/**
  * Verify the audit's pure measures: size and register shares (caps, stretch and repeat read the
  * builder's way), short shares off length deciles, the harsher tally undoing the A/B order,
  * repeats left in a thread, and replies copying a real insult sample.
@@ -7393,6 +7472,7 @@ void (async () => {
     checkStyleDraws();
     await checkRepeatGuard();
     checkAuditRates();
+    await checkModelSpend();
     checkUnmeasuredPersona();
     checkLeftOnRead();
     await checkAddressedWords();

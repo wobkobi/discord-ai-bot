@@ -173,7 +173,7 @@ in the description and caricature are cleaned at load with a warning.
    | `--about`         | The person's own interests; each is used at the rate their messages name |
    | `--name`          | Display name (optional)                                                  |
    | `--max`           | Most exchanges to keep (default 3000)                                    |
-   | `--model`         | Drafting model (default `AI_MODEL`)                                      |
+   | `--model`         | Drafting model (default `anthropic:claude-opus-5-5`)                     |
    | `--label-model`   | Insult labelling model (default `openai:gpt-6-luna`)                     |
    | `--label-cache`   | Insult label cache (default `insult-labels.json` in `--out`)             |
    | `--seed`          | Seed for every random sample (default the person's user ID)              |
@@ -182,17 +182,19 @@ in the description and caricature are cleaned at load with a warning.
    five sample exchanges. Samples are seeded, so the same export gives the same draft prompt. Quotes
    the person said fewer than 3 times are listed in the draft's `comment`.
 
-   The description is drafted by `--model`, else `AI_MODEL`, else `openai:gpt-6.1-terra`. The
-   exchanges are embedded with `EMBEDDING_MODEL`, cut to `EMBEDDING_DIMENSIONS` (default 512).
-   Claude has no embedding models, so a Claude bot still needs an embedding provider, such as
-   `ollama:nomic-embed-text`, `google:` or `mistral:`. The bot embeds its queries with the model the
-   bank records, so changing `EMBEDDING_MODEL` needs a rebuild.
+   The description is drafted by `--model`, else `anthropic:claude-opus-5-5`: one long, careful
+   answer per person, so it does not follow `AI_MODEL`, the bot's own reply model. The run ends with
+   its chat tokens and cost per provider. The exchanges are embedded with `EMBEDDING_MODEL`, cut to
+   `EMBEDDING_DIMENSIONS` (default 512). Claude has no embedding models, so a Claude bot still needs
+   an embedding provider, such as `ollama:nomic-embed-text`, `google:` or `mistral:`. The bot embeds
+   its queries with the model the bank records, so changing `EMBEDDING_MODEL` needs a rebuild.
 
 3. Review the draft, save it as `persona.json`, copy both files into `data/` and set
    `BOT_MODE=persona`.
 
 While running, the bot adds the person's new messages to the bank (at startup and 10 minutes after
-they go quiet). It needs Read Message History in those channels.
+they go quiet). Nothing is dropped to make room, so the bank grows as they talk, by about 3 KB an
+exchange. It needs Read Message History in those channels.
 
 ### The caricature
 
@@ -354,21 +356,22 @@ npx tsx --tsconfig scripts/tsconfig.json scripts/audit-persona.ts --round r1 --o
 | `--export`                         | Export folder those come from (default `fine tuning/data`)        |
 | `--label-cache`                    | The builder's `insult-labels.json` (default: the person's folder) |
 | `--persona-name`                   | Persona file per folder (default `persona.draft.json`) or path    |
-| `--people`                         | A `people.json` to use                                            |
+| `--people`                         | A `people.json` to use (default `data/people.json`)               |
 | `--crosstalk` / `--crosstalk-only` | Add (or run only) the crosstalk check                             |
 | `--scenarios`                      | Crosstalk file (default `fine tuning/audit/crosstalk.json`)       |
 | `--reps`                           | Runs per scenario and arm (default 12)                            |
 | `--arms`                           | Prompt variants, comma-separated, `+` to combine                  |
 | `--budget-tokens`                  | Stop a run that gets too expensive                                |
 | `--dump <file>`                    | Write the first request as sent                                   |
-| `--judge`                          | Judge model (default `openai:gpt-6-luna`); replies use `AI_MODEL` |
+| `--judge`                          | Judge model (default `anthropic:claude-haiku-5-5`)                |
 | `--label-model`                    | Labeller for `hitback` and `reping`; match the builder's          |
 
 Replies always come from `AI_MODEL`, since the audit measures the model the bot runs on, and they
 are most of a run's tokens. The judge (`harsher`, `known`, crosstalk) reads both sides of each check
-in the same run, so it can be another provider: pass `--judge anthropic:claude-haiku-5-5` to keep
-its share off OpenAI credit. The labeller is separate because the real replies were labelled when
-the persona was built, and a different model here would empty that cache and label them again.
+in the same run, so it can be another provider: the default is a Claude model, which keeps the
+judge's share off OpenAI credit when the bot replies with an OpenAI model. The labeller is separate
+because the real replies were labelled when the persona was built, and a different model here would
+empty that cache and label them again.
 
 It prints two tables, typing habits then behaviour: bot vs real rates, backing down, overused
 phrases, assistant tells, names the person never uses, thread drift and empty replies. The real side

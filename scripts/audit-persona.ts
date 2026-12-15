@@ -13,7 +13,7 @@
 //
 //   npx tsx --tsconfig scripts/tsconfig.json scripts/audit-persona.ts --round r0
 //     [--only alice,bob] [--n 30] [--pushback 15]
-//     [--persona-name persona.draft.json] [--people "Y:/bots/discord-ai-bot-a/data/people.json"]
+//     [--persona-name persona.draft.json] [--people data/people.json]
 //     [--judge <provider:model>] [--label-model <provider:model>]
 //     [--crosstalk | --crosstalk-only] [--scenarios "fine tuning/audit/crosstalk.json"] [--reps 12]
 //     [--arms baseline,query-last-line,examples-as-you,no-examples,effort-low,no-history,
@@ -42,10 +42,10 @@ import { tmpdir } from "os";
 import path from "path";
 import { parseArgs } from "util";
 import type { HabitRates, HarsherTally } from "./lib/auditRates";
-import { addTokens, spendLines, type TokenCount } from "./lib/auditSpend";
 import type { RePingCase } from "./lib/followUps";
 import type { InsultLabelCache } from "./lib/insultLabels";
 import type { InsultIncident } from "./lib/insultReactions";
+import { addTokens, spendLines, type TokenCount } from "./lib/modelSpend";
 import { seededRandom } from "./lib/seededRandom";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
@@ -70,8 +70,8 @@ const { values: args } = parseArgs({
     n: { type: "string", default: "30" },
     pushback: { type: "string", default: "15" },
     "persona-name": { type: "string", default: "persona.draft.json" },
-    people: { type: "string", default: "Y:/bots/discord-ai-bot-a/data/people.json" },
-    judge: { type: "string", default: "openai:gpt-6-luna" },
+    people: { type: "string", default: path.join(ROOT, "data", "people.json") },
+    judge: { type: "string", default: "anthropic:claude-haiku-5-5" },
     // Labels the bot's replies for hitback and reping. It has to be the model that labelled the
     // real ones, so it is apart from --judge and defaults to the builder's
     "label-model": { type: "string" },
@@ -230,8 +230,15 @@ function sendable(text: string): string {
     .trim();
 }
 
+/** Stop with a plain message when the --people file is missing, before any model call. */
+function requirePeopleFile(): void {
+  if (!existsSync(args.people))
+    throw new Error(`No people list at ${args.people}; pass --people <file>`);
+}
+
 /** Orchestrator: one child process per person, then the summary table. */
 function runAll(): void {
+  requirePeopleFile();
   const people = readdirSync(BUILT, { withFileTypes: true })
     .filter((d) => d.isDirectory() && existsSync(path.join(BUILT, d.name, "persona-examples.json")))
     .map((d) => d.name)
@@ -515,6 +522,7 @@ async function runPerson(person: string): Promise<void> {
     ? args["persona-name"]
     : path.join(builtDir, args["persona-name"]);
   if (!existsSync(personaFile)) throw new Error(`No ${args["persona-name"]} for ${person}`);
+  requirePeopleFile();
   const bankRaw = JSON.parse(
     readFileSync(path.join(path.resolve(args.bank, person), "persona-examples.json"), "utf8"),
   ) as {

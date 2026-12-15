@@ -16,12 +16,14 @@
 // --notes says what to exaggerate; --about is the person's own word on interests and tastes the
 // export under-shows, folded in at the rate the export shows for each item.
 //
-// The draft is written by --model, else AI_MODEL, as provider:model (see .env.example); insults
+// The draft is written by --model, as provider:model (see .env.example), else a fixed strong
+// model: it does not follow AI_MODEL, which is the bot's own reply model. Insults
 // are labelled by --label-model, else a fixed cheap model, and the labels are cached in
 // --label-cache (insult-labels.json in --out) so a redraft reports the same shares; the re-ping
 // answers are labelled and cached the same way. Every random
 // sample is seeded from the user ID, or --seed. Embeddings use EMBEDDING_MODEL and
-// EMBEDDING_DIMENSIONS, and the bank records the model and vector length.
+// EMBEDDING_DIMENSIONS, and the bank records the model and vector length. The run ends with its
+// chat tokens and cost per provider.
 
 import { botLocale } from "@/config/locale";
 import { type AiClient, createAiClient, modelTraits } from "@/services/ai/client";
@@ -88,6 +90,7 @@ import {
   spreadByShares,
 } from "./lib/insultReactions";
 import { measureMediaRates, mediaRatesText } from "./lib/mediaRates";
+import { countingClient, spendLines, type TokenCount } from "./lib/modelSpend";
 import { measureNameAddress, participantNames } from "./lib/nameStats";
 import {
   countQuotes,
@@ -118,8 +121,11 @@ const SUBSTANTIVE_REPLY_CHARS = 25;
 const QUOTE_MIN_USES = 3;
 /** Most pushback exchanges shown when drafting: enough to show a pattern, not every argument. */
 const DESCRIBE_PUSHBACK = 40;
-/** Drafts the description when neither --model nor AI_MODEL is given. */
-const DEFAULT_DRAFT_MODEL = "openai:gpt-6.1-terra";
+/**
+ * Drafts the description when --model is not given. One long careful answer per person, so it
+ * is the strongest general model, not the bot's cheap reply model.
+ */
+const DEFAULT_DRAFT_MODEL = "anthropic:claude-opus-5-5";
 /** Per-try timeout for the script's model calls. */
 const SCRIPT_TIMEOUT_MS = 10 * 60 * 1000;
 /** Label cache file name inside --out when --label-cache is not given. */
@@ -552,7 +558,7 @@ void (async () => {
   }
   console.log("");
 
-  const draftModel = args.model ?? getOptional("AI_MODEL", DEFAULT_DRAFT_MODEL);
+  const draftModel = args.model ?? DEFAULT_DRAFT_MODEL;
   const labelModel = args["label-model"] ?? DEFAULT_LABEL_MODEL;
   // Fail on a missing key or unknown provider before any paid call
   if (!describeOnly) {
@@ -567,11 +573,12 @@ void (async () => {
       labelModel,
       args["label-model"] ? "--label-model" : "the insult labelling model",
     );
-    checkModelConfig(draftModel, args.model ? "--model" : "AI_MODEL");
+    checkModelConfig(draftModel, args.model ? "--model" : "the drafting model");
   }
   // Drafting is one long JSON answer that only arrives when it is finished, which can take
   // minutes, so the bot's one-minute per-try timeout would abort it and pay for each retry
-  const ai = createAiClient({ timeoutMs: SCRIPT_TIMEOUT_MS });
+  const spent: Record<string, TokenCount> = {};
+  const ai = countingClient(createAiClient({ timeoutMs: SCRIPT_TIMEOUT_MS }), spent);
   mkdirSync(args.out, { recursive: true });
 
   if (!describeOnly) await writeBank(ai, name, exchanges, args.out, bankSources(exports));
@@ -813,6 +820,9 @@ void (async () => {
     writeFileSync(draftFile, `${JSON.stringify(draft, null, 2)}\n`);
     console.log(`Wrote ${draftFile}`);
   }
+  const lines = spendLines(spent);
+  if (lines.length)
+    console.log(`\nChat tokens by provider (embeddings are not counted):\n${lines.join("\n")}`);
 })().catch((err: unknown) => {
   console.error(err instanceof Error ? err.message : err);
   process.exit(1);

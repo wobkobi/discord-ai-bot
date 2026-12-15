@@ -1,6 +1,8 @@
-// scripts/lib/auditSpend.ts
-// What an audit round's tokens cost, split by provider, so a run shows which account's credit it
-// drew on. It imports nothing, so the audit's summary can load it without the bot's services.
+// scripts/lib/modelSpend.ts
+// What a script's tokens cost, split by provider, so a run shows which account's credit it drew
+// on. It imports types only, so the audit's summary can load it without the bot's services.
+
+import type { AiClient } from "@/services/ai/client";
 
 /** Tokens sent and received. */
 export interface TokenCount {
@@ -32,6 +34,31 @@ export interface ProviderSpend {
 }
 
 /**
+ * Cost of some tokens at {@link MODEL_PRICES}.
+ * @param model - Model string the tokens went through.
+ * @param input - Input tokens.
+ * @param output - Output tokens.
+ * @returns US dollars, or null when the model has no known price.
+ */
+export function spendUsd(model: string, input: number, output: number): number | null {
+  const price = MODEL_PRICES[model];
+  return price ? (input * price.input + output * price.output) / 1e6 : null;
+}
+
+/**
+ * {@link spendUsd} as printed text, naming a model with no known price in place of a figure.
+ * @param model - Model string the tokens went through.
+ * @param input - Input tokens.
+ * @param output - Output tokens.
+ * @param digits - Decimal places.
+ * @returns e.g. "about US$0.0123", or "no price known for some:model".
+ */
+export function costText(model: string, input: number, output: number, digits = 4): string {
+  const usd = spendUsd(model, input, output);
+  return usd === null ? `no price known for ${model}` : `about US$${usd.toFixed(digits)}`;
+}
+
+/**
  * Add one token tally into another, model by model.
  * @param into - The tally to grow.
  * @param from - Tokens per model string to add.
@@ -48,6 +75,26 @@ export function addTokens(
 }
 
 /**
+ * Wrap a client so every chat call's tokens are added to `tally` under the model it went to.
+ * Embedding calls pass through uncounted: the client reports no tokens for them.
+ * @param ai - Client to wrap.
+ * @param tally - Tokens per model string, grown in place.
+ * @returns The counting client.
+ */
+export function countingClient(ai: AiClient, tally: Record<string, TokenCount>): AiClient {
+  return {
+    complete: async (req) => {
+      const res = await ai.complete(req);
+      addTokens(tally, {
+        [req.model]: { input: res.usage.input ?? 0, output: res.usage.output ?? 0 },
+      });
+      return res;
+    },
+    embed: (req) => ai.embed(req),
+  };
+}
+
+/**
  * Total tokens per provider with their cost at {@link MODEL_PRICES}. The provider is the model
  * string up to its first colon, as the bot's own model strings are split.
  * @param byModel - Tokens per model string.
@@ -59,11 +106,11 @@ export function providerSpend(byModel: Readonly<Record<string, TokenCount>>): Pr
     const at = model.indexOf(":");
     const provider = at > 0 ? model.slice(0, at).toLowerCase() : model;
     const p = out.get(provider) ?? { provider, input: 0, output: 0, dollars: 0, unpriced: [] };
-    const price = MODEL_PRICES[model];
+    const usd = spendUsd(model, t.input, t.output);
     p.input += t.input;
     p.output += t.output;
-    if (price) p.dollars += (t.input * price.input + t.output * price.output) / 1e6;
-    else p.unpriced.push(model);
+    if (usd === null) p.unpriced.push(model);
+    else p.dollars += usd;
     out.set(provider, p);
   }
   return [...out.values()].sort((a, b) => a.provider.localeCompare(b.provider));
