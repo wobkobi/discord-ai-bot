@@ -7,8 +7,7 @@
 # One image, one app per bot. Install this YAML once per bot, replacing POOL
 # and BOT each time, and give each app its own name:
 #
-#   app "lisa40"      BOT=lisa40      /mnt/POOL/apps/lisa40/{.env,data,logs}
-#   app "shayna-bot"  BOT=shayna-bot  /mnt/POOL/apps/shayna-bot/{.env,data,logs}
+#   app "discord-ai-bot"  BOT=discord-ai-bot  /mnt/POOL/apps/discord-ai-bot/{.env,data,logs}
 #
 # Each bot has its own .env (token, keys, model settings), its own data/
 # (memory, conversations, guild config, persona.json) and its own logs/, so
@@ -26,8 +25,7 @@
 #   # bot keeps its memory and guild config.
 #   cp -a /path/to/old/checkout/data/. /mnt/POOL/apps/BOT/data/
 #
-#   # The persona is per-bot and not in the image. Put it in data/ (for
-#   # shayna-bot, that is the old src/config/Chad.json renamed), or point
+#   # The persona is per-bot and not in the image. Put it in data/, or point
 #   # PERSONA_FILE in the .env at another path inside the container.
 #   cp /path/to/old/checkout/src/config/persona.json /mnt/POOL/apps/BOT/data/persona.json
 #
