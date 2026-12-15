@@ -14,6 +14,7 @@ import {
   CHAT_TYPES,
   cleanContent,
   DEFAULT_EXCHANGE_OPTIONS,
+  IMAGE_FILE_RE,
   RELAY_RE,
   type DceExport,
   type DceMessage,
@@ -39,8 +40,6 @@ function messageEmotes(m: DceMessage): Map<string, string> {
   for (const e of m.content.matchAll(RAW_EMOTE_RE)) out.set(e[2]!, e[1]!);
   return out;
 }
-/** Attachments that are pictures; GIFs among them are told apart by {@link isGifAttachment}. */
-const IMAGE_FILE_RE = /\.(?:png|jpe?g|webp|gif|heic|avif|bmp)$/i;
 
 /** Most of each list kept: their habits and the ones they reach for now and then, not every one-off. */
 export interface MediaListLimits {
@@ -188,6 +187,7 @@ export function measureMediaRates(
           );
         });
       if (gif) bump(totals.gif, day);
+      // GIF files match the picture pattern too, so isGifAttachment tells them apart
       if (files.some((a) => IMAGE_FILE_RE.test(a.fileName) && !isGifAttachment(a))) {
         bump(totals.image, day);
       }

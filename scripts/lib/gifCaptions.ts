@@ -8,10 +8,10 @@
 import type { AiClient } from "@/services/ai/client";
 import type { ExampleLine } from "@/types/exampleBank";
 import type { GifCaption } from "@/types/gifLibrary";
+import { frameStrip } from "@/utils/frameStrip";
 import { gifUrlKey } from "@/utils/gifResolver";
 import { KLIPY_BASE, type KlipyGifResponse, pickKlipyGif } from "@/utils/urlExtractor/extractGifs";
 import { existsSync, readFileSync } from "fs";
-import sharp from "sharp";
 import { tweetGifId, tweetGifThumb } from "./gifLinks";
 import { cleanLabel, fetchBytes } from "./vision";
 
@@ -20,14 +20,6 @@ export const GIF_CAPTIONS_FILE = "gif-captions.json";
 /** Largest GIF downloaded for frames; a reaction GIF is rarely over a few MB. */
 const MAX_GIF_BYTES = 15 * 1024 * 1024;
 const MAX_PAGE_BYTES = 3 * 1024 * 1024;
-/** Each frame is scaled to fit this box, so a strip of three stays a small image. */
-const FRAME_WIDTH = 200;
-const FRAME_HEIGHT = 160;
-/**
- * Where through the animation the frames are taken. A reaction GIF's point often comes late (the
- * laptop shuts at the end), so the first frame alone misses it.
- */
-const FRAME_POINTS = [0.1, 0.5, 0.9];
 /** Context lines shown to the captioning model, and the longest kept. */
 const CONTEXT_LINES = 3;
 const CONTEXT_CHARS = 120;
@@ -232,42 +224,6 @@ export async function gifMediaUrl(url: string, klipyKey: string): Promise<string
     return page ? metaImage(page.bytes.toString("utf-8")) : null;
   }
   return url;
-}
-
-/**
- * Frames spread through an animation, side by side in one JPEG, so the model sees how it plays
- * out for the price of one small image. A still image gives one frame.
- * @param bytes - The GIF, animated WebP or still image.
- * @returns A data URL.
- */
-export async function frameStrip(bytes: Buffer): Promise<string> {
-  const pages = (await sharp(bytes, { animated: true }).metadata()).pages ?? 1;
-  const picks = [...new Set(FRAME_POINTS.map((p) => Math.round((pages - 1) * p)))];
-  const frames = await Promise.all(
-    picks.map((page) =>
-      sharp(bytes, { page })
-        .resize({ width: FRAME_WIDTH, height: FRAME_HEIGHT, fit: "inside" })
-        .png()
-        .toBuffer({ resolveWithObject: true }),
-    ),
-  );
-  const gap = 6;
-  const width = frames.reduce((sum, f) => sum + f.info.width, 0) + gap * (frames.length - 1);
-  const height = Math.max(...frames.map((f) => f.info.height));
-  let left = 0;
-  const strip = await sharp({
-    create: { width, height, channels: 3, background: "#ffffff" },
-  })
-    .composite(
-      frames.map((f) => {
-        const placed = { input: f.data, left, top: 0 };
-        left += f.info.width + gap;
-        return placed;
-      }),
-    )
-    .jpeg({ quality: 75 })
-    .toBuffer();
-  return `data:image/jpeg;base64,${strip.toString("base64")}`;
 }
 
 /**
