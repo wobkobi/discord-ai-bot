@@ -96,6 +96,13 @@ export interface DceExport {
 /** A built exchange with the time of its reply, for recency ordering. */
 export interface TimedExchange extends ExampleExchange {
   at: number;
+  /** Whether the reply was sent as a Discord reply to someone else's message. */
+  viaReply?: boolean;
+  /**
+   * Whether the message answered holds a picture ({@link hasPicture}): the one replied to, else
+   * the line from someone else just before. Always false unless read with `keepAttachments`.
+   */
+  answersPicture?: boolean;
 }
 
 export interface ExchangeOptions {
@@ -124,6 +131,32 @@ export const DEFAULT_EXCHANGE_OPTIONS: ExchangeOptions = {
 export const CHAT_TYPES: ReadonlySet<string> = new Set(["Default", "Reply"]);
 
 const URL_RE = /https?:\/\/\S+/g;
+
+/** Picture files by extension; a GIF counts. */
+export const IMAGE_FILE_RE = /\.(?:png|jpe?g|webp|gif|heic|avif|bmp)$/i;
+
+/**
+ * Whether a message carries a picture: an image attachment, or an embed with an image link (a
+ * GIF site's preview, a tweet's photo). Needs `keepAttachments`, so false without it.
+ * @param m - The message.
+ * @returns True when it holds a picture.
+ */
+export function hasPicture(m: DceMessage): boolean {
+  if (m.attachments?.some((a) => IMAGE_FILE_RE.test(a.fileName))) return true;
+  return (m.embeds ?? []).some((e) => e.urls.some((u) => IMAGE_FILE_RE.test(u.split(/[?#]/)[0]!)));
+}
+
+/**
+ * Nine cut points splitting values into ten equal parts, each the value at that tenth of the
+ * sorted list (the same index rule as the median and p90 in {@link typingStats}).
+ * @param values - The values, in any order.
+ * @returns The nine cut points, or an empty list for no values.
+ */
+export function deciles(values: readonly number[]): number[] {
+  if (!values.length) return [];
+  const sorted = [...values].sort((a, b) => a - b);
+  return Array.from({ length: 9 }, (_, k) => sorted[Math.floor((sorted.length * (k + 1)) / 10)]!);
+}
 
 /**
  * A sentence end inside a line: a full stop, "?" or "!" run, then spaces and a letter. The stop
@@ -427,6 +460,16 @@ export function buildExchanges(
 
     let context: ExampleLine[] = [];
     const replied = first.reference?.messageId ? byId.get(first.reference.messageId) : undefined;
+    const viaReply = replied !== undefined && replied.author.id !== targetId;
+    const before = messages[i - 1];
+    const answered = viaReply
+      ? replied
+      : before &&
+          before.author.id !== targetId &&
+          !before.author.isBot &&
+          first.at - before.at <= options.contextWindowMs
+        ? before
+        : undefined;
     if (replied && replied.author.id !== targetId && replied.text) {
       context = [line(replied)];
     } else {
@@ -447,7 +490,13 @@ export function buildExchanges(
       reply.length <= options.maxReplyChars &&
       !first.author.isBot
     ) {
-      out.push({ context, reply, at: burst[burst.length - 1]!.at });
+      out.push({
+        context,
+        reply,
+        at: burst[burst.length - 1]!.at,
+        viaReply,
+        answersPicture: answered !== undefined && hasPicture(answered),
+      });
     }
     i += burst.length;
   }
@@ -508,9 +557,47 @@ export function exchangeText(exchange: ExampleExchange, cloneName: string): stri
 }
 
 /**
- * Typing habits measured over the person's replies: the line shares suggest styleRules, the
- * reply shares give the bot real rates to match, since examples alone don't stop it writing
- * longer, wordier and more emoji-heavy replies than the person does.
+ * What each per-reply habit looks like in a reply, read the same way by {@link typingStats} and
+ * by the bot's running counts of what it sent, so the two measure one thing.
+ */
+const HABIT_RE = {
+  comma: /,/,
+  question: /\?/,
+  emoji: /\p{Extended_Pictographic}|:\w+:/u,
+  laugh: /\b(?:ha){2,}h?\b|\blol+\b|\blmf?ao+\b/i,
+  multiLine: /\n/,
+} as const;
+
+/** A habit counted per reply; see {@link HABIT_RE}. */
+export type ReplyHabit = keyof typeof HABIT_RE;
+
+/**
+ * Whether a reply shows a habit. Links are stripped first: a URL's commas and "?" query
+ * strings aren't typing habits.
+ * @param reply - The reply text.
+ * @param habit - The habit.
+ * @returns True when the reply has it.
+ */
+export function replyHas(reply: string, habit: ReplyHabit): boolean {
+  return HABIT_RE[habit].test(reply.replace(URL_RE, ""));
+}
+
+/**
+ * Whether a reply is shouted: two or more letters, all of them capitals, links and custom
+ * :emote: names aside, as names are not typing. Caseless scripts have neither case, so a reply
+ * needs two capitals to count. Read the same way by {@link typingStats} and the bot's counts.
+ * @param reply - The reply text.
+ * @returns True when it is all capitals.
+ */
+export function isAllCaps(reply: string): boolean {
+  const typed = reply.replace(URL_RE, "").replace(/:\w+:/g, "");
+  return !/\p{Ll}/u.test(typed) && (typed.match(/\p{Lu}/gu)?.length ?? 0) >= 2;
+}
+
+/**
+ * Typing habits measured over the person's replies: real rates for the bot to match, since
+ * examples alone don't stop it writing longer, wordier and more emoji-heavy replies than the
+ * person does. The fields after `apology` are optional so a persona file without them loads.
  */
 export interface TypingStats {
   lines: number;
@@ -550,6 +637,18 @@ export interface TypingStats {
   splitOfMulti: number;
   /** Share of replies that apologise ("sorry", "my bad"). */
   apology: number;
+  /** Nine cut points of reply length in characters, from {@link deciles}. */
+  lengthDeciles?: number[];
+  /** Median lines in a reply that runs to more than one; 0 when none does. */
+  medianLinesPerMulti?: number;
+  /** Line count that 9 in 10 multi-line replies stay under; 0 when none runs to more than one. */
+  p90LinesPerMulti?: number;
+  /** Share of replies with two or more letters, all of them capitals. */
+  allCaps?: number;
+  /** Share of replies with a letter typed three or more times running ("soooo"). */
+  stretched?: number;
+  /** Share of replies with a run of two or more "!" or "?" marks. */
+  repeatedMarks?: number;
 }
 
 /**
@@ -565,8 +664,14 @@ export function typingStats(exchanges: readonly ExampleExchange[]): TypingStats 
   const replies = exchanges.map((ex) => ex.reply.replace(URL_RE, ""));
   const replyShare = (re: RegExp): number =>
     replies.length ? replies.filter((r) => re.test(r)).length / replies.length : 0;
+  const habitShare = (habit: ReplyHabit): number => replyShare(HABIT_RE[habit]);
   const openers = replies.map((r) => r.trimStart()).filter((r) => /^\p{L}/u.test(r));
   const lengths = exchanges.map((ex) => ex.reply.length).sort((a, b) => a - b);
+  const unEmoted = replies.map((r) => r.replace(/:\w+:/g, ""));
+  const multiLines = exchanges
+    .map((ex) => ex.reply.split("\n").filter((l) => l.trim()).length)
+    .filter((n) => n > 1)
+    .sort((a, b) => a - b);
   return {
     lines: lines.length,
     replies: replies.length,
@@ -575,11 +680,11 @@ export function typingStats(exchanges: readonly ExampleExchange[]): TypingStats 
     dashes: share((l) => /[–—]/.test(l)),
     medianReplyChars: lengths[Math.floor(lengths.length / 2)] ?? 0,
     p90ReplyChars: lengths[Math.floor(lengths.length * 0.9)] ?? 0,
-    multiLine: replyShare(/\n/),
-    comma: replyShare(/,/),
-    question: replyShare(/\?/),
-    emoji: replyShare(/\p{Extended_Pictographic}|:\w+:/u),
-    laugh: replyShare(/\b(?:ha){2,}h?\b|\blol+\b|\blmf?ao+\b/i),
+    multiLine: habitShare("multiLine"),
+    comma: habitShare("comma"),
+    question: habitShare("question"),
+    emoji: habitShare("emoji"),
+    laugh: habitShare("laugh"),
     capitalStart: openers.length
       ? openers.filter((r) => /^\p{Lu}/u.test(r)).length / openers.length
       : 0,
@@ -598,5 +703,14 @@ export function typingStats(exchanges: readonly ExampleExchange[]): TypingStats 
       return split + joined ? split / (split + joined) : 0;
     })(),
     apology: replyShare(/\bsorry\b|\bmy bad\b|\bapologi[sz]e/i),
+    lengthDeciles: deciles(lengths),
+    medianLinesPerMulti: multiLines[Math.floor(multiLines.length / 2)] ?? 0,
+    p90LinesPerMulti: multiLines[Math.floor(multiLines.length * 0.9)] ?? 0,
+    allCaps: replies.length ? replies.filter(isAllCaps).length / replies.length : 0,
+    // The backreference with the i flag counts "sOoO" as one letter repeated
+    stretched: replies.length
+      ? unEmoted.filter((r) => /(\p{L})\1{2,}/iu.test(r)).length / replies.length
+      : 0,
+    repeatedMarks: replyShare(/[!?]{2,}/),
   };
 }

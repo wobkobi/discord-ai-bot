@@ -124,24 +124,31 @@ server only.
 
 **Persona file keys**
 
-| Key               | Description                                                                                                  |
-| ----------------- | ------------------------------------------------------------------------------------------------------------ |
-| `cloneUserId`     | The person's Discord user ID, quoted (required)                                                              |
-| `baseDescription` | Who they are and how they write (required)                                                                   |
-| `name`            | Their display name in examples and style samples                                                             |
-| `examplesFile`    | Example bank relative to the persona file (default `persona-examples.json`)                                  |
-| `caricature`      | What to turn up (see [The caricature](#the-caricature)); omit for a faithful clone                           |
-| `styleRules`      | `lowercase`, `stripTrailingPeriod`, `stripDashes`, `stripCommas`, `straightQuotes`                           |
-| `insultReactions` | Written by the builder: `hitBack`, `brushOff`, `hurt`, `concede`, `ignore` shares, plus `kys` and `slurBack` |
-| `mediaRates`      | Written by the builder: GIF, sticker, reaction and emote counts with the days each was used                  |
-| `nameAddress`     | Written by the builder: share of replies that call someone by name                                           |
-| `typingStats`     | Written by the builder: lengths, commas, caps and line splits over every reply the person wrote              |
+| Key               | Description                                                                                                                                                                     |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `cloneUserId`     | The person's Discord user ID, quoted (required)                                                                                                                                 |
+| `baseDescription` | Who they are and how they write (required)                                                                                                                                      |
+| `name`            | Their display name in examples and style samples                                                                                                                                |
+| `examplesFile`    | Example bank relative to the persona file (default `persona-examples.json`)                                                                                                     |
+| `caricature`      | What to turn up (see [The caricature](#the-caricature)); omit for a faithful clone                                                                                              |
+| `styleRules`      | Set by hand: `lowercase`, `stripTrailingPeriod`, `stripDashes`, `stripCommas`, `straightQuotes`                                                                                 |
+| `insultReactions` | Written by the builder: `hitBack`, `brushOff`, `hurt`, `concede`, `ignore` shares, plus `kys` and `slurBack`, and up to 30 real answers per hit back and brush-off in `samples` |
+| `mediaRates`      | Written by the builder: GIF, sticker, reaction and emote counts with the days each was used                                                                                     |
+| `nameAddress`     | Written by the builder: share of replies that call someone by name                                                                                                              |
+| `typingStats`     | Written by the builder: lengths and their deciles, commas, caps, stretched letters, repeated `!?` and line splits over every reply the person wrote                             |
+| `followUps`       | Written by the builder: answered, reacted or left shares when someone replies to them, overall and by depth (`1`, `2`, `3-4`, `5+`)                                             |
+| `rePing`          | Written by the builder from 5 cases: `carryOn`, `annoyed`, `explain` shares when chased after leaving someone                                                                   |
+| `replyShare`      | Written by the builder: share of their answers sent as a Discord reply                                                                                                          |
+| `pictureReplies`  | Written by the builder from 20 cases: length deciles of their answers to a picture                                                                                              |
 
 `styleRules` apply outside code. In persona mode `stripCommas` defaults on when under 3% of the
 person's replies have a comma (set it to `false` to turn it off), and curly quotes, line starts and
 sentences split across lines are matched to the person's measured rates; `straightQuotes` set either
-way overrides the quotes. Markdown emphasis, escaped quotes, em dashes and curly quotes in the
-description and caricature are cleaned at load with a warning.
+way overrides the quotes. A hand-set `styleRules` value wins over the per-reply draw from
+`typingStats`, so a persona file from an earlier build, which wrote a `styleRules` block with every
+switch set `true` or `false`, turns the draw off: delete that block from an existing `persona.json`
+unless you set it by hand on purpose. Markdown emphasis, escaped quotes, em dashes and curly quotes
+in the description and caricature are cleaned at load with a warning.
 
 ---
 
@@ -204,7 +211,62 @@ kept: first whether the line really insults them (without their answer), then ho
 insult they never answered is `ignore` with no call. Labels are cached in `insult-labels.json` by a
 hash of what the model was shown, so a redraft with the same model reuses them; a cache from another
 model or prompt version is started afresh. If any labelling call fails, no draft is written and the
-build exits with an error.
+build exits with an error. Up to 30 real answers each for hit back and brush-off are kept in
+`insultReactions.samples` (seeded, so a redraft keeps the same set), with their length deciles from
+10 answers.
+
+The builder also measures, from who replied to whom, timing and reactions alone: what the person
+does when someone replies to them within 20 seconds of their own last message, so they were still
+there to see it (`followUps`: answered within 5 minutes, reacted only, or left, by how many times in
+a row they had already answered that person, each depth pulled towards the overall shares); how they
+answer when the same person chases them within 30 minutes of being left (`rePing`, labelled by a
+third voted and cached pass); how often they answer with a Discord reply (`replyShare`); and how
+long they answer a picture (`pictureReplies`). The draft has no `styleRules`; the measured shares in
+`typingStats` cover them, and a hand-set `styleRules` still applies.
+
+### How the bot uses them
+
+In persona mode code rolls each reply from these measurements before the model writes it: its
+length, how many lines (capped at the person's 90th percentile, 2 to 10, else 5), and whether it may
+ask, laugh, use an emoji, a GIF or a sticker. The length is drawn evenly from the ten bands their
+length deciles cut and told to the model in words (six characters to a word, and for a burst the
+words on each line), since a model holds a word count far better than a character count; the
+examples shown with the reply are picked from real replies of that length where enough exist. A
+band's upper end rounds down to whole words, since a model treats a small ceiling as a target, and a
+band shorter than one word asks for a single word. A burst only comes when the drawn length can hold
+ten characters a line, and a shouted reply (all capitals, at the person's `allCaps` share) only on
+one line of 40 characters or less; one the length can't hold waits for a later reply. A shout is put
+in capitals in code, leaving code, links, tags, mentions and emotes as typed. Each reply is sent as
+a Discord reply as often as `replyShare` says, else as a plain message, but only plain while the
+message it answers is still the newest in the channel. The last 5 library GIFs sent in a channel are
+not picked again.
+
+Spoken to (a typed @, a Discord reply to the bot or a DM), the bot answers in words in every mode:
+it is never offered a reaction, and a reply that comes back as only a reaction is asked again for
+words. If that answer has nothing to send either, nothing is sent and a warning is logged. Only an
+interjection may be a reaction alone; in persona mode that is rolled at their reactions over
+reactions plus messages from `mediaRates`.
+
+With `followUps`, a reply ping or a DM is left on read at the person's measured left share for its
+depth, and answered otherwise (their reacted share counts as answering). A left message gets nothing
+sent and stays in the conversation. A typed @ is always answered, and so is the next message after
+one is left; when it comes 30 seconds or more after the left one it is a chase, answered as drawn
+from `rePing`. A reply ping or DM that gets nothing because of the cooldown, a failed call or an
+empty reply counts as left, so the next message is answered. An interjection on someone clears any
+message of theirs left before it.
+
+Repeat guard: in persona mode each reply is compared with the bot's own last 10 messages in the
+channel. A run of four or more words shared with one of them gets one more ask, naming the run; the
+second answer is sent either way unless it has nothing to send. A reply that reuses one of the real
+insult answers shown to it (the whole reply, or a shown line of 20 characters or more inside it)
+gets the same one more ask; a reply gets at most one, whichever fires first.
+
+Animated GIFs and WebPs in chat are read as three frames, falling back to the link when the frames
+can't be fetched.
+
+The bot rereads `persona.json` when it changes; its windows of sent replies carry on with the new
+shares. A broken file keeps the persona in use, logs one warning, and is tried again on the next
+reply; a new `cloneUserId` or `examplesFile` needs a restart.
 
 ### People and names
 
@@ -300,16 +362,48 @@ npx tsx --tsconfig scripts/tsconfig.json scripts/audit-persona.ts --round r1 --o
 | `--budget-tokens`                  | Stop a run that gets too expensive                                |
 | `--dump <file>`                    | Write the first request as sent                                   |
 | `--judge`                          | Judge model (default `openai:gpt-6-luna`); replies use `AI_MODEL` |
+| `--label-model`                    | Labeller for `hitback` and `reping`; match the builder's          |
 
-It prints bot vs real rates, backing down, overused phrases, assistant tells, names the person never
-uses, thread drift and empty replies. The real side uses the persona's stored `typingStats` when it
-has them. `!` marks a miss. Four columns need a word:
+Replies always come from `AI_MODEL`, since the audit measures the model the bot runs on, and they
+are most of a run's tokens. The judge (`harsher`, `known`, crosstalk) reads both sides of each check
+in the same run, so it can be another provider: pass `--judge anthropic:claude-haiku-5-5` to keep
+its share off OpenAI credit. The labeller is separate because the real replies were labelled when
+the persona was built, and a different model here would empty that cache and label them again.
 
+It prints two tables, typing habits then behaviour: bot vs real rates, backing down, overused
+phrases, assistant tells, names the person never uses, thread drift and empty replies. The real side
+uses the persona's stored `typingStats` when it has them. `!` marks a miss; a rate column passes
+when the bot's share is within 5 points of the real one or less than double it either way. Under the
+tables come the tokens and cost per provider and the model behind the replies, the judge and the
+labels; compare two rounds only when those match. These columns need a word:
+
+- `quoted` / `curly`: share of replies with a quote mark or apostrophe of either kind, then of those
+  the share using a curly one, which is the share code holds. A gap in `quoted` is word choice (more
+  or fewer contractions), not typing. Rate pass mark.
+
+- `short` / `long`: share of replies under 15 characters and over 50. The real side is read off the
+  stored length deciles. Rate pass mark.
+- `caps` / `stretch` / `repeat`: share of replies in all caps, with a letter typed three or more
+  times ("sooo"), and with `!!` or `?!`-style runs, counted exactly as the builder counts them. Rate
+  pass mark.
 - `lines`: share of replies with a line break, against the measured multi-line share.
 - `named`: share of replies naming the person answered, against the measured name share.
+- `harsher`: a judge sees a pushback line or an answered insult with the bot's reply and the real
+  one in random order, and says which is harsher to the sender or that they are the same. Shows how
+  often the bot's was picked among the pairs not called the same; pass at 50% or more. Insults the
+  person let slide have no real reply, so replies the bot was told to let slide are left out too.
+- `copied`: the bot's answers to pushback and insults that repeat one of the persona's real insult
+  samples word for word. Pass at 0.
+- `echo`: in the scripted threads the bot gets its earlier replies, as live does. Shows how often
+  the repeat guard asked again, then how many replies still share four words in a row with an
+  earlier one. Pass when the second number is 0.
+- `reping`: with measured re-ping shares, 12 scripted cases leave the speaker's message unanswered
+  and then have them chase it. The builder's labeller reads the bot's answers; the column is the
+  share that carried on as if nothing happened against the persona's share. Rate pass mark.
 - `known`: a judge sees real lines from the person and 3 decoy friends, then says who a message
   sounds most like. The bot's replies and the real replies get the same question; pass when the bot
-  is picked no more than 10 points less often than the real person.
+  is picked no more than 10 points less often than the real person. A `?` after it means the judge
+  gave no readable answer on over a tenth of the messages, so the two shares are not a fair pair.
 - `hitback`: the bot answers insults the builder already labelled, and the same labeller judges both
   the bot's answer and the real one. Pass when the hit-back shares are within 15 points. Only the
   bot's side costs anything, and the label cache is never written back.

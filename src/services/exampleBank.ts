@@ -195,14 +195,24 @@ export function setExampleBank(bank: ExampleBank | null): void {
 }
 
 /**
+ * Close matches looked at per close example wanted, when a fit test picks among them. Wide
+ * enough that a rare shape (a one-word reply, a long one) still finds close matches showing it:
+ * with too few, the model copies the examples' usual length over the one the plan asked for.
+ */
+const FIT_POOL = 8;
+
+/**
  * Pick examples for one reply: the `similar` rows closest to the query, then `random` others,
- * returned shuffled so the closest match does not always sit last, nearest the reply.
- * With no usable query vector (embedding failed, or its length does not match the bank)
- * every pick is random.
+ * returned shuffled so the closest match does not always sit last, nearest the reply. With a
+ * fit test, the closest {@link FIT_POOL} times as many are looked at and those that fit go
+ * first, the closest others filling in when too few fit, and the random picks come from the
+ * rows that fit when enough do. With no usable query vector
+ * (embedding failed, or its length does not match the bank) every pick is random.
  * @param bank - The bank.
  * @param query - Unit-length query vector, or null when embedding failed.
  * @param counts - How many of each kind.
  * @param rng - Random source in [0, 1), swappable for tests.
+ * @param fits - Whether an example's reply fits this reply's plan; none takes the closest.
  * @returns The chosen exchanges.
  */
 export function selectExamples(
@@ -210,6 +220,7 @@ export function selectExamples(
   query: Float32Array | null,
   counts: ExampleCounts = DEFAULT_EXAMPLE_COUNTS,
   rng: () => number = Math.random,
+  fits?: (reply: string) => boolean,
 ): ExampleExchange[] {
   const n = bank.examples.length;
   const chosen = new Set<number>();
@@ -229,14 +240,23 @@ export function selectExamples(
       scored.push({ row, score });
     }
     scored.sort((a, b) => b.score - a.score);
-    for (const { row } of scored.slice(0, counts.similar)) chosen.add(row);
+    const pool = fits ? scored.slice(0, counts.similar * FIT_POOL) : scored;
+    const preferred = fits
+      ? [
+          ...pool.filter(({ row }) => fits(bank.examples[row]!.reply)),
+          ...pool.filter(({ row }) => !fits(bank.examples[row]!.reply)),
+        ]
+      : pool;
+    for (const { row } of preferred.slice(0, counts.similar)) chosen.add(row);
   }
   const want = Math.min(
     n,
     chosen.size + (scoring ? counts.random : counts.similar + counts.random),
   );
   // Partial Fisher-Yates over the rows not yet chosen: exact for any bank size
-  const rest = [...Array(n).keys()].filter((row) => !chosen.has(row));
+  const unchosen = [...Array(n).keys()].filter((row) => !chosen.has(row));
+  const fitting = fits ? unchosen.filter((row) => fits(bank.examples[row]!.reply)) : unchosen;
+  const rest = fitting.length >= want - chosen.size ? fitting : unchosen;
   for (let i = 0; chosen.size < want; i++) {
     const j = i + Math.floor(rng() * (rest.length - i));
     [rest[i], rest[j]] = [rest[j]!, rest[i]!];
@@ -256,12 +276,14 @@ export function selectExamples(
  * @param ai - Client for the embeddings call.
  * @param bank - The bank; its model and dimensions are used for the query too.
  * @param queryText - Recent conversation, flattened.
+ * @param fits - Whether an example's reply fits this reply's plan; see {@link selectExamples}.
  * @returns The chosen exchanges.
  */
 export async function pickExamples(
   ai: AiClient,
   bank: ExampleBank,
   queryText: string,
+  fits?: (reply: string) => boolean,
 ): Promise<ExampleExchange[]> {
   let query: Float32Array | null = null;
   if (queryText.trim()) {
@@ -283,5 +305,5 @@ export async function pickExamples(
       logger.warn("[exampleBank] Query embedding failed; using random examples:", err);
     }
   }
-  return selectExamples(bank, query);
+  return selectExamples(bank, query, DEFAULT_EXAMPLE_COUNTS, Math.random, fits);
 }

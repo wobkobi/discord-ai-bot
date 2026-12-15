@@ -391,13 +391,19 @@ export function createAiClient(
         // A JSON request whose text does not parse still has text, which the caller checks
         // itself (and may ask again); the SDK reports it as an error instead. Providers with
         // no JSON mode (Anthropic) often fence the object in ```json, which is stripped here.
-        const { name, text, finishReason } = err as {
+        const { name, text, finishReason, usage } = err as {
           name?: unknown;
           text?: unknown;
           finishReason?: unknown;
+          usage?: { inputTokens?: number; outputTokens?: number };
         };
         if (req.json && name === "AI_NoObjectGeneratedError" && typeof text === "string") {
-          return { text: unfence(text), finish: narrowFinish(String(finishReason)), usage: {} };
+          // The call was still billed, so its tokens are passed on for callers that tally spend
+          return {
+            text: unfence(text),
+            finish: narrowFinish(String(finishReason)),
+            usage: { input: usage?.inputTokens, output: usage?.outputTokens },
+          };
         }
         throw err;
       }

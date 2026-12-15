@@ -3,6 +3,7 @@
 
 import { Block } from "@/types/block";
 import { stripQuery } from "@/utils/discordHelpers";
+import { animatedBlocks } from "@/utils/frameStrip";
 import logger from "@/utils/logger";
 import { isPrivateHost, readBodyCapped, safeFetch } from "@/utils/urlExtractor/safeFetch";
 import { Message } from "discord.js";
@@ -42,12 +43,12 @@ function sniffImageType(buf: Buffer): string | null {
 }
 
 /**
- * Download an untrusted image through the SSRF-guarded fetch and return it as a data URL.
+ * Download an image through the SSRF-guarded fetch, within the size and time caps.
  * @param url - Public image URL.
- * @returns A base64 data URL in a format vision models accept.
+ * @returns The bytes and their sniffed type, one vision models accept.
  * @throws {Error} When the fetch fails, the body is over the cap, or the format is unsupported.
  */
-async function inlineImage(url: string): Promise<string> {
+async function downloadImage(url: string): Promise<{ bytes: Buffer; type: string }> {
   const res = await safeFetch(url, { timeoutMs: FETCH_TIMEOUT_MS });
   if (!res.ok) {
     await res.body?.cancel();
@@ -58,18 +59,70 @@ async function inlineImage(url: string): Promise<string> {
     await res.body?.cancel();
     throw new Error(`Too large: ${declared} bytes`);
   }
-  const buf = await readBodyCapped(res, MAX_INLINE_IMAGE_BYTES);
-  const type = sniffImageType(buf);
+  const bytes = await readBodyCapped(res, MAX_INLINE_IMAGE_BYTES);
+  const type = sniffImageType(bytes);
   if (!type)
     throw new Error(`Unsupported format (content-type ${res.headers.get("content-type")})`);
-  return `data:${type};base64,${buf.toString("base64")}`;
+  return { bytes, type };
+}
+
+/**
+ * Whether a URL's path ends in .gif or .webp, the formats that can be animated.
+ * @param url - Image URL.
+ * @returns True for a .gif or .webp path.
+ */
+export function mayBeAnimated(url: string): boolean {
+  try {
+    return /\.(?:gif|webp)$/i.test(new URL(url).pathname);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Blocks for downloaded image bytes: the frame strip with its note when the image is an
+ * animated GIF or WebP, else the image as a data URL.
+ * @param bytes - The image.
+ * @param type - Its sniffed type.
+ * @returns The blocks.
+ */
+async function downloadedBlocks(bytes: Buffer, type: string): Promise<Block[]> {
+  const strip = type === "image/gif" || type === "image/webp" ? await animatedBlocks(bytes) : null;
+  return (
+    strip ?? [
+      { type: "image_url", image_url: { url: `data:${type};base64,${bytes.toString("base64")}` } },
+    ]
+  );
+}
+
+/**
+ * Download a GIF or WebP the model would otherwise be handed by URL and, when it is animated,
+ * give its frame strip with a note; whole, the model reads only one frame. Goes through the
+ * guarded fetch with the usual caps, even for a trusted host.
+ * @param url - The image URL.
+ * @returns The note and strip blocks, or null for a still image or any failure, so the caller
+ *   sends the image as before.
+ */
+export async function animatedImageBlocks(url: string): Promise<Block[] | null> {
+  try {
+    const { bytes, type } = await downloadImage(url);
+    if (type !== "image/gif" && type !== "image/webp") return null;
+    return await animatedBlocks(bytes);
+  } catch (err) {
+    logger.warn(
+      `[extractInlineImages] Could not read ${stripQuery(url)} as frames; sending it whole:`,
+      err,
+    );
+    return null;
+  }
 }
 
 /**
  * Extracts inline images from message text, embedding trusted hosts directly and inlining
  * others as base64. Untrusted downloads go through {@link safeFetch}, so they are capped in
  * size, time-limited, and blocked from private network addresses, including via DNS or a
- * redirect. A link that cannot be inlined becomes a text note rather than an image block.
+ * redirect. A link that cannot be inlined becomes a text note rather than an image block. An
+ * animated GIF or WebP, trusted host or not, goes as its frame strip.
  * @param message - The incoming Discord.js Message.
  * @param blocks - Array to append image_url Blocks.
  * @param seen - Set of URL keys already included.
@@ -99,14 +152,16 @@ export async function extractInlineImages(
     }
 
     if (TRUSTED_IMAGE_HOST_RE.test(host)) {
-      blocks.push({ type: "image_url", image_url: { url: rawUrl } });
+      const strip = mayBeAnimated(rawUrl) ? await animatedImageBlocks(rawUrl) : null;
+      blocks.push(...(strip ?? [{ type: "image_url" as const, image_url: { url: rawUrl } }]));
     } else if (isPrivateHost(host)) {
       logger.warn(`[extractInlineImages] Blocked private-network URL ${rawUrl}`);
       seen.add(key);
       continue;
     } else {
       try {
-        blocks.push({ type: "image_url", image_url: { url: await inlineImage(rawUrl) } });
+        const { bytes, type } = await downloadImage(rawUrl);
+        blocks.push(...(await downloadedBlocks(bytes, type)));
       } catch (err) {
         // Never fall back to the raw URL as an image: the provider fetches it itself, and one
         // unreachable or non-image URL fails the entire request

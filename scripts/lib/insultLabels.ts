@@ -1,19 +1,29 @@
 // scripts/lib/insultLabels.ts
 // Labels how a person reacted to each insult found in an export, in two model passes. The gate
 // pass decides from the lines before and the insult alone whether it really is one, since a
-// relaxed answer makes the line look harmless; the reaction pass then reads the answer. Each pass
-// votes three times with the items shuffled, keeps the majority, and caches what it decided.
+// relaxed answer makes the line look harmless; the reaction pass then reads the answer. A third
+// pass labels how they answered when chased after leaving someone on read. Each pass votes three
+// times with the items shuffled, keeps the majority, and caches what it decided.
 
 import type { AiClient } from "@/services/ai/client";
-import { INSULT_REACTIONS, type InsultReaction } from "@/types/persona";
+import {
+  INSULT_REACTIONS,
+  type InsultReaction,
+  RE_PING_REACTIONS,
+  type RePingReaction,
+} from "@/types/persona";
 import { createHash } from "crypto";
 import { existsSync, readFileSync, writeFileSync } from "fs";
+import type { RePingCase } from "./followUps";
 import type { InsultIncident } from "./insultReactions";
 import { seededRandom, shuffled } from "./seededRandom";
 
 /** Labels insults unless --label-model names another; the chat model's setting never applies. */
 export const DEFAULT_LABEL_MODEL = "openai:gpt-6-luna";
-/** Bump when either prompt changes, so cached labels from the old wording are thrown away. */
+/**
+ * Bump when any pass's prompt changes, so cached labels from the old wording are thrown away.
+ * Every pass shares it, so a bump re-asks (and pays for) every pass.
+ */
 export const LABEL_PROMPT_VERSION = 1;
 /** Insults per labelling request. */
 const LABEL_BATCH = 40;
@@ -82,8 +92,45 @@ export function reactionSystem(name: string): string {
   ].join("\n");
 }
 
+/** How each re-ping reaction reads to the labelling model. */
+export const RE_PING_WORDS: Record<RePingReaction, string> = {
+  carryOn: "carried on as if nothing happened, with no mention of the gap",
+  annoyed: "was annoyed at being chased (told them to wait, calm down or stop pinging)",
+  explain: "explained or apologised for the gap (was busy, didn't see it)",
+};
+
+/**
+ * Instructions for the re-ping pass, the same for every batch.
+ * @param name - The person's username.
+ * @returns The system prompt.
+ */
+export function rePingSystem(name: string): string {
+  return [
+    `Each item is a moment from a Discord chat: someone replied to ${name}, ${name} left it unanswered, the same person came back at ${name}, and then ${name} answered. Each item starts with its id.`,
+    `Label how ${name} answered once chased:`,
+    ...RE_PING_REACTIONS.map((r) => `- ${r}: ${RE_PING_WORDS[r]}`),
+    `Reply with a JSON object: {"items": [{"id": "<id>", "label": "<label>"}, ...]}, one entry for every item, each with its id and one of: ${RE_PING_REACTIONS.join(", ")}.`,
+  ].join("\n");
+}
+
+/**
+ * One re-ping as the labelling model reads it.
+ * @param c - The case.
+ * @param name - The person's username.
+ * @returns The lines, the silence marked, ending with their answer.
+ */
+export function rePingText(c: RePingCase, name: string): string {
+  const silence = `(${name} said nothing to this for ${Math.max(1, Math.round(c.gapMs / 60_000))} minutes)`;
+  return [
+    ...c.before.map((l) => `${l.name}: ${l.text}`),
+    silence,
+    `${c.ping.name}: ${c.ping.text}`,
+    `${name}: ${c.answer}`,
+  ].join("\n");
+}
+
 /** Which question a pass asks. */
-export type LabelPass = "gate" | "reaction";
+export type LabelPass = "gate" | "reaction" | "rePing";
 
 /**
  * Cache key for one item: a hash of the pass, the person and exactly the text the model is
@@ -111,6 +158,8 @@ export interface InsultLabelCache {
   gate: Record<string, boolean | null>;
   /** Reaction labels of answered insults. */
   reaction: Record<string, InsultReaction | null>;
+  /** How they answered when chased; a cache file without it reads as empty. */
+  rePing: Record<string, RePingReaction | null>;
 }
 
 /**
@@ -119,7 +168,14 @@ export interface InsultLabelCache {
  * @returns The cache.
  */
 export function emptyLabelCache(model: string): InsultLabelCache {
-  return { version: 1, model, promptVersion: LABEL_PROMPT_VERSION, gate: {}, reaction: {} };
+  return {
+    version: 1,
+    model,
+    promptVersion: LABEL_PROMPT_VERSION,
+    gate: {},
+    reaction: {},
+    rePing: {},
+  };
 }
 
 /**
@@ -143,7 +199,7 @@ export function readLabelCache(
       cause: err,
     });
   }
-  const { gate, reaction } = data;
+  const { gate, reaction, rePing } = data;
   if (
     data.version !== 1 ||
     typeof gate !== "object" ||
@@ -166,7 +222,15 @@ export function readLabelCache(
   for (const [key, value] of Object.entries(reaction)) {
     if (value === null || INSULT_REACTIONS.includes(value)) cache.reaction[key] = value;
   }
-  const size = Object.keys(cache.gate).length + Object.keys(cache.reaction).length;
+  if (typeof rePing === "object" && rePing) {
+    for (const [key, value] of Object.entries(rePing)) {
+      if (value === null || RE_PING_REACTIONS.includes(value)) cache.rePing[key] = value;
+    }
+  }
+  const size =
+    Object.keys(cache.gate).length +
+    Object.keys(cache.reaction).length +
+    Object.keys(cache.rePing).length;
   return { cache, note: `${size} cached labels` };
 }
 
@@ -405,6 +469,17 @@ async function runPass<T>(
 }
 
 /**
+ * Empty a cache in place when it holds another model's or prompt version's labels.
+ * @param cache - The cache.
+ * @param model - Labelling model of this run.
+ */
+function resetStaleCache(cache: InsultLabelCache, model: string): void {
+  if (cache.model !== model || cache.promptVersion !== LABEL_PROMPT_VERSION) {
+    Object.assign(cache, emptyLabelCache(model));
+  }
+}
+
+/**
  * Label how the person reacted to each insult. The gate pass asks of every distinct line
  * whether it really insults them, without their answer; the reaction pass labels the answered
  * ones that passed, and one they never answered is ignore with no call. A cache for another
@@ -422,9 +497,7 @@ export async function labelInsults(
 ): Promise<InsultLabelResult> {
   const { name, model, seed, cache } = options;
   const batch = options.batch ?? LABEL_BATCH;
-  if (cache && (cache.model !== model || cache.promptVersion !== LABEL_PROMPT_VERSION)) {
-    Object.assign(cache, emptyLabelCache(model));
-  }
+  if (cache) resetStaleCache(cache, model);
 
   // Gate: one item per distinct line, so two incidents with the same lines are asked once
   const gateKeys = incidents.map((inc) => itemKey("gate", name, incidentLines(inc)));
@@ -513,6 +586,57 @@ export async function labelInsults(
     return settle(label, "labelled");
   });
   return { labels, status, counts };
+}
+
+/** {@link labelRePings}' result. */
+export interface RePingLabelResult {
+  /** One per case, in order: the label, or null when it had no majority or a call failed. */
+  labels: Array<RePingReaction | null>;
+  counts: PassCounts;
+  /** Whether a call threw after the client's own retries, leaving labels missing. */
+  failed: boolean;
+}
+
+/**
+ * Label how the person answered each time they were chased after leaving someone, with the
+ * same voting and cache as {@link labelInsults}; the key holds the pass name, so these entries
+ * never meet the insult ones.
+ * @param cases - The person's {@link RePingCase} list, in order.
+ * @param ai - Client.
+ * @param options - Person, model, seed and cache.
+ * @returns A label per case, the counts to log, and whether a call failed.
+ */
+export async function labelRePings(
+  cases: readonly RePingCase[],
+  ai: AiClient,
+  options: InsultLabelOptions,
+): Promise<RePingLabelResult> {
+  const { name, model, seed, cache } = options;
+  if (cache) resetStaleCache(cache, model);
+  const keys = cases.map((c) => itemKey("rePing", name, rePingText(c, name)));
+  const items = new Map<string, string>();
+  cases.forEach((c, i) => items.set(keys[i]!, rePingText(c, name)));
+  const pass = await runPass(
+    {
+      ai,
+      model,
+      pass: "rePing",
+      system: rePingSystem(name),
+      seed,
+      batch: options.batch ?? LABEL_BATCH,
+      read: (e) =>
+        RE_PING_REACTIONS.includes(e.label as RePingReaction)
+          ? (e.label as RePingReaction)
+          : undefined,
+      ...(cache ? { cache: cache.rePing } : {}),
+    },
+    items,
+  );
+  return {
+    labels: keys.map((k) => pass.results.get(k) ?? null),
+    counts: pass.counts,
+    failed: pass.failed,
+  };
 }
 
 /**

@@ -260,6 +260,15 @@ const REACT_TAG_RE = /\[react(?:ed)?:[ \t]*([^\]\n]*?)[ \t]*\]/gi;
 /** A reaction tag cut off at the end of a reply that hit the token cap, missing its `]`. */
 const CUT_REACT_TAG_RE = /\[react(?:ed)?:[^\]\n]*$/i;
 
+/**
+ * The first whole reaction tag in a reply, as written.
+ * @param text - Reply text from the model.
+ * @returns The tag, or undefined when there is none.
+ */
+export function reactTagIn(text: string): string | undefined {
+  return new RegExp(REACT_TAG_RE.source, "i").exec(text)?.[0];
+}
+
 /** Result of {@link resolveReactTag}. */
 export interface ResolvedReaction {
   /** Reply text with every reaction tag removed. */

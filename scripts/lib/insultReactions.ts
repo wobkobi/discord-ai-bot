@@ -5,17 +5,31 @@
 // smoke test runs it on a fixture.
 
 import type { ExampleLine } from "@/types/exampleBank";
-import { INSULT_REACTIONS, type InsultReaction, type InsultReactions } from "@/types/persona";
-import { CHAT_TYPES, cleanContent, type DceExport, type DceMessage } from "@/utils/dceExchanges";
+import {
+  INSULT_REACTIONS,
+  type InsultReaction,
+  type InsultReactions,
+  type ReactionSamples,
+  SAMPLED_REACTIONS,
+  type Shares,
+} from "@/types/persona";
+import {
+  CHAT_TYPES,
+  cleanContent,
+  type DceExport,
+  type DceMessage,
+  deciles,
+} from "@/utils/dceExchanges";
 
 import { SLUR_RE } from "./edgeStats";
 import { isPushback } from "./phraseStats";
+import { sample, seededRandom } from "./seededRandom";
 
 /** Death wishes, the harshest pushback; measured on their own as well as with the rest. */
 export const KYS_RE = /\b(?:kys|kill (?:your|ur) ?self|go die|neck (?:your|ur) ?self)\b/i;
 
 /** How long after an insult their next message still counts as the answer to it. */
-const ANSWER_WINDOW_MS = 5 * 60_000;
+export const ANSWER_WINDOW_MS = 5 * 60_000;
 
 /** How recently they must have posted in the channel to count as present for the insult. */
 const PRESENT_WINDOW_MS = 5 * 60_000;
@@ -26,7 +40,14 @@ const BURST_GAP_MS = 60_000;
 /** Lines kept before the insult, for the classifier to read. */
 const CONTEXT_LINES = 3;
 
-const MAX_TEXT = 300;
+/** Longest line kept, and the cut for each real answer kept as a sample. */
+export const MAX_TEXT = 300;
+
+/** Most real answers kept per sampled reaction. */
+const MAX_SAMPLES = 30;
+
+/** Fewest answers of a reaction before their length deciles are stored. */
+const SAMPLE_DECILES_MIN = 10;
 
 /** One time someone insulted the person while they were around. */
 export interface InsultIncident {
@@ -41,10 +62,7 @@ export interface InsultIncident {
 }
 
 /** Shares of each reaction over some incidents, from {@link reactionShares}. */
-export interface ReactionShares {
-  n: number;
-  shares: Record<InsultReaction, number>;
-}
+export type ReactionShares = Shares<InsultReaction>;
 
 /**
  * Whether a message is aimed at the target: a Discord reply to one of their messages, a message
@@ -56,7 +74,7 @@ export interface ReactionShares {
  * @param targetId - The person's user ID.
  * @returns True when it is aimed at them.
  */
-function aimedAt(
+export function aimedAt(
   m: DceMessage,
   prev: DceMessage | undefined,
   byId: ReadonlyMap<string, DceMessage>,
@@ -70,6 +88,58 @@ function aimedAt(
   return prev?.author.id === targetId;
 }
 
+/** A channel message with its time and cleaned text, as the incident finders walk them. */
+export interface TimedLine {
+  m: DceMessage;
+  at: number;
+  text: string;
+}
+
+/**
+ * A channel's human chat messages with their times and cleaned text, in export order; empty and
+ * undated ones are dropped.
+ * @param exp - One exported channel.
+ * @returns The lines.
+ */
+function timedLines(exp: DceExport): TimedLine[] {
+  return exp.messages
+    .filter((m) => !m.author.isBot && CHAT_TYPES.has(m.type))
+    .map((m) => ({ m, at: Date.parse(m.timestamp), text: cleanContent(m) }))
+    .filter((x) => x.text && Number.isFinite(x.at));
+}
+
+/**
+ * The person's answer to line `i`: their first message with text within
+ * {@link ANSWER_WINDOW_MS}, extended to its burst (their messages under {@link BURST_GAP_MS}
+ * apart). A picture or sticker alone before it is passed over, as it has nothing to read.
+ * @param msgs - The channel's lines.
+ * @param i - Index of the line answered.
+ * @param targetId - The person's user ID.
+ * @returns The answer text and the index it starts at, or no answer and -1.
+ */
+export function answerAfter(
+  msgs: readonly TimedLine[],
+  i: number,
+  targetId: string,
+): { answer: string | undefined; answerAt: number } {
+  const from = msgs[i]!.at;
+  for (let j = i + 1; j < msgs.length && msgs[j]!.at - from <= ANSWER_WINDOW_MS; j++) {
+    if (msgs[j]!.m.author.id !== targetId || !msgs[j]!.text.trim()) continue;
+    const parts = [msgs[j]!.text];
+    for (let k = j + 1; k < msgs.length; k++) {
+      const next = msgs[k]!;
+      if (next.m.author.id !== targetId || next.at - msgs[k - 1]!.at > BURST_GAP_MS) break;
+      if (next.text.trim()) parts.push(next.text);
+    }
+    const answer = parts
+      .join("\n")
+      .slice(0, MAX_TEXT * 2)
+      .replace(/[\uD800-\uDBFF]$/, "");
+    return { answer, answerAt: j };
+  }
+  return { answer: undefined, answerAt: -1 };
+}
+
 /**
  * Every insult aimed at the person while they were present (posted in the channel within the
  * last few minutes), with their next burst in the channel or nothing. A run of insults before
@@ -81,15 +151,8 @@ function aimedAt(
  * @returns The incidents, oldest first.
  */
 export function insultIncidents(exp: DceExport, targetId: string): InsultIncident[] {
-  const msgs = exp.messages
-    .filter((m) => !m.author.isBot && CHAT_TYPES.has(m.type))
-    .map((m) => ({ m, at: Date.parse(m.timestamp), text: cleanContent(m) }))
-    .filter((x) => x.text && Number.isFinite(x.at));
+  const msgs = timedLines(exp);
   const byId = new Map(msgs.map((x) => [x.m.id, x.m]));
-  const line = (x: (typeof msgs)[number]): ExampleLine => ({
-    name: x.m.author.name,
-    text: x.text.slice(0, MAX_TEXT).replace(/[\uD800-\uDBFF]$/, ""),
-  });
 
   const out: InsultIncident[] = [];
   // Index of the message that answered the last incident; insults before it share that answer
@@ -114,35 +177,18 @@ export function insultIncidents(exp: DceExport, targetId: string): InsultInciden
       cur.at - prev.at <= ANSWER_WINDOW_MS;
     if (!followUp && !aimedAt(cur.m, msgs[i - 1]?.m, byId, targetId)) continue;
 
-    // Their answer: the first own message within the window, extended to its burst
-    let answer: string | undefined;
-    let answerAt = -1;
-    for (let j = i + 1; j < msgs.length && msgs[j]!.at - cur.at <= ANSWER_WINDOW_MS; j++) {
-      if (msgs[j]!.m.author.id !== targetId) continue;
-      const parts = [msgs[j]!.text];
-      for (let k = j + 1; k < msgs.length; k++) {
-        const next = msgs[k]!;
-        if (next.m.author.id !== targetId || next.at - msgs[k - 1]!.at > BURST_GAP_MS) break;
-        parts.push(next.text);
-      }
-      answer = parts
-        .join("\n")
-        .slice(0, MAX_TEXT * 2)
-        .replace(/[\uD800-\uDBFF]$/, "");
-      answerAt = j;
-      break;
-    }
+    const { answer, answerAt } = answerAfter(msgs, i, targetId);
 
     // Someone else's insult before the answer the last incident already has: one answer to both
     const sameAnswer = prev !== undefined && prev.answer !== undefined && i < lastAnswerAt;
     const merge = followUp || sameAnswer;
     const start = Math.max(0, i - CONTEXT_LINES);
-    const context = msgs.slice(start, i).map(line);
+    const context = msgs.slice(start, i).map(exampleLine);
     if (merge && lastInsultAt < start) context.unshift(prev.insult);
     const incident: InsultIncident = {
       at: cur.at,
       context,
-      insult: line(cur),
+      insult: exampleLine(cur),
       kys: KYS_RE.test(cur.text),
       answer,
     };
@@ -160,6 +206,34 @@ export function insultIncidents(exp: DceExport, targetId: string): InsultInciden
 }
 
 /**
+ * One line as an example line: author's username and the text cut to {@link MAX_TEXT}, a split
+ * surrogate pair losing its stray half.
+ * @param x - The line.
+ * @returns The example line.
+ */
+export function exampleLine(x: TimedLine): ExampleLine {
+  return { name: x.m.author.name, text: x.text.slice(0, MAX_TEXT).replace(/[\uD800-\uDBFF]$/, "") };
+}
+
+/**
+ * Share of each outcome among some labels; nulls (left out) are skipped.
+ * @param labels - One label per case, or null.
+ * @param keys - Every outcome, so one never seen still gets a share of 0.
+ * @returns The count and shares, or undefined when none are labelled.
+ */
+export function countShares<K extends string>(
+  labels: ReadonlyArray<K | null>,
+  keys: readonly K[],
+): Shares<K> | undefined {
+  const kept = labels.filter((l): l is K => l !== null);
+  if (!kept.length) return undefined;
+  const shares = Object.fromEntries(
+    keys.map((r) => [r, kept.filter((l) => l === r).length / kept.length]),
+  ) as Record<K, number>;
+  return { n: kept.length, shares };
+}
+
+/**
  * Share of each reaction among labelled incidents; labels of null (not really an insult) are
  * left out.
  * @param labels - One label per incident, or null.
@@ -168,18 +242,13 @@ export function insultIncidents(exp: DceExport, targetId: string): InsultInciden
 export function reactionShares(
   labels: ReadonlyArray<InsultReaction | null>,
 ): ReactionShares | undefined {
-  const kept = labels.filter((l): l is InsultReaction => l !== null);
-  if (!kept.length) return undefined;
-  const shares = Object.fromEntries(
-    INSULT_REACTIONS.map((r) => [r, kept.filter((l) => l === r).length / kept.length]),
-  ) as Record<InsultReaction, number>;
-  return { n: kept.length, shares };
+  return countShares(labels, INSULT_REACTIONS);
 }
 
 /**
- * How many insults the person's overall shares are worth as a prior for a subset of their
- * insults, estimated from their own data (empirical Bayes). Their labelled insults are grouped
- * by who threw them, and the method of moments for a Dirichlet-multinomial finds the weight `m`
+ * How many cases the person's overall shares are worth as a prior for a subset of them (death
+ * wishes among insults, one depth of follow-ups), estimated from their own data (empirical
+ * Bayes). Their labelled cases are grouped by who sent them, and the method of moments for a Dirichlet-multinomial finds the weight `m`
  * at which the groups stray from the overall shares by as much as they really do: a group of n
  * has its chi-square inflated by (n + m) / (1 + m) over pure sampling noise.
  * @param groups - Labels per group (one group per insulter); groups under two say nothing of spread.
@@ -187,13 +256,13 @@ export function reactionShares(
  * @returns The weight: 0 when groups differ wildly, capped at the overall count when they differ
  *   no more than noise, as the prior rests on that many insults and can't count for more.
  */
-export function priorWeight(
-  groups: ReadonlyArray<readonly InsultReaction[]>,
-  overall: ReactionShares,
+export function priorWeight<K extends string>(
+  groups: ReadonlyArray<readonly K[]>,
+  overall: Shares<K>,
 ): number {
   const used = groups.filter((g) => g.length >= 2);
   const total = used.reduce((sum, g) => sum + g.length, 0);
-  const seen = INSULT_REACTIONS.filter((r) => overall.shares[r] > 0);
+  const seen = (Object.keys(overall.shares) as K[]).filter((r) => overall.shares[r] > 0);
   if (used.length < 2 || seen.length < 2) return overall.n;
   // Pearson chi-square of each group against the overall shares
   let chi = 0;
@@ -229,17 +298,17 @@ export function priorWeight(
  * @param weight - Prior weight from {@link priorWeight}.
  * @returns The raw count with blended shares.
  */
-export function blendShares(
-  subset: ReactionShares,
-  overall: ReactionShares,
+export function blendShares<K extends string>(
+  subset: Shares<K>,
+  overall: Shares<K>,
   weight: number,
-): ReactionShares {
+): Shares<K> {
   const shares = Object.fromEntries(
-    INSULT_REACTIONS.map((r) => [
+    (Object.keys(overall.shares) as K[]).map((r) => [
       r,
       (subset.shares[r] * subset.n + weight * overall.shares[r]) / (subset.n + weight),
     ]),
-  ) as Record<InsultReaction, number>;
+  ) as Record<K, number>;
   return { n: subset.n, shares };
 }
 
@@ -339,23 +408,73 @@ export function measureReactions(
 }
 
 /**
+ * Round a count-and-shares record to three places, for the draft.
+ * @param x - The record.
+ * @returns The same, rounded.
+ */
+export function roundShares<K extends string>(x: Shares<K>): Shares<K> {
+  return {
+    n: x.n,
+    shares: Object.fromEntries(
+      (Object.keys(x.shares) as K[]).map((k) => [k, Math.round(x.shares[k] * 1000) / 1000]),
+    ) as Record<K, number>,
+  };
+}
+
+/**
  * Round shares to three places so the draft stays readable. The slur-back share keeps four, as
  * the bot states it as a count (share times n, rounded), which must come back exact.
  * @param r - Measured reactions.
  * @returns The same, rounded.
  */
 export function roundReactions(r: InsultReactions): InsultReactions {
-  const round = (x: ReactionShares): ReactionShares => ({
-    n: x.n,
-    shares: Object.fromEntries(
-      INSULT_REACTIONS.map((k) => [k, Math.round(x.shares[k] * 1000) / 1000]),
-    ) as Record<InsultReaction, number>,
-  });
+  const round = roundShares<InsultReaction>;
   return {
     ...round(r),
+    ...(r.samples ? { samples: r.samples } : {}),
     ...(r.kys ? { kys: round(r.kys) } : {}),
     ...(r.slurBack
       ? { slurBack: { n: r.slurBack.n, share: Math.round(r.slurBack.share * 10000) / 10000 } }
       : {}),
   };
+}
+
+/**
+ * Real answers for each sampled reaction ({@link SAMPLED_REACTIONS}): up to {@link MAX_SAMPLES}
+ * distinct ones, each cut to {@link MAX_TEXT}, picked with a seeded sample so a rerun keeps the
+ * same set, plus their length deciles from {@link SAMPLE_DECILES_MIN} answers up.
+ * @param incidents - The insults.
+ * @param labels - One label per incident, null where it was left out.
+ * @param seed - Seeds the pick per reaction.
+ * @returns Samples per reaction that has any answers, or undefined when none has.
+ */
+export function insultSamples(
+  incidents: readonly InsultIncident[],
+  labels: ReadonlyArray<InsultReaction | null>,
+  seed: string,
+): InsultReactions["samples"] {
+  const out: NonNullable<InsultReactions["samples"]> = {};
+  for (const r of SAMPLED_REACTIONS) {
+    const answers = incidents.flatMap((inc, i) =>
+      labels[i] === r && inc.answer !== undefined ? [inc.answer] : [],
+    );
+    if (!answers.length) continue;
+    // Dedupe on the cut text, case and spacing ignored, keeping the first spelling met
+    const distinct = new Map<string, string>();
+    for (const a of answers) {
+      const cut = a
+        .slice(0, MAX_TEXT)
+        .replace(/[\uD800-\uDBFF]$/, "")
+        .trim();
+      const key = cut.toLowerCase().replace(/\s+/g, " ");
+      if (cut && !distinct.has(key)) distinct.set(key, cut);
+    }
+    const entry: ReactionSamples = {
+      n: answers.length,
+      lines: sample([...distinct.values()], MAX_SAMPLES, seededRandom(`${seed}:${r}`)),
+    };
+    if (answers.length >= SAMPLE_DECILES_MIN) entry.deciles = deciles(answers.map((a) => a.length));
+    out[r] = entry;
+  }
+  return Object.keys(out).length ? out : undefined;
 }

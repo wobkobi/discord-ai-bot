@@ -1,9 +1,11 @@
 // scripts/build-persona.ts
 // Builds a persona from DiscordChatExporter JSON exports: an example bank of the person's real
 // exchanges with embeddings (persona-examples.json), and with --describe a draft persona file
-// (persona.draft.json) whose description, styleRules and caricature the model writes from
-// their messages, with measured insult reactions and GIF, sticker, reaction and emote rates
-// (mediaRates) and how often they call someone by name (nameAddress), for review before it
+// (persona.draft.json) whose description and caricature the model writes from their messages,
+// with measured typing stats, insult reactions and real answers to them, GIF, sticker, reaction
+// and emote rates (mediaRates), how often they call someone by name (nameAddress), what they do
+// when replied to (followUps) and chased (rePing), how often they answer with a Discord reply
+// (replyShare) and how long they answer a picture (pictureReplies), for review before it
 // becomes persona.json. --describe-only redrafts the persona file without rebuilding the bank.
 // With BOT_LOCALE set in .env, the description is spelt for that locale.
 //
@@ -16,7 +18,8 @@
 //
 // The draft is written by --model, else AI_MODEL, as provider:model (see .env.example); insults
 // are labelled by --label-model, else a fixed cheap model, and the labels are cached in
-// --label-cache (insult-labels.json in --out) so a redraft reports the same shares. Every random
+// --label-cache (insult-labels.json in --out) so a redraft reports the same shares; the re-ping
+// answers are labelled and cached the same way. Every random
 // sample is seeded from the user ID, or --seed. Embeddings use EMBEDDING_MODEL and
 // EMBEDDING_DIMENSIONS, and the bank records the model and vector length.
 
@@ -26,11 +29,13 @@ import { checkModelConfig } from "@/services/ai/providers";
 import { loadPeople } from "@/services/peopleService";
 import type { BankSource, ExampleBankFile } from "@/types/exampleBank";
 import {
+  FOLLOW_UP_DEPTHS,
   INSULT_REACTIONS,
   type InsultReaction,
   type InsultReactions,
   isMediaHabit,
   type MediaRates,
+  type Shares,
 } from "@/types/persona";
 import {
   buildExchanges,
@@ -54,9 +59,19 @@ import {
   readExports,
 } from "./lib/exportFiles";
 import {
+  followUpCases,
+  measureFollowUps,
+  measurePictureReplies,
+  measureRePing,
+  measureReplyShare,
+  RE_PING_MIN_CASES,
+  rePingCases,
+} from "./lib/followUps";
+import {
   DEFAULT_LABEL_MODEL,
   incidentText,
   labelInsults,
+  labelRePings,
   passCountsText,
   REACTION_WORDS,
   readLabelCache,
@@ -65,9 +80,11 @@ import {
 import {
   type InsultIncident,
   insultIncidents,
+  insultSamples,
   measureReactions,
   type ReactionShares,
   roundReactions,
+  roundShares,
   spreadByShares,
 } from "./lib/insultReactions";
 import { measureMediaRates, mediaRatesText } from "./lib/mediaRates";
@@ -217,6 +234,17 @@ interface DraftEvidence {
  */
 function sharesText(r: ReactionShares): string {
   return `over ${r.n}: ${INSULT_REACTIONS.map((k) => `${REACTION_WORDS[k].replace(/ \(.*\)$/, "")} ${Math.round(r.shares[k] * 100)}%`).join(", ")}`;
+}
+
+/**
+ * Shares of any outcomes as the log reads them.
+ * @param r - Count and shares.
+ * @returns "over 40: answered 60%, ..." with each outcome's key.
+ */
+function keyedSharesText(r: Shares<string>): string {
+  return `over ${r.n}: ${Object.entries(r.shares)
+    .map(([k, v]) => `${k} ${Math.round(v * 100)}%`)
+    .join(", ")}`;
 }
 
 /**
@@ -398,15 +426,16 @@ async function draftDescription(
 }
 
 /**
- * Typing stats as stored in the draft: counts as they are, shares to four places.
+ * Typing stats as stored in the draft: counts and length cut points as they are, shares to
+ * four places.
  * @param stats - Measured stats.
  * @returns The same, rounded.
  */
 function roundStats(stats: TypingStats): TypingStats {
   return Object.fromEntries(
-    Object.entries(stats).map(([k, v]) => [
+    Object.entries(stats).map(([k, v]: [string, number | number[]]) => [
       k,
-      Number.isInteger(v) ? v : Math.round(v * 10000) / 10000,
+      Array.isArray(v) || Number.isInteger(v) ? v : Math.round(v * 10000) / 10000,
     ]),
   ) as unknown as TypingStats;
 }
@@ -486,7 +515,8 @@ void (async () => {
 
   const describeOnly = args["describe-only"];
   const describing = args.describe || describeOnly;
-  // Media rates need attachments, stickers and reactions, which only the draft uses
+  // Media rates, follow-ups and picture replies need attachments, stickers and reactions, which
+  // only the draft uses
   const exports = await readExports(
     args.export,
     describing ? { keepAttachments: true, keepMedia: true } : {},
@@ -500,7 +530,8 @@ void (async () => {
   const allExchanges = collectExchanges(exports, target.id, Infinity);
   const exchanges = allExchanges.slice(0, max);
   if (!exchanges.length) throw new Error(`No usable messages from ${name} in the export`);
-  // Typing stats, style rules, slur share and name address count every reply, repeats and all:
+  // Typing stats, slur share, name address, reply share and picture replies count every reply,
+  // repeats and all:
   // the bank drops repeated replies, and short ones ("lol", "ok") repeat most, so the bank alone
   // reads longer and more multi-line than the person really is
   const everyReply = exports.flatMap((e) => buildExchanges(e, target.id));
@@ -510,6 +541,10 @@ void (async () => {
   console.log(`\n${name} (${target.id}): ${ownMessages} messages > ${exchanges.length} exchanges`);
   console.log(
     `  every reply: ${everyReply.length}, with context: ${exchanges.filter((e) => e.context.length).length}, median reply ${stats.medianReplyChars} chars`,
+  );
+  const pct = (share = 0): string => `${(share * 100).toFixed(1)}%`;
+  console.log(
+    `  length deciles ${stats.lengthDeciles?.join(", ")}; lines per multi-line reply median ${stats.medianLinesPerMulti}, p90 ${stats.p90LinesPerMulti}; all caps ${pct(stats.allCaps)}, stretched ${pct(stats.stretched)}, repeated !? ${pct(stats.repeatedMarks)}`,
   );
   console.log("\nFive random exchanges, to check the grouping:");
   for (const ex of sample(exchanges, 5, seededRandom(`${seed}:preview`))) {
@@ -584,15 +619,36 @@ void (async () => {
     console.log(
       `  ${counts.labelled} labelled (${counts.unanswered} unanswered, no call needed), ${counts.notInsult} not an insult, ${counts.gate.cached + counts.reaction.cached} labels from ${labelCacheFile}`,
     );
-    if (counts.batchesFailed) {
-      throw new Error(
-        `Labelling failed: ${counts.batchesFailed} batch call(s) threw after retries, so the shares would be incomplete. No draft written; the labels so far are cached in ${labelCacheFile}, so a re-run asks only for the rest.`,
+    const labelFailure = (failed: number): Error =>
+      new Error(
+        `Labelling failed: ${failed} batch call(s) threw after retries, so the shares would be incomplete. No draft written; the labels so far are cached in ${labelCacheFile}, so a re-run asks only for the rest.`,
       );
-    }
+    if (counts.batchesFailed) throw labelFailure(counts.batchesFailed);
+    // Chased after leaving someone: labelled before the paid draft, so a failure stops first
+    const chased = exports.flatMap((e) => rePingCases(e, target.id));
+    console.log(`Chased after leaving someone: ${chased.length}; labelling...`);
+    const rePingLabels = await labelRePings(chased, ai, {
+      name: target.name,
+      model: labelModel,
+      seed: `${seed}:labels`,
+      cache,
+    });
+    writeLabelCache(labelCacheFile, cache);
+    console.log(`  ${passCountsText("rePing", rePingLabels.counts)}`);
+    if (rePingLabels.failed) throw labelFailure(1);
     const { labels } = labelled;
     const measured = measureReactions(incidents, labels);
-    const reactions = measured?.reactions;
+    const samples = insultSamples(incidents, labels, `${seed}:samples`);
+    const reactions = measured && {
+      ...measured.reactions,
+      ...(samples ? { samples } : {}),
+    };
     if (reactions) console.log(`Reactions ${sharesText(reactions)}`);
+    for (const [r, s] of Object.entries(samples ?? {})) {
+      console.log(
+        `  ${r}: ${s.lines.length} real answers kept of ${s.n}${s.deciles ? `, length deciles ${s.deciles.join(", ")}` : ""}`,
+      );
+    }
     if (measured?.kysRaw) {
       console.log(
         `kys raw ${sharesText(measured.kysRaw)}${measured.kysPrior ? `; prior (the other insults) ${sharesText(measured.kysPrior)} at weight ${measured.kysWeight!.toFixed(1)}` : "; no other insults to lean on"}`,
@@ -630,6 +686,33 @@ void (async () => {
       targetNames.add(m.author.name.toLowerCase());
       if (m.author.nickname?.trim()) targetNames.add(m.author.nickname.trim().toLowerCase());
     }
+    const followUpsMeasured = measureFollowUps(exports.flatMap((e) => followUpCases(e, target.id)));
+    if (followUpsMeasured) {
+      const { followUps, weight } = followUpsMeasured;
+      console.log(`Replied to while around ${keyedSharesText(followUps)}`);
+      for (const bucket of FOLLOW_UP_DEPTHS) {
+        const d = followUps.byDepth[bucket];
+        if (d) console.log(`  depth ${bucket} ${keyedSharesText(d)}`);
+      }
+      console.log(`  each depth pulled towards the overall shares at weight ${weight.toFixed(1)}`);
+    }
+    const rePing = measureRePing(rePingLabels.labels);
+    console.log(
+      rePing
+        ? `Chased after leaving someone ${keyedSharesText(rePing)}`
+        : `Chased after leaving someone: under ${RE_PING_MIN_CASES} of ${chased.length} labelled, so none stored`,
+    );
+    const replyShare = measureReplyShare(everyReply);
+    if (replyShare) {
+      console.log(`Sent as a Discord reply: ${pct(replyShare.share)} of ${replyShare.n} answers`);
+    }
+    const pictureReplies = measurePictureReplies(everyReply);
+    const pictureCount = everyReply.filter((ex) => ex.answersPicture).length;
+    console.log(
+      pictureReplies
+        ? `Answers to a picture: ${pictureReplies.n}, length deciles ${pictureReplies.deciles.join(", ")}`
+        : `Answers to a picture: ${pictureCount}, too few to store`,
+    );
     const media = measureMediaRates(exports, target.id, targetNames);
     if (media) console.log(`Media rates:\n  ${mediaRatesText(media).join("\n  ")}`);
     const listed = new Map([...loadPeople()].map(([id, p]) => [id, p.names]));
@@ -688,18 +771,12 @@ void (async () => {
     if (rare.length) {
       console.warn(`Quotes said fewer than ${QUOTE_MIN_USES} times, check them: ${rareNote}`);
     }
-    // Rules switch on only for habits the person shows nearly always, or nearly never
     const draft = {
       comment:
         "Review and edit, then save as persona.json beside persona-examples.json." +
         (rare.length ? ` Quotes said fewer than ${QUOTE_MIN_USES} times: ${rareNote}` : ""),
       cloneUserId: target.id,
       name,
-      styleRules: {
-        lowercase: stats.lowercase >= 0.85,
-        stripTrailingPeriod: stats.trailingPeriod <= 0.1,
-        stripDashes: stats.dashes <= 0.01,
-      },
       baseDescription: drafted.baseDescription,
       ...(drafted.caricature ? { caricature: drafted.caricature } : {}),
       typingStats: roundStats(stats),
@@ -713,6 +790,24 @@ void (async () => {
             },
           }
         : {}),
+      ...(followUpsMeasured
+        ? {
+            followUps: {
+              ...roundShares(followUpsMeasured.followUps),
+              byDepth: Object.fromEntries(
+                Object.entries(followUpsMeasured.followUps.byDepth).map(([k, v]) => [
+                  k,
+                  roundShares(v),
+                ]),
+              ),
+            },
+          }
+        : {}),
+      ...(rePing ? { rePing: roundShares(rePing) } : {}),
+      ...(replyShare
+        ? { replyShare: { n: replyShare.n, share: Math.round(replyShare.share * 1000) / 1000 } }
+        : {}),
+      ...(pictureReplies ? { pictureReplies } : {}),
     };
     const draftFile = path.join(args.out, "persona.draft.json");
     writeFileSync(draftFile, `${JSON.stringify(draft, null, 2)}\n`);
