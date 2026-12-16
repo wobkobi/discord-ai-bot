@@ -136,6 +136,7 @@ import {
 } from "@/services/promptFormat";
 import {
   BURST_LINE_CHARS,
+  echoedLine,
   enforcePlan,
   exampleFits,
   insultShares,
@@ -150,6 +151,7 @@ import {
 } from "@/services/replyRoll";
 import {
   buildReplyChain,
+  copyNote,
   exampleQuery,
   formatNicknames,
   FORMULA_RE,
@@ -3885,6 +3887,7 @@ function checkPersonaPrompt(): void {
     "the real style sends no word of the caricature, and turned up without one is the real style",
     !/caricature|turn it up|turned up/i.test(real) &&
       real.includes("no softer and no louder") &&
+      real.includes("never disapprove, tell anyone off") &&
       getSystemPrompt("Bot", "persona", base, true, "turned-up") === faithful &&
       real === faithful,
   );
@@ -6813,14 +6816,14 @@ function checkPlanWording(): void {
     "roll",
     "a burst names its lines and the words on each, a re-ping is said, and a reply to someone names no reaction",
     burst.startsWith(
-      "This reply: three short lines, each sent as its own message, two to five words on each line.",
+      "This reply: three short lines, each sent as its own message, one thought carried on from line to line as if hitting enter halfway, some lines just a word, not a list of separate quips, two to five words on each line.",
     ) &&
       burst.includes("An emoji or a laugh is fine in this one if it fits.") &&
       renderPlan({ ...BARE_PLAN, band: 4, maxChars: 25, lines: 2 }).includes(
-        "two short lines, each sent as its own message, at most two words on each line.",
+        "two short lines, each sent as its own message, one thought carried on from line to line as if hitting enter halfway, some lines just a word, not a list of separate quips, at most two words on each line.",
       ) &&
       renderPlan({ ...BARE_PLAN, band: 9, minChars: 72, maxChars: 216, lines: 3 }).includes(
-        "three short lines, each sent as its own message, four words or more on each line.",
+        "three short lines, each sent as its own message, one thought carried on from line to line as if hitting enter halfway, some lines just a word, not a list of separate quips, four words or more on each line.",
       ) &&
       !/react/i.test(burst) &&
       burst.includes("they came back to you: carry on as if nothing happened"),
@@ -6833,7 +6836,7 @@ function checkPlanWording(): void {
     "roll",
     "an insult with no samples still says the way and its length, and a reaction-only plan says only that",
     hit.includes(
-      'If the message is an insult at you: hit back with an actual insult aimed at them, between three and six words, no apologies, no "fair enough", no "no worries".',
+      `If the message is an insult at you: hit back with an actual insult aimed at them, blunt and dumb rather than clever, never a "you're a X with the Y of a Z" roast, between three and six words, no apologies, no "fair enough", no "no worries".`,
     ) &&
       !hit.includes("overrides the length") &&
       renderPlan({ ...BARE_PLAN, reaction: "only" }).startsWith(
@@ -6867,7 +6870,7 @@ function checkPlanWording(): void {
       ceiling(10, 4).startsWith("This reply: about one word, one line.") &&
       ceiling(47, 35).startsWith("This reply: between six and seven words, one line.") &&
       renderPlan({ ...BARE_PLAN, band: 3, maxChars: 22, lines: 2 }).includes(
-        "two short lines, each sent as its own message, a word or two on each line.",
+        "two short lines, each sent as its own message, one thought carried on from line to line as if hitting enter halfway, some lines just a word, not a list of separate quips, a word or two on each line.",
       ),
   );
   const known = renderPlan({
@@ -6905,10 +6908,67 @@ function checkPlanWording(): void {
         insult: { reaction: "hitBack", samples: ["no you"], swear: true },
         move: { move: "opinion", samples: [], swear: true },
       }).endsWith(
-        `If the message is an insult at you: hit back with an actual insult aimed at them, as harsh as their real answers, with a real swear word in it, no apologies, no "fair enough", no "no worries", the way these real ones go: "no you". Don't reuse one word for word. If the message isn't an insult: give your own take on it: a view, a complaint or a disagreement, with a real swear word in it.`,
+        `If the message is an insult at you: hit back with an actual insult aimed at them, blunt and dumb rather than clever, never a "you're a X with the Y of a Z" roast, as harsh as their real answers, with a real swear word in it, no apologies, no "fair enough", no "no worries", the way these real ones go: "no you". Don't reuse one word for word. If the message isn't an insult: give your own take on it: a view, a complaint or a disagreement, with a real swear word in it.`,
       ) &&
       renderPlan({ ...BARE_PLAN, move: { move: "straight", samples: [] } }) ===
-        `${renderPlan(BARE_PLAN)} This reply: answer it plainly: no joke, no bit.`,
+        `${renderPlan(BARE_PLAN)} This reply: answer it plainly: no joke, no bit, and no polite filler like "fair enough", "all good", "no worries" or "moving on".`,
+  );
+  const slide = {
+    n: 10,
+    shares: { hitBack: 0, brushOff: 0, laughOff: 0, argue: 0, hurt: 0, concede: 0, ignore: 1 },
+  };
+  const bands = (insulted: boolean): number[] => {
+    const rng = seededRandom("let it slide");
+    const stats = { lengthDeciles: [5, 10, 15, 19, 25, 31, 39, 52, 73] };
+    return Array.from(
+      { length: 500 },
+      () => rollReply({ stats, under: {}, insult: slide, insulted }, rng).band ?? -1,
+    );
+  };
+  const slid = bands(true);
+  check(
+    "roll",
+    "letting a known insult slide draws from the longer half and rules out a one-word answer; other replies draw any length",
+    Math.min(...slid) === 5 &&
+      Math.max(...slid) === 9 &&
+      new Set(slid).size === 5 &&
+      new Set(bands(false)).size === 10 &&
+      renderPlan({
+        ...BARE_PLAN,
+        insulted: true,
+        insult: { reaction: "ignore", samples: [] },
+      }).includes('never just "right" or "ok"'),
+  );
+  const deciles = [5, 10, 20, 24, 28, 32, 36, 40, 44];
+  const comebacks = (lines: string[]): Set<string> => {
+    const rng = seededRandom("comeback lines");
+    const stats = {
+      lengthDeciles: deciles,
+      medianLinesPerMulti: 2,
+      p90LinesPerMulti: 4,
+    };
+    const hit = {
+      n: 10,
+      shares: { hitBack: 1, brushOff: 0, laughOff: 0, argue: 0, hurt: 0, concede: 0, ignore: 0 },
+      samples: { hitBack: { n: 10, lines, deciles } },
+    };
+    return new Set(
+      Array.from({ length: 400 }, () => {
+        const plan = rollReply({ stats, under: {}, insult: hit, insulted: true }, rng);
+        return `${(plan.minChars ?? 0) >= 40 ? "long" : "short"} ${plan.lines}`;
+      }),
+    );
+  };
+  const split = comebacks(["no you", "oh look\nhe found the kettle\nwell done you"]);
+  const flat = comebacks(["no you", "oh look he found the kettle well done you"]);
+  check(
+    "roll",
+    "a known insult is answered over as many lines as their real answers of that length",
+    split.has("long 3") &&
+      !split.has("long 1") &&
+      split.has("short 1") &&
+      flat.has("long 1") &&
+      ![...flat].some((k) => !k.endsWith(" 1")),
   );
   const dynamic = getDynamicSystemPrompt({ interject: false });
   check(
@@ -7344,12 +7404,23 @@ function checkAuditRates(): void {
 async function checkRepeatGuard(): Promise<void> {
   check(
     "roll",
-    "a run of four words shared with a recent message is a repeat; three is not",
+    "a run of four words shared with a recent message is a repeat, and so is a whole short one; three words of a longer one are not",
     repeatedRun("lol You're still not online, mate", ["ok", "you're still NOT online."]) ===
       "youre still not online" &&
       repeatedRun("still not online", ["you're still not online"]) === null &&
+      repeatedRun("Right.", ["ok", "right", "nah"]) === "right" &&
+      repeatedRun("right", ["right behind you"]) === null &&
+      repeatedRun("[REACT: 💀]", ["[REACT: 💀]"]) === null &&
       repeatedRun("see https://tenor.com/view/a-b-c-d-e", ["https://tenor.com/view/a-b-c-d-e"]) ===
         null,
+  );
+  check(
+    "roll",
+    "a reply that only says back a line from the chat is an echo; one that adds to it is not",
+    echoedLine("Right", ["so what now", "right."]) === "right." &&
+      echoedLine("right, off to bed", ["right"]) === null &&
+      echoedLine("[REACT: 💀]", ["https://x.example/a"]) === null &&
+      reAskFor("right", BARE_PLAN, ["right"], ["right"])?.repeated === "right",
   );
   const saved = process.env.BOT_MODE;
   process.env.BOT_MODE = "persona";
@@ -7358,6 +7429,7 @@ async function checkRepeatGuard(): Promise<void> {
     const ask = async (
       replies: string[],
       recentOwn: string[],
+      historyMessages: HistoryMessage[] = [],
     ): Promise<{ text: string; repeated?: string; systems: string[] }> => {
       const systems: string[] = [];
       let calls = 0;
@@ -7380,6 +7452,8 @@ async function checkRepeatGuard(): Promise<void> {
         botName: "Bot",
         scope: "g1",
         recentOwn,
+        channelHistory: historyMessages.map((m) => m.line).join("\n"),
+        historyMessages,
       });
       return { text: out.text, systems, ...(out.repeated ? { repeated: out.repeated } : {}) };
     };
@@ -7398,6 +7472,23 @@ async function checkRepeatGuard(): Promise<void> {
         !!fired.systems[1]?.includes('You already said "youre still not online"') &&
         quiet.systems.length === 1 &&
         quiet.repeated === undefined,
+    );
+    const line = {
+      id: "h1",
+      authorId: "5",
+      speaker: "dave",
+      content: "right",
+      line: "dave: right",
+    };
+    const echo = await ask(["Right", "nah"], [], [line]);
+    const back = await ask(["u there?", "yo"], []);
+    check(
+      "roll",
+      "a line from the channel or the message itself said back is asked again, naming it",
+      echo.text === "nah" &&
+        echo.systems.length === 2 &&
+        !!echo.systems[1]?.includes('just said "right"') &&
+        back.text === "yo",
     );
   } finally {
     setExampleBank(null);
@@ -7790,6 +7881,12 @@ async function checkReAsks(): Promise<void> {
       reAskFor("nah you just suck", shown, ["ok"]) === null &&
       both?.repeated === "imagine typing that out loud" &&
       both.copied === undefined,
+  );
+  check(
+    "roll",
+    "the re-ask for a reused real line also rules out the bot's last message",
+    copyNote("cope harder", "right").includes('Your last message was "right"') &&
+      !copyNote("cope harder").includes("last message"),
   );
 }
 

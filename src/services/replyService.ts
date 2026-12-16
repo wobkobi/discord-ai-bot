@@ -104,12 +104,27 @@ function repeatNote(run: string): string {
 }
 
 /**
- * Added to the request when a reply reuses one of the real lines shown beside the insult line.
- * @param line - The real line it reused.
+ * Added to the request when a reply only says back a line from the chat.
+ * @param line - The line.
  * @returns The note.
  */
-function copyNote(line: string): string {
-  return `"${line.replace(/\s*\n\s*/g, " ").trim()}" is one of their real lines. Say it another way this time.`;
+function echoNote(line: string): string {
+  return `Someone in this chat just said "${line.replace(/\s*\n\s*/g, " ").trim()}". Don't say it back: answer in words of your own.`;
+}
+
+/**
+ * Added to the request when a reply reuses one of the real lines shown beside the insult line.
+ * The second answer isn't checked again, so the bot's last message is ruled out here too.
+ * @param line - The real line it reused.
+ * @param last - The bot's last message in the channel, if any.
+ * @returns The note.
+ */
+export function copyNote(line: string, last?: string): string {
+  const quoted = (text: string): string => `"${text.replace(/\s*\n\s*/g, " ").trim()}"`;
+  const said = last?.trim()
+    ? ` Your last message was ${quoted(last)}, so not that again either.`
+    : "";
+  return `${quoted(line)} is one of their real lines. Say it another way this time.${said}`;
 }
 
 /** One entry of the request's messages array, text-only or multimodal. */
@@ -1267,19 +1282,35 @@ export async function generateReply(
     }
   }
 
-  // One more ask at most (reAskFor), for a run of words from the bot's own recent messages,
-  // compared with its own text so no word list decides it, or one of the real insult answers
-  // the plan showed, reused. The second answer is sent either way unless it has nothing to send.
-  const reAsk = plan ? reAskFor(replyText, plan, options.recentOwn ?? []) : null;
-  const repeated = reAsk?.repeated;
-  const copied = reAsk?.copied;
-  if (repeated || copied) {
+  // One more ask at most (reAskFor), for a run of words from the bot's own recent messages or a
+  // line from the chat said back, so no word list decides it, or one of the real answers the
+  // plan showed, reused. The second answer is sent either way unless it has nothing to send.
+  const heard = [
+    currentText,
+    ...history.filter((m) => m.speaker !== "You").map((m) => m.content),
+    ...chain.ids.flatMap((id) => {
+      const turn = convoHistory.get(id);
+      return turn?.role === "user" ? [turn.content] : [];
+    }),
+    ...(mode === "persona" ? recentCloneMessages(options.scope) : []),
+  ];
+  const reAsk = plan ? reAskFor(replyText, plan, options.recentOwn ?? [], heard) : null;
+  const { repeated, echoed, copied } = reAsk ?? {};
+  if (reAsk) {
     logger.warn(
       repeated
         ? `[replyService] The reply repeats "${repeated}" from a recent message - asking again`
-        : "[replyService] The reply reuses a real insult answer word for word - asking again",
+        : echoed
+          ? "[replyService] The reply only says back a line from the chat - asking again"
+          : "[replyService] The reply reuses a real insult answer word for word - asking again",
     );
-    addNote(repeated ? repeatNote(repeated) : copyNote(copied!));
+    addNote(
+      repeated
+        ? repeatNote(repeated)
+        : echoed
+          ? echoNote(echoed)
+          : copyNote(copied!, options.recentOwn?.at(-1)),
+    );
     try {
       const { res, text } = await completeWithRecovery();
       logger.info(tokenLogLine(res.usage));

@@ -178,13 +178,15 @@ export function insultShares(
  * a generous ceiling, as it can run long.
  * @param cuts - Nine cut points in characters, never falling.
  * @param rng - Random source in [0, 1).
+ * @param lowest - Shortest band that may be drawn, 0 to 9.
  * @returns The band and its bounds.
  */
 function drawBand(
   cuts: readonly number[],
   rng: () => number,
+  lowest = 0,
 ): { band: number; minChars?: number; maxChars: number } {
-  const band = Math.min(9, Math.floor(rng() * 10));
+  const band = Math.min(9, lowest + Math.floor(rng() * (10 - lowest)));
   const at = (i: number): number => Math.max(1, cuts[i] ?? 1);
   if (band === 9) {
     return {
@@ -211,6 +213,31 @@ function drawLines(median: number, p90: number, rng: () => number): number {
   const top = Math.max(mid, p90);
   const [lo, hi] = rng() < 0.5 ? [2, mid] : [mid, top];
   return lo + Math.floor(rng() * (hi - lo + 1));
+}
+
+/**
+ * Lines an answer to a known insult runs to: as many as one of their real answers of that kind
+ * and length, picked at random. Their longer comebacks are mostly a few short lines in a row;
+ * held to one line, the model fills the length with a polished roast.
+ * @param answers - Their real answers of that kind.
+ * @param minChars - Floor of the drawn band, if any.
+ * @param maxChars - Ceiling of the drawn band.
+ * @param rng - Random source in [0, 1).
+ * @returns The line count, that of the answer nearest in length when none is in the band.
+ */
+function drawAnswerLines(
+  answers: readonly string[],
+  minChars: number | undefined,
+  maxChars: number | undefined,
+  rng: () => number,
+): number {
+  const alike = answers.filter(
+    (a) => a.length >= (minChars ?? 0) && a.length <= (maxChars ?? Infinity),
+  );
+  const off = (a: string): number => Math.abs(a.length - (minChars ?? maxChars ?? 0));
+  const nearest = [...answers].sort((a, b) => off(a) - off(b))[0];
+  const picked = pickLines(alike, 1, rng)[0] ?? nearest;
+  return picked?.split("\n").filter((l) => l.trim()).length || 1;
 }
 
 /**
@@ -282,23 +309,31 @@ export function rollReply(input: RollInput, rng: () => number = Math.random): Re
     plan.insult = drawInsult(input.insult, input, rng);
     if (input.insulted) plan.insulted = true;
   }
-  // A known insult gets one length, that of their real answers of its kind, on one line
-  const answerCuts =
+  // A known insult gets one length and line count, those of their real answers of its kind
+  const answers =
     plan.insulted && plan.insult && plan.insult.reaction !== "ignore"
-      ? input.insult?.samples?.[plan.insult.reaction]?.deciles
+      ? input.insult?.samples?.[plan.insult.reaction]
       : undefined;
+  const answerCuts = answers?.deciles;
   const ownLength = answerCuts?.length === 9;
   const cuts = ownLength
     ? answerCuts
     : input.pictureDeciles?.length === 9
       ? input.pictureDeciles
       : stats?.lengthDeciles;
-  if (cuts?.length === 9) Object.assign(plan, drawBand(cuts, rng));
+  // Letting an insult slide means saying something else, and those answers run long (a median of
+  // 43 characters against 25 over all replies); a one-word band comes out as "right", which
+  // reads as taking the insult. So it draws from the longer half
+  const slides = plan.insulted && plan.insult?.reaction === "ignore";
+  if (cuts?.length === 9) Object.assign(plan, drawBand(cuts, rng, slides ? 5 : 0));
   if (stats?.medianLinesPerMulti !== undefined) {
-    const burst = !ownLength && under.multiLine === true && (stats.p90LinesPerMulti ?? 0) >= 2;
-    const drawn = burst
-      ? drawLines(stats.medianLinesPerMulti, stats.p90LinesPerMulti ?? 0, rng)
-      : 1;
+    const most = stats.p90LinesPerMulti ?? 0;
+    const burst = under.multiLine === true && most >= 2;
+    const drawn = ownLength
+      ? Math.min(drawAnswerLines(answers?.lines ?? [], plan.minChars, plan.maxChars, rng), most)
+      : burst
+        ? drawLines(stats.medianLinesPerMulti, most, rng)
+        : 1;
     // Under two lines' worth the reply is one line; the window stays under for the next reply
     const fits = plan.maxChars === undefined ? drawn : Math.floor(plan.maxChars / BURST_LINE_CHARS);
     const lines = Math.min(drawn, fits);
@@ -513,14 +548,18 @@ function listOf(words: readonly string[], last: string): string {
     : (words[0] ?? "");
 }
 
-/** How each insult reaction is told. */
+/**
+ * How each insult reaction is told. The roast template is named in the hit back because the
+ * model reaches for it, where 7 people checked used it 6 times in about 172,000 replies.
+ */
 const INSULT_HOW: Record<PlannedInsultReaction, string> = {
-  hitBack: "hit back with an actual insult aimed at them",
+  hitBack:
+    'hit back with an actual insult aimed at them, blunt and dumb rather than clever, never a "you\'re a X with the Y of a Z" roast',
   brushOff: "brush it off flat, no insult back",
   laughOff: "laugh it off or play along, no insult back",
   argue: "argue the point itself, like a mate would, no insult or name-calling in it",
   ignore:
-    "let it slide: no mention of the insult and no sign you are skipping past it; answer anything else in their message, or carry on with what the chat was already on as if the jab wasn't there",
+    'let it slide: no mention of the insult and no sign you are skipping past it, so no "anyway"; answer anything else in their message, or if there is nothing else say something of your own, never just "right" or "ok", which takes the insult',
 };
 
 /**
@@ -529,15 +568,24 @@ const INSULT_HOW: Record<PlannedInsultReaction, string> = {
  */
 const NO_GIVING_GROUND = 'no apologies, no "fair enough", no "no worries"';
 
+/**
+ * How the lines of a burst hang together. Told only a count and the words on each, the model
+ * writes a list of matching one-liners, where people carry one thought over uneven lines.
+ */
+const BURST_HOW =
+  "one thought carried on from line to line as if hitting enter halfway, some lines just a word, not a list of separate quips";
+
 /** Ends an instruction when the reply is to swear. "Swear" alone gets a "damn" from the model. */
 const WITH_SWEARING = ", with a real swear word in it";
 
 /**
  * How each move is told. The plain answer is spelled out too: left unsaid, the model often makes
- * a joke instead.
+ * a joke instead. Its polite filler is named because the model falls back on it here, in up to a
+ * third of one audit's plain answers, where 14 people checked use it in under 0.3% of replies.
  */
 const MOVE_HOW: Record<ReplyMove, string> = {
-  straight: "answer it plainly: no joke, no bit",
+  straight:
+    'answer it plainly: no joke, no bit, and no polite filler like "fair enough", "all good", "no worries" or "moving on"',
   joke: "make a joke of it, absurd, dark or silly, not at their expense",
   tease: "take a jab at them, a real dig and not just a comment or a question",
   opinion: "give your own take on it: a view, a complaint or a disagreement",
@@ -590,7 +638,7 @@ export function renderPlan(plan: ReplyPlan): string {
   const length = lengthWords(plan.minChars, plan.maxChars, plan.band === 9);
   const burst = plan.lines !== undefined && plan.lines > 1;
   const shape = burst
-    ? `${COUNT_WORDS[plan.lines!] ?? String(plan.lines)} short lines, each sent as its own message${plan.maxChars !== undefined ? `, ${burstWords(plan.minChars, plan.maxChars, plan.lines!, plan.band === 9)}` : ""}`
+    ? `${COUNT_WORDS[plan.lines!] ?? String(plan.lines)} short lines, each sent as its own message, ${BURST_HOW}${plan.maxChars !== undefined ? `, ${burstWords(plan.minChars, plan.maxChars, plan.lines!, plan.band === 9)}` : ""}`
     : [plan.caps ? "shouted, all in capitals" : "", length, plan.lines === 1 ? "one line" : ""]
         .filter(Boolean)
         .join(", ");
@@ -828,17 +876,20 @@ function repeatWords(text: string): string[] {
 
 /**
  * The longest run of words in a row a reply shares with any of the bot's recent messages, when
- * it is {@link REPEAT_RUN_WORDS} or more: the bot repeating its own bit. Words are compared
- * lower case with punctuation stripped.
+ * it is {@link REPEAT_RUN_WORDS} or more, or is the whole of both however short: the bot
+ * repeating its own bit. The two people checked gave the same answer twice within ten minutes
+ * under 0.5% of the time. Words are compared lower case with punctuation stripped.
  * @param reply - The new reply.
  * @param recent - The bot's recent sent messages in this channel.
- * @returns The repeated run, or null when there is none that long.
+ * @returns The repeated run, or null when there is none.
  */
 export function repeatedRun(reply: string, recent: readonly string[]): string | null {
   const words = repeatWords(reply);
+  const whole = words.join(" ");
   let best: string[] = [];
   for (const earlier of recent) {
     const old = repeatWords(earlier);
+    if (whole && old.join(" ") === whole) return whole;
     // Longest common run of words: run[j] is the run ending at words[i] and old[j]
     let prev = new Array<number>(old.length + 1).fill(0);
     for (let i = 1; i <= words.length; i++) {
@@ -852,6 +903,19 @@ export function repeatedRun(reply: string, recent: readonly string[]): string | 
     }
   }
   return best.length >= REPEAT_RUN_WORDS ? best.join(" ") : null;
+}
+
+/**
+ * The recent chat line a whole reply only says again, compared as {@link repeatedRun} does. The
+ * two people checked sent a line someone else had just said in about 0.4% of messages, where the
+ * model picks up a stray "right" from the chat and keeps answering with it.
+ * @param reply - The new reply.
+ * @param heard - What others just said, the message being answered included.
+ * @returns The line, or null when the reply says anything else.
+ */
+export function echoedLine(reply: string, heard: readonly string[]): string | null {
+  const whole = repeatWords(reply).join(" ");
+  return (whole && heard.find((line) => repeatWords(line).join(" ") === whole)) || null;
 }
 
 /** Shortest shown real line whose word-for-word appearance inside a longer reply is a copy. */
@@ -875,25 +939,32 @@ export function copiedSample(reply: string, samples: readonly string[]): string 
 }
 
 /** Why a reply gets its one re-ask, from {@link reAskFor}. */
-export type ReAsk = { repeated: string; copied?: never } | { copied: string; repeated?: never };
+export type ReAsk =
+  | { repeated: string; echoed?: never; copied?: never }
+  | { echoed: string; repeated?: never; copied?: never }
+  | { copied: string; repeated?: never; echoed?: never };
 
 /**
  * Whether a persona reply is asked for once more, and why. A run of words shared with one of the
- * bot's recent messages ({@link repeatedRun}) is checked first; else one of the real insult
- * answers or move replies its plan showed, reused ({@link copiedSample}). One reason at most, so
- * a reply that would trip both is asked again once.
+ * bot's recent messages ({@link repeatedRun}) is checked first, then a line from the chat said
+ * back ({@link echoedLine}), then one of the real answers its plan showed, reused
+ * ({@link copiedSample}). One reason at most, so a reply is asked again once.
  * @param reply - The reply as it would be sent.
  * @param plan - The reply's plan.
  * @param recentOwn - The bot's recent sent messages in this channel.
+ * @param heard - What others just said in the chat.
  * @returns The reason, or null for none.
  */
 export function reAskFor(
   reply: string,
   plan: ReplyPlan,
   recentOwn: readonly string[],
+  heard: readonly string[] = [],
 ): ReAsk | null {
   const repeated = recentOwn.length ? repeatedRun(reply, recentOwn) : null;
   if (repeated) return { repeated };
+  const echoed = echoedLine(reply, heard);
+  if (echoed) return { echoed };
   const shown = [...(plan.insult?.samples ?? []), ...(plan.move?.samples ?? [])];
   const copied = shown.length ? copiedSample(reply, shown) : null;
   return copied ? { copied } : null;
