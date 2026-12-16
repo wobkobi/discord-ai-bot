@@ -138,6 +138,7 @@ import {
   exampleFits,
   insultShares,
   copiedSample as planCopiedSample,
+  planLogLine,
   reAskFor,
   renderPlan,
   repeatedRun,
@@ -6551,6 +6552,32 @@ function checkReplyRoll(): void {
       !rollReply({ stats, under: {}, moves, interject: true }).move &&
       !rollReply({ stats, under: {} }).move,
   );
+  const pointRng = seededRandom("on point");
+  const answered = Array.from(
+    { length: 2000 },
+    () => rollReply({ stats, under: {}, moves, onPoint: true }, pointRng).move!.move,
+  );
+  const onlyDodge = { ...moves, shares: { ...moves.shares, straight: 0, tease: 0, dodge: 1 } };
+  check(
+    "roll",
+    "a message that has to be answered never draws a dodge, and the other moves keep their ratio",
+    !answered.includes("dodge") &&
+      Math.abs(answered.filter((m) => m === "straight").length / 2000 - 5 / 7) <= 0.04 &&
+      rollReply({ stats, under: {}, moves: onlyDodge, onPoint: true }).move?.move === "straight",
+  );
+  check(
+    "roll",
+    "the log line names what was rolled and how many topic notes went with it",
+    planLogLine({ ...dodging, caps: true }, 2) === "🎲 Plan: move dodge | shout; topic notes: 2" &&
+      planLogLine(
+        {
+          ...dodging,
+          move: undefined,
+          insult: { reaction: "hitBack", samples: [], swear: true },
+        },
+        0,
+      ) === "🎲 Plan: insult hitBack, swear; topic notes: 0",
+  );
   const dealt = (): string[] => {
     const rng = seededRandom("dealt");
     return dealtDice(60, rng).map(
@@ -8092,6 +8119,14 @@ function checkTopicNotes(): void {
     pickTopicNotes(notes, ["https://tenor.com/view/chess-queen-gif-1 @tf2 lol"], "1").length ===
       0 && pickTopicNotes(notes, ["chess https://tenor.com/view/cat-gif-1"], "1").join() === "game",
   );
+  const twoWords: TopicNote[] = [{ words: ["paper planes"], note: "fold" }];
+  check(
+    "topic notes",
+    "a two-word subject also matches run together or hyphenated, but not inside a longer word",
+    ["paper planes", "PaperPlanes?", "paper-planes"].every(
+      (t) => pickTopicNotes(twoWords, [t], "1").join() === "fold",
+    ) && pickTopicNotes(twoWords, ["newspaperplanes", "paper and planes"], "1").length === 0,
+  );
   check(
     "topic notes",
     "at most three are shown, the speaker's first",
@@ -8190,6 +8225,19 @@ async function checkPersonaSpecifics(): Promise<void> {
         !botOnly.includes(note) &&
         joining.includes(note) &&
         !newExchange.includes(note),
+    );
+    // The highest die lands on dodge, the last move, wherever one may be drawn
+    const dodge = "skip their point completely";
+    const dice = { move: 0.99 };
+    const opened = await systemOf([line("1", "u up")], { dice });
+    const carriedOn = await systemOf([line("1", "been out"), line("2", "lol", "1")], { dice });
+    const theirSubject = await systemOf([line("1", "been out"), line("2", "zorbing", "1")], {
+      dice,
+    });
+    check(
+      "topic notes",
+      "a dodge is only for a chat already going and off the persona's subjects",
+      carriedOn.includes(dodge) && !opened.includes(dodge) && !theirSubject.includes(dodge),
     );
     const loud = await systemOf([line("1", "u up")], { style: "turned-up" });
     check(

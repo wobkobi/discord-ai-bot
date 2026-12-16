@@ -11,7 +11,8 @@ export const MAX_TOPIC_NOTES = 3;
 const LINK_OR_PING_RE = /https?:\/\/\S+|www\.\S+|@\S+/gi;
 
 /**
- * Whether a text holds a word or phrase whole, ignoring case, apostrophe style and spacing.
+ * Whether a text holds a word or phrase whole, ignoring case, apostrophe style and spacing. A
+ * phrase also matches run together or hyphenated, as people type "onepiece" for "one piece".
  * @param text - The text to search.
  * @param word - The word or phrase.
  * @returns True when it is there, never as part of a longer word.
@@ -21,7 +22,7 @@ function mentions(text: string, word: string): boolean {
     .trim()
     .replace(/[‘’`]/g, "'")
     .replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
-    .replace(/\s+/g, "\\s+");
+    .replace(/\s+/g, "[\\s-]*");
   return (
     escaped !== "" &&
     new RegExp(`(?<![\\p{L}\\p{N}])${escaped}(?![\\p{L}\\p{N}])`, "iu").test(

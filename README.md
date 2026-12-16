@@ -303,10 +303,11 @@ and the model decides.
 
 With `moves`, a reply that isn't an insult, a re-ping or an interjection draws one move at its
 measured share, with no boost, and shows a few real replies of it. `straight` asks for a plain
-answer with no joke, and `dodge` says to skip their point completely. Whether the reply swears is
-rolled too, at the share measured for that move or insult reaction; when it does, the real replies
-shown are ones that swear. Every insult reaction also rules out apologies, "fair enough" and "no
-worries".
+answer with no joke, and `dodge` says to skip their point completely. A `dodge` is never drawn when
+someone opens a new chat with the bot or brings up a subject it has a topic note on: the person's
+real ones carry on a chat they were already in. Whether the reply swears is rolled too, at the share
+measured for that move or insult reaction; when it does, the real replies shown are ones that swear.
+Every insult reaction also rules out apologies, "fair enough" and "no worries".
 
 Animated GIFs and WebPs in chat are read as three frames, falling back to the link when the frames
 can't be fetched.

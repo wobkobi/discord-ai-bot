@@ -48,6 +48,7 @@ import {
 import {
   enforcePlan,
   exampleFits,
+  planLogLine,
   reAskFor,
   type PlanDice,
   type ReplyPlan,
@@ -763,6 +764,11 @@ export async function generateReply(
     );
   }
 
+  // Someone opening a chat with the bot, or bringing up a subject the person cares about, gets an
+  // answer to it: with no thread of its own to carry on, a dodge there makes up news from nowhere
+  const fresh = convoHistory.size <= 1;
+  const onPoint = fresh || personaTopicNotes([currentText]).length > 0;
+
   // What this reply holds, rolled from the person's rates; undefined outside persona mode
   const plan = rollPersonaReply({
     picture: blocks.some((b) => b.type === "image_url"),
@@ -772,6 +778,7 @@ export async function generateReply(
     gif: !!(getOptional("GIPHY_API_KEY") || gifLibrary),
     sticker: stickerNames.length > 0,
     ...(insulted !== undefined ? { insulted } : {}),
+    ...(onPoint ? { onPoint } : {}),
     ...(options.dice ? { dice: options.dice } : {}),
   });
 
@@ -827,7 +834,6 @@ export async function generateReply(
 
   // What other people just said, for the persona's topic notes. Channel history counts only on a
   // fresh thread that isn't a new exchange, or someone else's subject would come along with it
-  const fresh = convoHistory.size <= 1;
   const said = [
     ...(fresh && options.historyReplyTo !== null ? history : [])
       .filter((m) => m.speaker !== "You")
@@ -840,6 +846,9 @@ export async function generateReply(
       .map((turn) => turn.content),
   ];
 
+  const notes = personaTopicNotes(said, userId);
+  if (plan) logger.info(planLogLine(plan, notes.length));
+
   // Dynamic: changes every call, so last among the system messages
   messages.push({
     role: "system",
@@ -849,14 +858,14 @@ export async function generateReply(
       // sender: in the crosstalk audit a bare "FUCK YOU" from a new person borrowed the last
       // speaker's topic in about 9 of 12 replies, and 2 of 30 with it
       newExchange:
-        channelHistory && convoHistory.size <= 1 && options.historyReplyTo === null
+        channelHistory && fresh && options.historyReplyTo === null
           ? { from: userName, botSpoke: history.some((m) => m.speaker === "You") }
           : undefined,
       fromClone:
         mode === "persona" && cloneUserId && currentTurn?.userId === cloneUserId
           ? userName
           : undefined,
-      notes: personaTopicNotes(said, userId),
+      notes,
       plan,
     }),
   });

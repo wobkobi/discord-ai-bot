@@ -114,6 +114,11 @@ export interface RollInput {
    * out, the plan holds both and the model decides which applies.
    */
   insulted?: boolean;
+  /**
+   * The message has to be answered on its own subject, so `dodge` is never drawn and the other
+   * moves keep their ratio. The person's real dodges carry on a chat they were already in.
+   */
+  onPoint?: boolean;
   /** True when joining in unprompted: one line, no length band and no insult part. */
   interject?: boolean;
   dice?: PlanDice;
@@ -306,7 +311,7 @@ export function rollReply(input: RollInput, rng: () => number = Math.random): Re
     plan.maxChars <= CAPS_MAX_CHARS;
 
   if (input.moves && !input.rePing && !plan.insulted) {
-    const move = drawMove(input.moves, rng, input.dice?.move);
+    const move = drawMove(input.moves, input.onPoint === true, rng, input.dice?.move);
     const swear = swears(input.moves.swear?.[move], input, rng);
     const real = move === "straight" ? undefined : input.moves.samples?.[move];
     plan.move = {
@@ -367,18 +372,41 @@ function drawInsult(
  * Draw one move at its measured share, with no boost: pushing a share up is what made the bot
  * roast at every jab.
  * @param moves - Measured moves.
+ * @param onPoint - Whether to leave `dodge` out.
  * @param rng - Random source in [0, 1).
  * @param die - The draw that picks the move, rolled when left out.
  * @returns The move.
  */
-function drawMove(moves: ReplyMoves, rng: () => number, die: number = rng()): ReplyMove {
-  const total = REPLY_MOVES.reduce((sum, m) => sum + moves.shares[m], 0);
+function drawMove(
+  moves: ReplyMoves,
+  onPoint: boolean,
+  rng: () => number,
+  die: number = rng(),
+): ReplyMove {
+  const drawn = REPLY_MOVES.filter((m) => !(onPoint && m === "dodge"));
+  const total = drawn.reduce((sum, m) => sum + moves.shares[m], 0);
   let left = die * total;
   return (
-    REPLY_MOVES.find((m) => moves.shares[m] > 0 && (left -= moves.shares[m]) < 0) ??
-    REPLY_MOVES.findLast((m) => moves.shares[m] > 0) ??
+    drawn.find((m) => moves.shares[m] > 0 && (left -= moves.shares[m]) < 0) ??
+    drawn.findLast((m) => moves.shares[m] > 0) ??
     "straight"
   );
+}
+
+/**
+ * The log line for what a reply was rolled to be, so a live reply can be traced to its plan.
+ * @param plan - The plan.
+ * @param notes - Topic notes sent with it.
+ * @returns Such as "🎲 Plan: insult hitBack, swear; topic notes: 1".
+ */
+export function planLogLine(plan: ReplyPlan, notes: number): string {
+  const kinds = [
+    plan.insult && [`insult ${plan.insult.reaction}`, plan.insult.swear && "swear"],
+    plan.move && [`move ${plan.move.move}`, plan.move.swear && "swear"],
+    plan.rePing && [`re-ping ${plan.rePing}`],
+    plan.caps && ["shout"],
+  ].flatMap((k) => (k ? [k.filter(Boolean).join(", ")] : []));
+  return `🎲 Plan: ${kinds.join(" | ") || "none"}; topic notes: ${notes}`;
 }
 
 /** Number words for line counts, so "three lines" reads as chat and not as a spec. */

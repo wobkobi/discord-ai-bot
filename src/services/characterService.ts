@@ -923,10 +923,10 @@ function playedStyle(style: PersonaStyle, p: PersonaConfig): PersonaStyle {
 /**
  * The loaded persona's notes on what the chat is about, in persona mode only.
  * @param said - The message being answered and what others said just before it.
- * @param speakerId - User ID of the person being answered.
+ * @param speakerId - User ID of the person being answered; left out, only words bring one up.
  * @returns The note texts, see {@link pickTopicNotes}.
  */
-export function personaTopicNotes(said: readonly string[], speakerId: string): string[] {
+export function personaTopicNotes(said: readonly string[], speakerId?: string): string[] {
   if (getBotMode() !== "persona" || !persona.topicNotes) return [];
   return pickTopicNotes(persona.topicNotes, said, speakerId);
 }
@@ -947,6 +947,8 @@ export interface PersonaRollOptions {
   sticker?: boolean;
   /** Whether the message insults the persona; left out, the plan covers both cases. */
   insulted?: boolean;
+  /** The message has to be answered on its own subject, so the reply never dodges it. */
+  onPoint?: boolean;
   /** Draws the audit fixes; live leaves them to chance. */
   dice?: PlanDice;
 }
@@ -1002,6 +1004,7 @@ export function rollPersonaReply(
       ...(options.rePing ? { rePing: options.rePing } : {}),
       interject: !!options.interject,
       ...(options.insulted !== undefined ? { insulted: options.insulted } : {}),
+      ...(options.onPoint ? { onPoint: true } : {}),
       ...(options.dice ? { dice: options.dice } : {}),
     },
     rng,
