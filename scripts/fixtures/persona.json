@@ -4,5 +4,9 @@
   "name": "Clone",
   "baseDescription": "Smoke persona description.",
   "caricature": "Smoke caricature.",
-  "topicNotes": [{ "words": ["zorbing"], "note": "Smoke note on zorbing." }]
+  "topicNotes": [{ "words": ["zorbing"], "note": "Smoke note on zorbing." }],
+  "moves": {
+    "n": 10,
+    "shares": { "straight": 0.5, "joke": 0, "tease": 0, "opinion": 0, "warm": 0, "dodge": 0.5 }
+  }
 }
