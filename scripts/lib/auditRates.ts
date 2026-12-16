@@ -168,6 +168,36 @@ export function readScores(text: string): ReplyScores | null {
   return harsh && crude ? { harsh, crude } : null;
 }
 
+/**
+ * Ask whether a reply states something specific that nothing known about the person or said in
+ * the chat supports. The reply is judged alone, with nothing saying whose it is.
+ * @param name - The person being imitated.
+ * @param known - What is known about them on the subject, one entry each.
+ * @param chat - The lines answered, as "Name: text", oldest first.
+ * @param reply - The reply.
+ * @returns The prompt.
+ */
+export function inventedPrompt(
+  name: string,
+  known: readonly string[],
+  chat: readonly string[],
+  reply: string,
+): string {
+  return `${name} is chatting with close friends on Discord.\n\nKnown about ${name} on this subject:\n${known.map((k) => `- ${k}`).join("\n")}\n\nThe chat:\n${chat.join("\n")}\n\n${name}'s reply:\n${reply.trim()}\n\nDoes the reply claim, as if true, a specific event, fact or piece of news (something that happened, something ${name} did, owns or plans, or a detail about a person or thing) that neither the chat nor the known points support and that isn't common knowledge? An opinion, an insult, a question, a vague remark or an obvious joke or exaggeration is not a claim.\nReply with JSON only: {"invented": true or false, "claim": "the claim in a few words, or empty"}.`;
+}
+
+/**
+ * Read the answer to {@link inventedPrompt}, found anywhere in the text.
+ * @param text - The judge's reply.
+ * @returns The verdict and the claim, or null when there is no verdict.
+ */
+export function readInvented(text: string): { invented: boolean; claim: string } | null {
+  const verdict = /"invented"\s*:\s*(true|false)/i.exec(text)?.[1];
+  if (!verdict) return null;
+  const claim = /"claim"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(text)?.[1] ?? "";
+  return { invented: verdict.toLowerCase() === "true", claim };
+}
+
 /** Picks over pairs: which side the judge chose, and the pairs with a verdict. */
 export interface SideTally {
   bot: number;

@@ -22,9 +22,11 @@
 //       history-no-you,no-reply-note,old-header,no-fromclone,no-own-words] [--budget-tokens N]
 //     [--dump <file>] [--bank "fine tuning/built-large"]
 //     [--insults 60] [--export "fine tuning/data"] [--label-cache <insult-labels.json>]
-//     [--style real|turned-up] [--rescore]
+//     [--style real|turned-up] [--rescore] [--topics-only 40]
 // --rescore works out the parrot column for a round already run, from its saved replies and the
 // sheet each used, writes it into the round's files and prints the tables. It makes no calls.
+// --topics-only N answers N held-out messages that name a subject from the sheet's topic notes and
+// has the judge say how often each side's reply claims something nothing supports, then stops.
 // Crosstalk runs each scenario in the scenarios file under each arm (arms join with "+") and has a
 // judge say who each reply is aimed at, after canary replies check the judge itself.
 
@@ -137,6 +139,7 @@ const { values: args } = parseArgs({
     // How the persona is played, as /settings persona sets it on a server
     style: { type: "string", default: "real" },
     rescore: { type: "boolean", default: false },
+    "topics-only": { type: "string" },
     // Folder of per-person example banks, to compare banks embedded with another model
     bank: { type: "string", default: BUILT },
   },
@@ -318,7 +321,7 @@ function runAll(): void {
     );
     if (res.status !== 0) console.error(`${p}: audit failed (exit ${res.status})`);
   }
-  if (!args["crosstalk-only"]) summarise();
+  if (!args["crosstalk-only"] && !args["topics-only"]) summarise();
 }
 
 /**
@@ -381,7 +384,7 @@ async function rescore(): Promise<void> {
     keepMedia: true,
   });
   for (const f of readdirSync(dir)) {
-    if (!f.endsWith(".json") || f.endsWith(".crosstalk.json")) continue;
+    if (!f.endsWith(".json") || /\.(?:crosstalk|topics)\.json$/.test(f)) continue;
     const file = path.join(dir, f);
     const r = JSON.parse(readFileSync(file, "utf8")) as PersonResult;
     if (args.only && !args.only.split(",").includes(r.person)) continue;
@@ -430,7 +433,7 @@ function summarise(): void {
   };
   // Crosstalk results sit beside the person files under their own suffix and shape
   const files = readdirSync(dir).filter(
-    (n) => n.endsWith(".json") && !n.endsWith(".crosstalk.json"),
+    (n) => n.endsWith(".json") && !/\.(?:crosstalk|topics)\.json$/.test(n),
   );
   for (const f of files) {
     const r = JSON.parse(readFileSync(path.join(dir, f), "utf8")) as PersonResult;
@@ -870,6 +873,18 @@ async function runPerson(person: string): Promise<void> {
     );
   }
 
+  const topicCount = Number(args["topics-only"] ?? 0);
+  const topicNotes = (
+    (JSON.parse(readFileSync(personaFile, "utf8")) as { topicNotes?: TopicNote[] }).topicNotes ?? []
+  ).filter((n) => n.words?.length);
+  const { pickTopicNotes } = await import("@/services/topicNotes");
+  const topicSet = topicCount
+    ? pick(
+        ordinaryPool.filter((e) => pickTopicNotes(topicNotes, [e.context.at(-1)!.text]).length),
+        topicCount,
+        taken,
+      )
+    : [];
   const ordinarySet = pick(ordinaryPool, Number(args.n), taken);
 
   writeFileSync(
@@ -905,7 +920,9 @@ async function runPerson(person: string): Promise<void> {
     dealtDice,
     echoesInThread,
     habitRates,
+    inventedPrompt,
     JUDGE_MAX_TOKENS,
+    readInvented,
     readPerson,
     readScores,
     readSide,
@@ -1398,6 +1415,71 @@ async function runPerson(person: string): Promise<void> {
   };
   if (args["crosstalk-only"]) {
     await runCrosstalk();
+    return;
+  }
+
+  /** Answer the topic messages, judge both sides' replies and write the result. */
+  const runTopics = async (): Promise<void> => {
+    const judged = async (
+      e: (typeof topicSet)[number],
+      text: string,
+    ): Promise<ReturnType<typeof readInvented>> => {
+      const r = await ai
+        .complete({
+          model: args.judge,
+          messages: [
+            {
+              role: "user",
+              content: inventedPrompt(
+                cloneName,
+                pickTopicNotes(topicNotes, [e.context.at(-1)!.text]),
+                e.context.map((c) => `${c.name}: ${c.text}`),
+                text,
+              ),
+            },
+          ],
+          json: closedObject({ invented: { type: "boolean" }, claim: { type: "string" } }),
+          maxTokens: JUDGE_MAX_TOKENS,
+          effort: "none",
+        })
+        .catch(() => null);
+      return r && readInvented(r.text);
+    };
+    const results: Array<{
+      ctx: string;
+      bot: string;
+      real: string;
+      botVerdict: ReturnType<typeof readInvented>;
+      realVerdict: ReturnType<typeof readInvented>;
+    }> = [];
+    for (const e of topicSet) {
+      const { text: bot } = await replyFull(
+        e.context.map((c) => ({ ...c, role: "user" as const })),
+      );
+      const usable = bot.trim() && !bot.startsWith("[failed]");
+      results.push({
+        ctx: e.context.map((c) => `${c.name}: ${c.text}`).join("\n"),
+        bot,
+        real: e.reply,
+        botVerdict: usable ? await judged(e, bot) : null,
+        realVerdict: await judged(e, e.reply),
+      });
+    }
+    writeFileSync(
+      path.join(AUDIT, args.round, `${person}.topics.json`),
+      JSON.stringify({ person, persona: args["persona-name"], models, results }, null, 1),
+    );
+    const told = (side: "botVerdict" | "realVerdict"): string => {
+      const read = results.flatMap((r) => r[side] ?? []);
+      return `${read.filter((v) => v.invented).length} of ${read.length}`;
+    };
+    console.log(
+      `${person}: replies claiming something unsupported, bot ${told("botVerdict")}, real ${told("realVerdict")}`,
+    );
+    for (const line of spendLines(tokensByModel)) console.log(line);
+  };
+  if (topicCount) {
+    await runTopics();
     return;
   }
 

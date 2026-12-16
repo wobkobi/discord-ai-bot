@@ -43,4 +43,9 @@ export interface ExampleBankFile {
   sources?: BankSource[];
   /** Newest first. */
   examples: StoredExample[];
+  /**
+   * Older exchanges on the persona's topics, added by the builder's --topics-from. Shown only when
+   * their subject comes up, and kept apart so no habit is measured over them.
+   */
+  topicExamples?: StoredExample[];
 }

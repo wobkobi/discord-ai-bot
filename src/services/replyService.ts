@@ -24,6 +24,7 @@ import {
   personaExamplesFile,
   personaMediaRates,
   personaTopicNotes,
+  personaTopicTest,
   plansInsults,
   recentCloneMessages,
   refreshPersona,
@@ -74,6 +75,7 @@ import {
 } from "@/utils/gifResolver";
 import { renderMathToPng } from "@/utils/latexRenderer";
 import logger from "@/utils/logger";
+import { previewTexts } from "@/utils/urlExtractor/extractLinkPreviews";
 
 const MAX_MEMORY_ENTRIES = parseInt(getOptional("MAX_MEMORY_ENTRIES") || "50", 10);
 
@@ -440,6 +442,8 @@ export interface ReplyOptions {
   blocks?: Block[];
   /** Remaining URLs to include as text blocks. */
   genericUrls?: string[];
+  /** The message being replied to, when someone other than the bot wrote it. */
+  repliedTo?: RepliedTo;
   /** Names of the custom emotes on the originating guild, sorted. */
   emoteNames?: string[];
   /** Names of the originating guild's own stickers, sorted; empty where none can be sent. */
@@ -461,6 +465,17 @@ export interface ReplyOptions {
   style?: PersonaStyle;
   /** Persona mode: draws the audit fixes; live leaves them to chance. */
   dice?: PlanDice;
+}
+
+/** A message of someone else's that the current one replies to. */
+export interface RepliedTo {
+  id: string;
+  /** Username of whoever posted it. */
+  speaker: string;
+  /** Its text, mentions resolved; empty when it is only a picture. */
+  text: string;
+  /** Its pictures, files and link previews. */
+  blocks: Block[];
 }
 
 /** What a person goes by besides the username they are labelled with. */
@@ -648,7 +663,7 @@ export function exampleQuery(
   turns: ReplyChain["turns"],
   currentLine: string,
   cloneName: string,
-  history: readonly HistoryMessage[] = [],
+  history: ReadonlyArray<Pick<HistoryMessage, "speaker" | "content">> = [],
 ): string {
   const lead = turns.length
     ? turns.map((t) => (t.role === "assistant" ? `${cloneName}: ${t.content}` : t.content))
@@ -767,7 +782,7 @@ export async function generateReply(
   // Someone opening a chat with the bot, or bringing up a subject the person cares about, gets an
   // answer to it: with no thread of its own to carry on, a dodge there makes up news from nowhere
   const fresh = convoHistory.size <= 1;
-  const onPoint = fresh || personaTopicNotes([currentText]).length > 0;
+  const onPoint = fresh || personaTopicNotes([currentText, ...previewTexts(blocks)]).length > 0;
 
   // What this reply holds, rolled from the person's rates; undefined outside persona mode
   const plan = rollPersonaReply({
@@ -834,11 +849,14 @@ export async function generateReply(
 
   // What other people just said, for the persona's topic notes. Channel history counts only on a
   // fresh thread that isn't a new exchange, or someone else's subject would come along with it
+  const { repliedTo } = options;
   const said = [
     ...(fresh && options.historyReplyTo !== null ? history : [])
       .filter((m) => m.speaker !== "You")
       .slice(-TOPIC_NOTE_TURNS)
       .map((m) => m.content),
+    ...(repliedTo ? [repliedTo.text, ...previewTexts(repliedTo.blocks)] : []),
+    ...previewTexts(blocks),
     ...chain.ids
       .flatMap((id) => convoHistory.get(id) ?? [])
       .filter((turn) => turn.role === "user")
@@ -890,11 +908,14 @@ export async function generateReply(
     const bank = requireExampleBank(personaExamplesFile);
     const cloneName = cloneDisplayName(options.botName);
     // The bank labels the clone by the name it was built with, so the query does too
+    // Lines a new exchange has nothing to do with would pull in examples about them, and a reply
+    // to one message is about that message rather than the last few
+    const answered = repliedTo && [{ speaker: repliedTo.speaker, content: repliedTo.text }];
     const query = exampleQuery(
       chain.turns,
       `${userName}: ${currentText}`,
       bank.name || cloneName,
-      history,
+      options.historyReplyTo === null ? [] : (answered ?? history),
     );
     // Everything the clone said that the prompt already holds, so no example repeats it
     const cloneSaid = [
@@ -905,7 +926,13 @@ export async function generateReply(
       }),
       ...history.filter((m) => m.authorId === cloneUserId).map((m) => m.content),
     ];
-    const picked = await pickExamples(ai, bank, query, plan && exampleFits(plan));
+    const picked = await pickExamples(
+      ai,
+      bank,
+      query,
+      plan && exampleFits(plan),
+      personaTopicTest(said),
+    );
     const examples = formatExampleBlock(picked, cloneName, cloneSaid);
     const voice = [examples, getStyleSamples(options.botName, options.scope, shown)]
       .filter(Boolean)
@@ -950,10 +977,23 @@ export async function generateReply(
 
   // Current turn: multimodal unless the model has no vision. The speaker label goes first
   // even with no text, so an image-only message is still attributed.
+  const usable = (all: Block[]): Block[] => (noVision ? all.filter((b) => b.type === "text") : all);
+  // What they replied to follows, its words only where the prompt doesn't already hold them
+  const answering: Block[] = [];
+  if (repliedTo) {
+    const has = usable(repliedTo.blocks);
+    const held = chain.ids.includes(repliedTo.id) || history.some((m) => m.id === repliedTo.id);
+    const text = held ? "" : sanitiseInput(applyDiscordMarkdownFormatting(repliedTo.text));
+    if (text || has.length) {
+      const who = `[${repliedTo.speaker}'s message, which ${userName} is replying to]`;
+      answering.push({ type: "text", text: text ? `${who} ${text}` : who }, ...has);
+    }
+  }
   const currentContent: Block[] = [
     { type: "text" as const, text: currentText ? `${userName}: ${currentText}` : `${userName}:` },
-    ...(noVision ? blocks.filter((b) => b.type === "text") : blocks),
+    ...usable(blocks),
     ...genericUrls.map((url) => ({ type: "text" as const, text: `[link] ${url}` })),
+    ...answering,
   ];
   messages.push({ role: "user", content: currentContent });
 

@@ -184,6 +184,8 @@ in the description and caricature are cleaned at load with a warning.
    | `--moves-check`   | Label 100 replies twice to see how often moves disagree        |
    | `--estimate`      | Print what a run would cost and stop                           |
    | `--max-usd`       | Stop starting chat calls at this spend (off by default)        |
+   | `--topics-from`   | Fill a bank's topics from this sheet's notes; needs `--bank`   |
+   | `--bank`          | The bank `--topics-from` adds to                               |
 
    It writes `persona-examples.json` and `persona.draft.json` (plain quotes and dashes) and prints
    five sample exchanges. Samples are seeded, so the same export gives the same draft prompt.
@@ -204,6 +206,15 @@ in the description and caricature are cleaned at load with a warning.
 
 3. Review the draft, save it as `persona.json`, copy both files into `data/` and set
    `BOT_MODE=persona`.
+4. Optional: the bank holds only the person's newest replies, so much of what they said about their
+   own subjects is too old for it. Add up to 15 older exchanges for each topic note that has words:
+
+   ```powershell
+   npx tsx scripts/build-persona.ts --export "fine tuning/exports/alice" --user alice --out "fine tuning/built/alice/topics" --topics-from "data/persona.json" --bank "data/persona-examples.json"
+   ```
+
+   Only the added exchanges are embedded. The bot shows them when that subject comes up and measures
+   no habit over them. Stop the bot before copying the new bank in, since it rewrites its own copy.
 
 While running, the bot adds the person's new messages to the bank (at startup and 10 minutes after
 they go quiet). Nothing is dropped to make room, so the bank grows as they talk, by about 3 KB an
@@ -408,6 +419,7 @@ npx tsx --tsconfig scripts/tsconfig.json scripts/audit-persona.ts --round r1 --o
 | `--reps`                           | Runs per scenario and arm (default 12)                             |
 | `--style`                          | `real` (default) or `turned-up`; `turned-up` adds `satire`         |
 | `--rescore`                        | Fill `parrot` for a saved round, with no model calls               |
+| `--topics-only <n>`                | Only check made-up claims, over n messages on the person's topics  |
 | `--arms`                           | Prompt variants, comma-separated, `+` to combine                   |
 | `--budget-tokens`                  | Stop a run that gets too expensive                                 |
 | `--dump <file>`                    | Write the first request as sent                                    |
