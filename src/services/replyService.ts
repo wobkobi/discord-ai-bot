@@ -1294,7 +1294,12 @@ export async function generateReply(
     }),
     ...(mode === "persona" ? recentCloneMessages(options.scope) : []),
   ];
-  const reAsk = plan ? reAskFor(replyText, plan, options.recentOwn ?? [], heard) : null;
+  // The channel's own lines too: the kept messages are lost on a restart
+  const own = [
+    ...history.filter((m) => m.speaker === "You").map((m) => m.content),
+    ...(options.recentOwn ?? []),
+  ];
+  const reAsk = plan ? reAskFor(replyText, plan, own, heard) : null;
   const { repeated, echoed, copied } = reAsk ?? {};
   if (reAsk) {
     logger.warn(
@@ -1305,11 +1310,7 @@ export async function generateReply(
           : "[replyService] The reply reuses a real insult answer word for word - asking again",
     );
     addNote(
-      repeated
-        ? repeatNote(repeated)
-        : echoed
-          ? echoNote(echoed)
-          : copyNote(copied!, options.recentOwn?.at(-1)),
+      repeated ? repeatNote(repeated) : echoed ? echoNote(echoed) : copyNote(copied!, own.at(-1)),
     );
     try {
       const { res, text } = await completeWithRecovery();
