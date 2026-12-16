@@ -6816,14 +6816,14 @@ function checkPlanWording(): void {
     "roll",
     "a burst names its lines and the words on each, a re-ping is said, and a reply to someone names no reaction",
     burst.startsWith(
-      "This reply: three short lines, each sent as its own message, one thought carried on from line to line as if hitting enter halfway, some lines just a word, not a list of separate quips, two to five words on each line.",
+      "This reply: three short lines, each sent as its own message, one thought carried on from line to line hitting enter between its parts and never in the middle of a phrase, some lines just a word, not a list of separate quips, two to five words on each line.",
     ) &&
       burst.includes("An emoji or a laugh is fine in this one if it fits.") &&
       renderPlan({ ...BARE_PLAN, band: 4, maxChars: 25, lines: 2 }).includes(
-        "two short lines, each sent as its own message, one thought carried on from line to line as if hitting enter halfway, some lines just a word, not a list of separate quips, at most two words on each line.",
+        "two short lines, each sent as its own message, one thought carried on from line to line hitting enter between its parts and never in the middle of a phrase, some lines just a word, not a list of separate quips, at most two words on each line.",
       ) &&
       renderPlan({ ...BARE_PLAN, band: 9, minChars: 72, maxChars: 216, lines: 3 }).includes(
-        "three short lines, each sent as its own message, one thought carried on from line to line as if hitting enter halfway, some lines just a word, not a list of separate quips, four words or more on each line.",
+        "three short lines, each sent as its own message, one thought carried on from line to line hitting enter between its parts and never in the middle of a phrase, some lines just a word, not a list of separate quips, four words or more on each line.",
       ) &&
       !/react/i.test(burst) &&
       burst.includes("they came back to you: carry on as if nothing happened"),
@@ -6836,7 +6836,7 @@ function checkPlanWording(): void {
     "roll",
     "an insult with no samples still says the way and its length, and a reaction-only plan says only that",
     hit.includes(
-      `If the message is an insult at you: hit back with an actual insult aimed at them, blunt and dumb rather than clever, never a "you're a X with the Y of a Z" roast, between three and six words, no apologies, no "fair enough", no "no worries".`,
+      `If the message is an insult at you: hit back with an actual insult aimed at them, blunt and dumb rather than clever: say it straight out and never compare them to an object, so no "built like a X" and no "you're a X with the Y of a Z", between three and six words, no apologies, no "fair enough", no "no worries".`,
     ) &&
       !hit.includes("overrides the length") &&
       renderPlan({ ...BARE_PLAN, reaction: "only" }).startsWith(
@@ -6870,7 +6870,7 @@ function checkPlanWording(): void {
       ceiling(10, 4).startsWith("This reply: about one word, one line.") &&
       ceiling(47, 35).startsWith("This reply: between six and seven words, one line.") &&
       renderPlan({ ...BARE_PLAN, band: 3, maxChars: 22, lines: 2 }).includes(
-        "two short lines, each sent as its own message, one thought carried on from line to line as if hitting enter halfway, some lines just a word, not a list of separate quips, a word or two on each line.",
+        "two short lines, each sent as its own message, one thought carried on from line to line hitting enter between its parts and never in the middle of a phrase, some lines just a word, not a list of separate quips, a word or two on each line.",
       ),
   );
   const known = renderPlan({
@@ -6908,7 +6908,7 @@ function checkPlanWording(): void {
         insult: { reaction: "hitBack", samples: ["no you"], swear: true },
         move: { move: "opinion", samples: [], swear: true },
       }).endsWith(
-        `If the message is an insult at you: hit back with an actual insult aimed at them, blunt and dumb rather than clever, never a "you're a X with the Y of a Z" roast, as harsh as their real answers, with a real swear word in it, no apologies, no "fair enough", no "no worries", the way these real ones go: "no you". Don't reuse one word for word. If the message isn't an insult: give your own take on it: a view, a complaint or a disagreement, with a real swear word in it.`,
+        `If the message is an insult at you: hit back with an actual insult aimed at them, blunt and dumb rather than clever: say it straight out and never compare them to an object, so no "built like a X" and no "you're a X with the Y of a Z", as harsh as their real answers, with a real swear word in it, no apologies, no "fair enough", no "no worries", the way these real ones go: "no you". Don't reuse one word for word. If the message isn't an insult: give your own take on it: a view, a complaint or a disagreement, with a real swear word in it.`,
       ) &&
       renderPlan({ ...BARE_PLAN, move: { move: "straight", samples: [] } }) ===
         `${renderPlan(BARE_PLAN)} This reply: answer it plainly: no joke, no bit, and no polite filler like "fair enough", "all good", "no worries" or "moving on".`,
@@ -7414,6 +7414,28 @@ async function checkRepeatGuard(): Promise<void> {
       repeatedRun("see https://tenor.com/view/a-b-c-d-e", ["https://tenor.com/view/a-b-c-d-e"]) ===
         null,
   );
+  const hitBack: ReplyPlan = {
+    ...BARE_PLAN,
+    insulted: true,
+    insult: { reaction: "hitBack", samples: [] },
+  };
+  const spoon = ["all the charm of a rusty spoon"];
+  check(
+    "roll",
+    "a hit back is a repeat at three shared words, any other reply at four",
+    reAskFor("look at you\na rusty spoon", hitBack, spoon)?.repeated === "a rusty spoon" &&
+      reAskFor("look at you\na rusty spoon", BARE_PLAN, spoon) === null,
+  );
+  const slid: ReplyPlan = { ...hitBack, insult: { reaction: "ignore", samples: [] } };
+  check(
+    "roll",
+    "an answer to an insult loses its opening anyway, capital kept; an ordinary reply keeps it",
+    enforcePlan("Anyway the kettle's on", slid) === "The kettle's on" &&
+      enforcePlan("nah\nanyway, kettle's on", slid) === "nah\nkettle's on" &&
+      enforcePlan("anyway", slid) === "anyway" &&
+      enforcePlan("not going anyway mate", slid) === "not going anyway mate" &&
+      enforcePlan("Anyway the kettle's on", BARE_PLAN) === "Anyway the kettle's on",
+  );
   check(
     "roll",
     "a reply that only says back a line from the chat is an echo; one that adds to it is not",
@@ -7481,6 +7503,13 @@ async function checkRepeatGuard(): Promise<void> {
       line: "dave: right",
     };
     const echo = await ask(["Right", "nah"], [], [line]);
+    const own = { ...line, speaker: "You", content: "that kettle is never coming back" };
+    const again = await ask(["that kettle is never boiling", "nah"], [], [own]);
+    check(
+      "roll",
+      "the bot's own lines in the channel count as said, with nothing kept since a restart",
+      again.text === "nah" && again.repeated === "that kettle is never",
+    );
     const back = await ask(["u there?", "yo"], []);
     check(
       "roll",

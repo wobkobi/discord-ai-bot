@@ -549,12 +549,13 @@ function listOf(words: readonly string[], last: string): string {
 }
 
 /**
- * How each insult reaction is told. The roast template is named in the hit back because the
- * model reaches for it, where 7 people checked used it 6 times in about 172,000 replies.
+ * How each insult reaction is told. The hit back rules out comparing them to an object, the
+ * model's stock roast: with only one wording of it named, the model moves to the next. Of 6
+ * people checked, "built like" came up 6 times in about 158,000 replies.
  */
 const INSULT_HOW: Record<PlannedInsultReaction, string> = {
   hitBack:
-    'hit back with an actual insult aimed at them, blunt and dumb rather than clever, never a "you\'re a X with the Y of a Z" roast',
+    'hit back with an actual insult aimed at them, blunt and dumb rather than clever: say it straight out and never compare them to an object, so no "built like a X" and no "you\'re a X with the Y of a Z"',
   brushOff: "brush it off flat, no insult back",
   laughOff: "laugh it off or play along, no insult back",
   argue: "argue the point itself, like a mate would, no insult or name-calling in it",
@@ -573,7 +574,7 @@ const NO_GIVING_GROUND = 'no apologies, no "fair enough", no "no worries"';
  * writes a list of matching one-liners, where people carry one thought over uneven lines.
  */
 const BURST_HOW =
-  "one thought carried on from line to line as if hitting enter halfway, some lines just a word, not a list of separate quips";
+  "one thought carried on from line to line hitting enter between its parts and never in the middle of a phrase, some lines just a word, not a list of separate quips";
 
 /** Ends an instruction when the reply is to swear. "Swear" alone gets a "damn" from the model. */
 const WITH_SWEARING = ", with a real swear word in it";
@@ -801,6 +802,20 @@ function shout(text: string): string {
 }
 
 /**
+ * Take "anyway" off the start of each line. The model opens with it to skip past an insult or a
+ * point even when told not to, where one person's 77 real answers that let an insult slide never
+ * did. Text holding code is left alone, and so is a line that says nothing else.
+ * @param text - The reply.
+ * @returns The reply without it, the next word taking its capital.
+ */
+function dropAnyway(text: string): string {
+  if (text.includes("`")) return text;
+  return text.replace(/^(a)ny ?ways?\b[,.…]*[ \t]+(\S)/gim, (_, a: string, next: string) =>
+    a === "A" ? next.toUpperCase() : next,
+  );
+}
+
+/**
  * Hold a model reply to what its plan allows, where code can check it: an emoji goes when
  * not allowed (unless nothing else would be left), and so does a GIF, sticker or reaction tag;
  * a reaction-only plan keeps just the reaction tag, and with none is held like any reply. A
@@ -821,6 +836,7 @@ export function enforcePlan(text: string, plan: ReplyPlan): string {
     const stripped = stripEmoji(out);
     if (stripped) out = stripped;
   }
+  if (plan.insulted || plan.move?.move === "dodge") out = dropAnyway(out);
   return plan.caps ? shout(out) : out;
 }
 
@@ -855,6 +871,12 @@ export function rollPlainMessage(
 /** Words in a row a reply may share with one of the bot's recent messages before it is a repeat. */
 export const REPEAT_RUN_WORDS = 4;
 
+/**
+ * The same for a hit back, where a reused insult stands out sooner: 6 of one person's 109 real
+ * ones shared three words in a row with their last ten messages.
+ */
+export const REPEAT_RUN_WORDS_HIT_BACK = 3;
+
 /** The bot's own sent messages kept per channel for {@link repeatedRun}, live and in the audit. */
 export const RECENT_OWN_KEEP = 10;
 
@@ -881,9 +903,14 @@ function repeatWords(text: string): string[] {
  * under 0.5% of the time. Words are compared lower case with punctuation stripped.
  * @param reply - The new reply.
  * @param recent - The bot's recent sent messages in this channel.
+ * @param fewest - Words in a row that count as a repeat.
  * @returns The repeated run, or null when there is none.
  */
-export function repeatedRun(reply: string, recent: readonly string[]): string | null {
+export function repeatedRun(
+  reply: string,
+  recent: readonly string[],
+  fewest = REPEAT_RUN_WORDS,
+): string | null {
   const words = repeatWords(reply);
   const whole = words.join(" ");
   let best: string[] = [];
@@ -902,7 +929,7 @@ export function repeatedRun(reply: string, recent: readonly string[]): string | 
       prev = row;
     }
   }
-  return best.length >= REPEAT_RUN_WORDS ? best.join(" ") : null;
+  return best.length >= fewest ? best.join(" ") : null;
 }
 
 /**
@@ -961,7 +988,11 @@ export function reAskFor(
   recentOwn: readonly string[],
   heard: readonly string[] = [],
 ): ReAsk | null {
-  const repeated = recentOwn.length ? repeatedRun(reply, recentOwn) : null;
+  const fewest =
+    plan.insulted && plan.insult?.reaction === "hitBack"
+      ? REPEAT_RUN_WORDS_HIT_BACK
+      : REPEAT_RUN_WORDS;
+  const repeated = recentOwn.length ? repeatedRun(reply, recentOwn, fewest) : null;
   if (repeated) return { repeated };
   const echoed = echoedLine(reply, heard);
   if (echoed) return { echoed };
