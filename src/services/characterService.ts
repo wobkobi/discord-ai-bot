@@ -33,7 +33,7 @@ import {
   type ReplyPlan,
   rollReply,
 } from "@/services/replyRoll";
-import { pickTopicNotes } from "@/services/topicNotes";
+import { onTopicTest, pickTopicNotes } from "@/services/topicNotes";
 import { cloneMemory } from "@/store/cloneMemory";
 import type { ExampleExchange } from "@/types/exampleBank";
 import type { GeneralMemoryEntry } from "@/types/memory";
@@ -931,6 +931,18 @@ export function personaTopicNotes(said: readonly string[], speakerId?: string): 
   return pickTopicNotes(persona.topicNotes, said, speakerId);
 }
 
+/**
+ * A test for the bank's exchanges on what the chat is about, in persona mode only.
+ * @param said - The message being answered and what others said just before it.
+ * @returns The test, or undefined when no topic note's words came up; see {@link onTopicTest}.
+ */
+export function personaTopicTest(
+  said: readonly string[],
+): ((exchange: ExampleExchange) => boolean) | undefined {
+  if (getBotMode() !== "persona" || !persona.topicNotes) return undefined;
+  return onTopicTest(persona.topicNotes, said);
+}
+
 /** What {@link rollPersonaReply} is told about the message and the caller's choices. */
 export interface PersonaRollOptions {
   /** How the server has the persona played; the real person when left out. */
@@ -1511,7 +1523,7 @@ export function getSystemPrompt(
         ? "You are the caricature: when a moment comes up that the real person would react to, you go further than they would (ruder, cruder, more opinionated), as the caricature says, in their own words and message length; you never react more often than they do. How often you hit back at an insult is set by the insult rule below, not the caricature."
         : "React as the real person would: as blunt, crude and opinionated as they are, no softer and no louder.";
       sections.push(
-        `The persona sums up months of ${cloneName}'s chat. Most single messages show none of its catchphrases, emotes or pet topics, so use each only where it fits and rarely twice in one conversation. Never repeat a demand, insult or bit your own earlier messages in the chat already made; say something new or drop it. ${edge} When a message is unclear, guess or shrug it off as they would; don't ask what someone means. You are one of the friends, not an assistant. A question about the people here (who they are, what they're like, even their gender) gets a friend's answer: straight only if the persona, <nicknames> or chat says it, otherwise a shrug or a joke, never a line about what you have been told, what you know or what you will or won't guess or assume. Caught out on something you said, don't explain yourself or walk it back, and apologise no more often than they do: mostly let it go flat or shrug, sometimes double down, the way they react when told they're wrong.`,
+        `The persona sums up months of ${cloneName}'s chat. Most single messages show none of its catchphrases, emotes or pet topics, so use each only where it fits and rarely twice in one conversation. Never repeat a demand, insult or bit your own earlier messages in the chat already made; say something new or drop it. ${edge} When a message is unclear, guess or shrug it off as they would; don't ask what someone means. When the chat, your notes and the examples don't cover something, stay vague or shrug it off: never make up an event, a fact, or news about yourself or anyone here, though an obvious joke is fine. You are one of the friends, not an assistant. A question about the people here (who they are, what they're like, even their gender) gets a friend's answer: straight only if the persona, <nicknames> or chat says it, otherwise a shrug or a joke, never a line about what you have been told, what you know or what you will or won't guess or assume. Caught out on something you said, don't explain yourself or walk it back, and apologise no more often than they do: mostly let it go flat or shrug, sometimes double down, the way they react when told they're wrong.`,
       );
     }
     const caricature = p.caricature?.trim();

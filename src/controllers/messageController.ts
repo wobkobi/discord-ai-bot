@@ -54,11 +54,13 @@ import {
   type HistoryMessage,
 } from "@/services/promptFormat";
 import { RECENT_OWN_KEEP, rollPlainMessage } from "@/services/replyRoll";
-import { generateReply, type Nickname } from "@/services/replyService";
+import { generateReply, type Nickname, type RepliedTo } from "@/services/replyService";
 import { updateCloneMemory } from "@/store/cloneMemory";
 import { updateUserMemory } from "@/store/userMemory";
+import type { Block } from "@/types/block";
 import type { ChatMessage, ConversationContext } from "@/types/chat";
 import { isBotReady } from "@/utils/botState";
+import { RELAY_RE } from "@/utils/dceExchanges";
 import {
   createChatMessage,
   displayNameOf,
@@ -86,8 +88,9 @@ import {
   manageCooldown,
   noteInterjection,
 } from "@/utils/rateControl";
+import { fetchedImageBlocks } from "@/utils/urlExtractor/extractInlineImages";
 import { extractInputs } from "@/utils/urlExtractor/index";
-import { Client, Message } from "discord.js";
+import { Client, Message, MessageType } from "discord.js";
 
 /**
  * Maximum number of messages a thread holds before it is reset. Nothing is lost: every
@@ -677,6 +680,72 @@ function recordUserTurn(
   return { conversation, convIds, aliases, userChat, promptContent };
 }
 
+/** Longest text quoted from the message someone replied to. */
+const REPLIED_TO_MAX_CHARS = 600;
+
+/**
+ * A name a link-fixing bot may credit: Discord's own length, and nothing that could end the
+ * bracketed label it goes in, since any webhook can write one.
+ */
+const RELAYED_NAME_RE = /^[^[\]\n]{1,32}$/;
+
+/**
+ * Make an old message's pictures safe to send. The provider fetches a picture given by address
+ * itself, and one dead address (a deleted sticker, an expired link) fails the whole reply.
+ * @param original - The message, freshly fetched, so its attachments' own links are good.
+ * @param blocks - What was read from it.
+ * @returns The blocks, with any other picture downloaded, or dropped when it won't load.
+ */
+async function withLivePictures(original: Message, blocks: readonly Block[]): Promise<Block[]> {
+  const fresh = new Set(original.attachments.map((a) => a.url));
+  const checked = await Promise.all(
+    blocks.map(async (b) =>
+      b.type !== "image_url" || b.image_url.url.startsWith("data:") || fresh.has(b.image_url.url)
+        ? [b]
+        : ((await fetchedImageBlocks(b.image_url.url)) ?? []),
+    ),
+  );
+  return checked.flat();
+}
+
+/**
+ * Read the message someone replied to, so "thoughts?" under a picture reaches the model with the
+ * picture. The bot's own messages are left out, since the thread holds them. A link-fixing bot's
+ * repost is credited to whoever shared the link.
+ * @param message - The reply.
+ * @param botId - The bot's user ID.
+ * @returns Who posted it, its text and what it shows, or undefined when it replies to nothing
+ *   the bot can read.
+ */
+export async function readRepliedTo(
+  message: Message,
+  botId: string,
+): Promise<RepliedTo | undefined> {
+  // A forward also carries a reference, but answers nobody
+  const id = message.reference?.messageId;
+  if (message.type !== MessageType.Reply || !id) return undefined;
+  // Saves fetching the most common case; the fetched author settles it when this is missing
+  if (message.mentions.repliedUser?.id === botId) return undefined;
+  try {
+    // Never from the cache: attachment links expire within a day, and a dead one fails the reply
+    const original = await message.channel.messages.fetch({ message: id, force: true });
+    if (original.author.id === botId) return undefined;
+    const content = resolveMentions(original.content, mentionNamesOf(original));
+    const relay = original.author.bot ? RELAY_RE.exec(content) : null;
+    const sharer = relay?.[1]?.trim() ?? "";
+    const { blocks } = await extractInputs(original);
+    return {
+      id: original.id,
+      speaker: userLabel(RELAYED_NAME_RE.test(sharer) ? sharer : original.author.username),
+      text: (relay ? relay[2]! : content).trim().slice(0, REPLIED_TO_MAX_CHARS).toWellFormed(),
+      blocks: await withLivePictures(original, blocks),
+    };
+  } catch (err) {
+    logger.warn(`[messageController] Could not read what ${message.id} replies to:`, err);
+    return undefined;
+  }
+}
+
 /**
  * The part of the reply workflow that reads and writes one thread. Callers hold the
  * thread's lock, so the history, the thread reset and ID mappings never interleave
@@ -771,7 +840,10 @@ async function replyInThread(
     }
   }
 
-  const { blocks, genericUrls } = await extractInputs(message);
+  const [{ blocks, genericUrls }, repliedTo] = await Promise.all([
+    extractInputs(message),
+    readRepliedTo(message, client.user!.id),
+  ]);
 
   if (conversation.messages.size >= MESSAGE_LIMIT) {
     // Reset the thread but keep the message being answered - clearing it too would
@@ -800,6 +872,7 @@ async function replyInThread(
       historyReplyTo,
       blocks,
       genericUrls,
+      ...(repliedTo ? { repliedTo } : {}),
       emoteNames: message.guild ? guildEmoteNames(message.guild) : [],
       stickerNames: message.guild ? guildStickerNames(message.guild) : [],
       interject,

@@ -5,7 +5,7 @@
 // message.
 
 import { normalise, type AiClient } from "@/services/ai/client";
-import type { ExampleBankFile, ExampleExchange } from "@/types/exampleBank";
+import type { ExampleBankFile, ExampleExchange, StoredExample } from "@/types/exampleBank";
 import logger from "@/utils/logger";
 import { readFileSync } from "fs";
 
@@ -19,6 +19,8 @@ export interface ExampleBank {
   examples: ExampleExchange[];
   /** examples.length rows of `dimensions` unit-length floats. */
   matrix: Float32Array;
+  /** Older exchanges, picked only when their subject comes up; nothing else may read them. */
+  older?: { examples: ExampleExchange[]; matrix: Float32Array };
 }
 
 /** How many examples a reply gets: the closest matches, then random picks for variety. */
@@ -61,34 +63,24 @@ export function encodeVector(vec: ArrayLike<number>): string {
 }
 
 /**
- * Check the parsed file and pack its vectors. Every vector must decode to exactly
- * `dimensions` floats, or similarity scores would read across row boundaries, and every
- * reply and context line must be text, so a bad entry fails at startup rather than on the
- * reply that happens to pick it. Half an emoji (a lone surrogate, from banks cut mid-emoji)
- * becomes U+FFFD, since provider APIs reject the whole request over one.
- * @param raw - Parsed JSON.
+ * Check stored examples and pack their vectors. Every vector must decode to exactly `dims`
+ * floats, or similarity scores would read across row boundaries, and every reply and context
+ * line must be text, so a bad entry fails at startup rather than on the reply that happens to
+ * pick it. Half an emoji (a lone surrogate, from banks cut mid-emoji) becomes U+FFFD, since
+ * provider APIs reject the whole request over one.
+ * @param stored - The examples as parsed.
+ * @param dims - Floats per vector.
  * @param file - Path named in errors.
- * @returns The bank.
- * @throws {Error} When the shape is wrong or a vector has the wrong length.
+ * @returns The exchanges and their matrix, row for row.
+ * @throws {Error} When an example is malformed or its vector has the wrong length.
  */
-export function parseExampleBank(raw: unknown, file: string): ExampleBank {
-  const data = raw as Partial<ExampleBankFile> | null;
-  if (
-    !data ||
-    data.version !== 1 ||
-    typeof data.embeddingModel !== "string" ||
-    !Number.isInteger(data.dimensions) ||
-    data.dimensions! <= 0 ||
-    !Array.isArray(data.examples) ||
-    data.examples.length === 0
-  ) {
-    throw new Error(
-      `Example bank ${file} is not a version 1 bank with examples; rebuild it with scripts/build-persona.ts`,
-    );
-  }
-  const dims = data.dimensions!;
-  const matrix = new Float32Array(data.examples.length * dims);
-  const examples: ExampleExchange[] = data.examples.map((ex, row) => {
+function packExamples(
+  stored: readonly StoredExample[],
+  dims: number,
+  file: string,
+): { examples: ExampleExchange[]; matrix: Float32Array } {
+  const matrix = new Float32Array(stored.length * dims);
+  const examples: ExampleExchange[] = stored.map((ex, row) => {
     const bytes = Buffer.from(ex.vec ?? "", "base64");
     if (bytes.byteLength !== dims * 4) {
       throw new Error(`Example bank ${file}: example ${row} has a vector of the wrong length`);
@@ -117,6 +109,36 @@ export function parseExampleBank(raw: unknown, file: string): ExampleBank {
       reply: ex.reply.toWellFormed(),
     };
   });
+  return { examples, matrix };
+}
+
+/**
+ * Check the parsed file and pack its vectors; see {@link packExamples}.
+ * @param raw - Parsed JSON.
+ * @param file - Path named in errors.
+ * @returns The bank.
+ * @throws {Error} When the shape is wrong or a vector has the wrong length.
+ */
+export function parseExampleBank(raw: unknown, file: string): ExampleBank {
+  const data = raw as Partial<ExampleBankFile> | null;
+  if (
+    !data ||
+    data.version !== 1 ||
+    typeof data.embeddingModel !== "string" ||
+    !Number.isInteger(data.dimensions) ||
+    data.dimensions! <= 0 ||
+    !Array.isArray(data.examples) ||
+    data.examples.length === 0
+  ) {
+    throw new Error(
+      `Example bank ${file} is not a version 1 bank with examples; rebuild it with scripts/build-persona.ts`,
+    );
+  }
+  const dims = data.dimensions!;
+  const { examples, matrix } = packExamples(data.examples, dims, file);
+  const older = Array.isArray(data.topicExamples)
+    ? packExamples(data.topicExamples, dims, file)
+    : undefined;
   return {
     file,
     embeddingModel: embeddingSpec(data.embeddingModel),
@@ -124,6 +146,7 @@ export function parseExampleBank(raw: unknown, file: string): ExampleBank {
     name: typeof data.name === "string" ? data.name : "",
     examples,
     matrix,
+    ...(older?.examples.length ? { older } : {}),
   };
 }
 
@@ -202,17 +225,57 @@ export function setExampleBank(bank: ExampleBank | null): void {
 const FIT_POOL = 8;
 
 /**
- * Pick examples for one reply: the `similar` rows closest to the query, then `random` others,
- * returned shuffled so the closest match does not always sit last, nearest the reply. With a
- * fit test, the closest {@link FIT_POOL} times as many are looked at and those that fit go
- * first, the closest others filling in when too few fit, and the random picks come from the
- * rows that fit when enough do. With no usable query vector
- * (embedding failed, or its length does not match the bank) every pick is random.
+ * Places among the close examples kept for real exchanges on the subject that came up. By
+ * closeness and length alone, over a third of one person's messages on their own topics were
+ * answered with no example about the topic.
+ */
+export const TOPIC_PLACES = 4;
+
+/**
+ * Score every row of a matrix against the query.
+ * @param matrix - Rows of unit-length floats, one per example.
+ * @param query - Unit-length query vector.
+ * @returns A score per row.
+ */
+function scoreRows(matrix: Float32Array, query: Float32Array): number[] {
+  const dims = query.length;
+  return Array.from({ length: matrix.length / dims }, (_, row) => {
+    let score = 0;
+    for (let i = 0; i < dims; i++) score += matrix[row * dims + i]! * query[i]!;
+    return score;
+  });
+}
+
+/**
+ * Take the closest rows. With a fit test, the closest {@link FIT_POOL} times as many are looked at
+ * and those that fit go first, the closest others filling in when too few fit.
+ * @param rows - Rows to choose from, closest first.
+ * @param count - How many to take.
+ * @param fits - Whether a row fits this reply's plan.
+ * @returns Up to `count` rows.
+ */
+function takeClosest(
+  rows: readonly number[],
+  count: number,
+  fits?: (row: number) => boolean,
+): number[] {
+  if (!fits) return rows.slice(0, count);
+  const pool = rows.slice(0, count * FIT_POOL);
+  return [...pool.filter(fits), ...pool.filter((row) => !fits(row))].slice(0, count);
+}
+
+/**
+ * Pick examples for one reply: the `similar` closest to the query, see {@link takeClosest}, then
+ * `random` others that fit when enough do, returned shuffled so the closest match does not
+ * always sit last, nearest the reply. With a topic test, up to {@link TOPIC_PLACES} of the close
+ * ones are exchanges on that topic, the bank's older ones included. With no usable query vector
+ * (embedding failed, or its length does not match the bank) the rest are random.
  * @param bank - The bank.
  * @param query - Unit-length query vector, or null when embedding failed.
  * @param counts - How many of each kind.
  * @param rng - Random source in [0, 1), swappable for tests.
  * @param fits - Whether an example's reply fits this reply's plan; none takes the closest.
+ * @param onTopic - Whether an exchange is on the subject that came up; none keeps no places.
  * @returns The chosen exchanges.
  */
 export function selectExamples(
@@ -221,43 +284,49 @@ export function selectExamples(
   counts: ExampleCounts = DEFAULT_EXAMPLE_COUNTS,
   rng: () => number = Math.random,
   fits?: (reply: string) => boolean,
+  onTopic?: (exchange: ExampleExchange) => boolean,
 ): ExampleExchange[] {
   const n = bank.examples.length;
-  const chosen = new Set<number>();
   const scoring = query !== null && query.length === bank.dimensions;
   if (query && !scoring) {
     logger.warn(
       `[exampleBank] Query vector has ${query.length} dimensions, the bank ${bank.dimensions}; using random examples`,
     );
   }
-  if (query && scoring) {
-    const dims = bank.dimensions;
-    const scored: Array<{ row: number; score: number }> = [];
-    for (let row = 0; row < n; row++) {
-      let score = 0;
-      const base = row * dims;
-      for (let i = 0; i < dims; i++) score += bank.matrix[base + i]! * query[i]!;
-      scored.push({ row, score });
+  // Rows from `n` up are the older topic exchanges, which only the topic places may take
+  const all = onTopic && bank.older ? [...bank.examples, ...bank.older.examples] : bank.examples;
+  const fitsRow = fits && ((row: number): boolean => fits(all[row]!.reply));
+  const scores = scoring
+    ? [
+        ...scoreRows(bank.matrix, query),
+        ...(all.length > n ? scoreRows(bank.older!.matrix, query) : []),
+      ]
+    : null;
+  // Unscored rows stay newest first, the bank's own before the older ones
+  const closestFirst = [...all.keys()];
+  if (scores) closestFirst.sort((a, b) => scores[b]! - scores[a]!);
+
+  const chosen = new Set<number>();
+  if (onTopic) {
+    const about = closestFirst.filter((row) => onTopic(all[row]!));
+    for (const row of takeClosest(about, Math.min(TOPIC_PLACES, counts.similar), fitsRow)) {
+      chosen.add(row);
     }
-    scored.sort((a, b) => b.score - a.score);
-    const pool = fits ? scored.slice(0, counts.similar * FIT_POOL) : scored;
-    const preferred = fits
-      ? [
-          ...pool.filter(({ row }) => fits(bank.examples[row]!.reply)),
-          ...pool.filter(({ row }) => !fits(bank.examples[row]!.reply)),
-        ]
-      : pool;
-    for (const { row } of preferred.slice(0, counts.similar)) chosen.add(row);
   }
-  const want = Math.min(
-    n,
-    chosen.size + (scoring ? counts.random : counts.similar + counts.random),
-  );
+  if (scores) {
+    const others = closestFirst.filter((row) => row < n && !chosen.has(row));
+    for (const row of takeClosest(others, counts.similar - chosen.size, fitsRow)) chosen.add(row);
+  }
+
   // Partial Fisher-Yates over the rows not yet chosen: exact for any bank size
   const unchosen = [...Array(n).keys()].filter((row) => !chosen.has(row));
-  const fitting = fits ? unchosen.filter((row) => fits(bank.examples[row]!.reply)) : unchosen;
-  const rest = fitting.length >= want - chosen.size ? fitting : unchosen;
-  for (let i = 0; chosen.size < want; i++) {
+  const want = Math.min(
+    unchosen.length,
+    scoring ? counts.random : counts.similar + counts.random - chosen.size,
+  );
+  const fitting = fitsRow ? unchosen.filter(fitsRow) : unchosen;
+  const rest = fitting.length >= want ? fitting : unchosen;
+  for (let i = 0; i < want; i++) {
     const j = i + Math.floor(rng() * (rest.length - i));
     [rest[i], rest[j]] = [rest[j]!, rest[i]!];
     chosen.add(rest[i]!);
@@ -267,7 +336,7 @@ export function selectExamples(
     const j = Math.floor(rng() * (i + 1));
     [rows[i], rows[j]] = [rows[j]!, rows[i]!];
   }
-  return rows.map((row) => bank.examples[row]!);
+  return rows.map((row) => all[row]!);
 }
 
 /**
@@ -277,6 +346,7 @@ export function selectExamples(
  * @param bank - The bank; its model and dimensions are used for the query too.
  * @param queryText - Recent conversation, flattened.
  * @param fits - Whether an example's reply fits this reply's plan; see {@link selectExamples}.
+ * @param onTopic - Whether an exchange is on the subject that came up; see {@link selectExamples}.
  * @returns The chosen exchanges.
  */
 export async function pickExamples(
@@ -284,6 +354,7 @@ export async function pickExamples(
   bank: ExampleBank,
   queryText: string,
   fits?: (reply: string) => boolean,
+  onTopic?: (exchange: ExampleExchange) => boolean,
 ): Promise<ExampleExchange[]> {
   let query: Float32Array | null = null;
   if (queryText.trim()) {
@@ -305,5 +376,5 @@ export async function pickExamples(
       logger.warn("[exampleBank] Query embedding failed; using random examples:", err);
     }
   }
-  return selectExamples(bank, query, DEFAULT_EXAMPLE_COUNTS, Math.random, fits);
+  return selectExamples(bank, query, DEFAULT_EXAMPLE_COUNTS, Math.random, fits, onTopic);
 }

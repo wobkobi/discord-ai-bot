@@ -2,9 +2,8 @@
 // Processes social media embeds (Twitter, YouTube, Reddit, Instagram, TikTok) into Blocks.
 
 import { Block } from "@/types/block";
-import { stripQuery } from "@/utils/discordHelpers";
 import logger from "@/utils/logger";
-import { IMAGE_EXT_RE } from "@/utils/urlExtractor/patterns";
+import { IMAGE_EXT_RE, linkKey } from "@/utils/urlExtractor/patterns";
 import { Message } from "discord.js";
 import sanitizeHtml from "sanitize-html";
 
@@ -27,7 +26,7 @@ const PROVIDERS = [
  * Extracts social media embeds from a Discord message.
  * @param message - The incoming Discord.js Message to inspect.
  * @param blocks - The array to append resulting Blocks (text or image_url).
- * @param skip - A Set of URLs to omit from generic fallback processing.
+ * @param skip - Links already read, left alone here; the ones read here are added.
  * @returns A promise that resolves when all providers have been processed.
  */
 export async function extractSocialEmbeds(
@@ -38,7 +37,9 @@ export async function extractSocialEmbeds(
   for (const { name, re } of PROVIDERS) {
     const links = message.content.match(re) || [];
     for (const link of links) {
-      skip.add(stripQuery(link));
+      const key = linkKey(link);
+      if (skip.has(key)) continue;
+      skip.add(key);
       if (IMAGE_EXT_RE.test(link)) {
         blocks.push({ type: "image_url", image_url: { url: link } });
       } else if (name === "twitter") {

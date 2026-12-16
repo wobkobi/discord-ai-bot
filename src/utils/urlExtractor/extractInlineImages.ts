@@ -96,6 +96,21 @@ async function downloadedBlocks(bytes: Buffer, type: string): Promise<Block[]> {
 }
 
 /**
+ * Download an image and give it as blocks, for a URL nobody typed as an image link.
+ * @param url - The image URL.
+ * @returns The blocks, or null when it can't be loaded or read.
+ */
+export async function fetchedImageBlocks(url: string): Promise<Block[] | null> {
+  try {
+    const { bytes, type } = await downloadImage(url);
+    return await downloadedBlocks(bytes, type);
+  } catch (err) {
+    logger.warn(`[extractInlineImages] Could not load preview image ${stripQuery(url)}:`, err);
+    return null;
+  }
+}
+
+/**
  * Download a GIF or WebP the model would otherwise be handed by URL and, when it is animated,
  * give its frame strip with a note; whole, the model reads only one frame. Goes through the
  * guarded fetch with the usual caps, even for a trusted host.

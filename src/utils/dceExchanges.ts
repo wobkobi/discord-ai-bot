@@ -37,16 +37,19 @@ export interface DceMessage {
 export interface DceEmbed {
   /** Every link under the embed's url, thumbnail, image, images and video. */
   urls: string[];
+  /** The linked page's title, cut to {@link EMBED_DESCRIPTION_CHARS}; a bare tweet has none. */
+  title?: string;
   /** The embed's text (a tweet's words), cut to {@link EMBED_DESCRIPTION_CHARS}. */
   description?: string;
 }
 
-/** Longest embed description kept; enough for a tweet's words, small enough for a full export. */
+/** Longest embed title or description kept; enough for a tweet's words, small enough for a full export. */
 export const EMBED_DESCRIPTION_CHARS = 200;
 
 /** An embed as DiscordChatExporter writes it, for the fields {@link slimEmbed} reads. */
 interface RawEmbed {
   url?: string | null;
+  title?: string | null;
   description?: string | null;
   thumbnail?: { url?: string } | null;
   image?: { url?: string } | null;
@@ -69,11 +72,18 @@ function slimEmbed(raw: RawEmbed): DceEmbed | null {
   ].filter((u): u is string => typeof u === "string" && u.length > 0);
   if (!urls.length) return null;
   // A cut through an emoji would leave half of it, which the embeddings API rejects
-  const description = raw.description
-    ?.slice(0, EMBED_DESCRIPTION_CHARS)
-    .replace(/[\uD800-\uDBFF]$/, "")
-    .trim();
-  return { urls: [...new Set(urls)], ...(description ? { description } : {}) };
+  const cut = (text?: string | null): string | undefined =>
+    text
+      ?.slice(0, EMBED_DESCRIPTION_CHARS)
+      .replace(/[\uD800-\uDBFF]$/, "")
+      .trim();
+  const title = cut(raw.title);
+  const description = cut(raw.description);
+  return {
+    urls: [...new Set(urls)],
+    ...(title ? { title } : {}),
+    ...(description ? { description } : {}),
+  };
 }
 
 /** What each message keeps beyond the text fields; everything else is dropped as it is read. */
