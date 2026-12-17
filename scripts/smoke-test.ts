@@ -3349,6 +3349,48 @@ function checkExchangeBuilder(): void {
       exchanges[1].context[0]?.text === "anyone up",
   );
   check("persona", "link-only and non-chat messages are dropped", exchanges.length === 2);
+  const botMention = { id: "9", name: "somebot", isBot: true };
+  const toBot = buildExchanges(
+    {
+      messages: [
+        { id: "t1", type: "Default", timestamp: at(0), content: "hello", author: bot },
+        {
+          id: "t2",
+          type: "Reply",
+          timestamp: at(5),
+          content: "are you better",
+          author: alice,
+          reference: { messageId: "t1" },
+        },
+        { id: "t3", type: "Default", timestamp: at(200), content: "ok", author: bob },
+        {
+          id: "t4",
+          type: "Default",
+          timestamp: at(205),
+          content: "<@9> what weapons",
+          author: alice,
+          mentions: [botMention],
+        },
+        {
+          id: "t5",
+          type: "Default",
+          timestamp: at(400),
+          content: "<@9> roast alice",
+          author: bob,
+          mentions: [botMention],
+        },
+        { id: "t6", type: "Default", timestamp: at(405), content: "dont you dare", author: alice },
+        { id: "t7", type: "Default", timestamp: at(600), content: "beep", author: bot },
+        { id: "t8", type: "Default", timestamp: at(605), content: "anyway lunch", author: alice },
+      ],
+    },
+    "1",
+  );
+  check(
+    "persona",
+    "a reply to a bot, a mention of one, or an answer to someone mentioning one is dropped",
+    toBot.length === 1 && toBot[0]?.reply === "anyway lunch",
+  );
   check(
     "persona",
     "a nickname resolves to the one ID that uses it, named by username",
