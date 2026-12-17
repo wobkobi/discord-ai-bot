@@ -17,113 +17,22 @@ export interface StyleRules {
   straightQuotes?: boolean;
 }
 
-/**
- * What the person did when insulted: insulted them back, shrugged it off flat, laughed it off or
- * played along, argued the point without insulting them, showed it hurt, apologised or agreed,
- * or ignored it (said nothing, or carried on with something else).
- */
-export type InsultReaction =
-  "hitBack" | "brushOff" | "laughOff" | "argue" | "hurt" | "concede" | "ignore";
-
-/** Every reaction, in the order they are listed to the models. */
-export const INSULT_REACTIONS: readonly InsultReaction[] = [
-  "hitBack",
-  "brushOff",
-  "laughOff",
-  "argue",
-  "hurt",
-  "concede",
-  "ignore",
-];
-
 /** A count and the share of each outcome over it, summing to 1. */
 export interface Shares<K extends string> {
   n: number;
   shares: Record<K, number>;
 }
 
-/** Reactions the builder keeps real answers for, to show beside the insult rule. */
-export const SAMPLED_REACTIONS = ["hitBack", "brushOff", "laughOff", "argue"] as const;
-export type SampledReaction = (typeof SAMPLED_REACTIONS)[number];
-
-/** The person's real answers for one labelled kind of reply: an insult reaction or a move. */
-export interface ReactionSamples {
-  /** Answers labelled with this kind, before deduplication and sampling. */
-  n: number;
-  /** Up to 30 of them, deduplicated, each cut to 300 characters. */
-  lines: string[];
-  /** Nine cut points of the answers' lengths in characters; absent under 10 answers. */
-  deciles?: number[];
-}
-
 /**
- * Measured insult reactions, from the builder's pass over the whole export. Only insults the
- * person answered count: the bot rolls a reaction only when it is replying, so one they met with
- * silence would come out as a reply that lets it slide.
- */
-export interface InsultReactions {
-  /** Answered insults counted. */
-  n: number;
-  /** Share of each reaction, summing to 1. */
-  shares: Record<InsultReaction, number>;
-  /**
-   * The same for death wishes ("kys") alone: `n` is the raw count, and the shares are pulled
-   * towards the overall ones by as much as the person's own data says a subset strays.
-   */
-  kys?: { n: number; shares: Record<InsultReaction, number> };
-  /**
-   * Of the times they hit back at an insult holding a slur, the share whose answer held a slur
-   * too; `share * n` rounds to the count.
-   */
-  slurBack?: { n: number; share: number };
-  /** Per reaction, the share of its answers that swear; one never seen is absent. */
-  swear?: Partial<Record<InsultReaction, number>>;
-  /** Real answers per reaction, for the bot to show as the way theirs go. */
-  samples?: Partial<Record<SampledReaction, ReactionSamples>>;
-}
-
-/**
- * The main kind of an ordinary reply to someone: just answered or reacted, joked (not at the
- * speaker), teased the speaker, gave a take, was warm or hyped, or ignored the point and said
- * their own thing.
- */
-export type ReplyMove = "straight" | "joke" | "tease" | "opinion" | "warm" | "dodge";
-
-/** Every move, in the order they are listed to the labelling model. */
-export const REPLY_MOVES: readonly ReplyMove[] = [
-  "straight",
-  "joke",
-  "tease",
-  "opinion",
-  "warm",
-  "dodge",
-];
-
-/** Measured moves over a sample of ordinary replies, with real replies of each. */
-export interface ReplyMoves extends Shares<ReplyMove> {
-  /** Per move, the share of its replies that swear; one never seen is absent. */
-  swear?: Partial<Record<ReplyMove, number>>;
-  samples?: Partial<Record<ReplyMove, ReactionSamples>>;
-}
-
-/**
- * Where the person stands on one subject or friend, shown to the model only when the chat brings
- * it up. Anything the static persona names turns up in unrelated replies, so specifics live here.
+ * Where the person stands on one subject, shown to the model only when the chat brings it up.
+ * Anything the static persona names turns up in unrelated replies, so specifics live here.
  */
 export interface TopicNote {
   /** Words or short phrases that bring the note up when one is in the chat. */
-  words?: string[];
-  /** User ID of a friend whose own messages bring the note up. */
-  from?: string;
+  words: string[];
   /** One line on where the person stands. */
   note: string;
 }
-
-/** How a server has the persona played: the person as measured, or their outlook pushed further. */
-export type PersonaStyle = "real" | "turned-up";
-
-/** Every persona style, the default first. */
-export const PERSONA_STYLES: readonly PersonaStyle[] = ["real", "turned-up"];
 
 /** What the person did when someone answered them with a Discord reply while they were around. */
 export type FollowUpOutcome = "answered" | "reacted" | "left";
@@ -140,8 +49,8 @@ export const FOLLOW_UP_DEPTHS: readonly FollowUpDepth[] = ["1", "2", "3-4", "5+"
 /** Longest gap between two answers to one person that still continues the back-and-forth. */
 export const FOLLOW_UP_RUN_GAP_MS = 10 * 60_000;
 
-/** How long after being left someone may come back at the person and count as chasing them. */
-export const RE_PING_WINDOW_MS = 30 * 60_000;
+/** How long a message left on read is held, so the person coming back within it is answered. */
+export const LEFT_WINDOW_MS = 30 * 60_000;
 
 /**
  * The bucket for a depth: 1 when the person has not yet answered that speaker in a row, 2 after
@@ -164,27 +73,10 @@ export interface FollowUps extends Shares<FollowUpOutcome> {
   byDepth: Partial<Record<FollowUpDepth, Shares<FollowUpOutcome>>>;
 }
 
-/**
- * How the person answered when chased after leaving someone on read: carried on as if nothing
- * happened, was annoyed at being chased, or explained the gap.
- */
-export type RePingReaction = "carryOn" | "annoyed" | "explain";
-
-/** Every re-ping reaction, in the order they are listed to the labelling model. */
-export const RE_PING_REACTIONS: readonly RePingReaction[] = ["carryOn", "annoyed", "explain"];
-
 /** A count and a share from 0 to 1 over it. */
 export interface CountedShare {
   n: number;
   share: number;
-}
-
-/** Length spread of the person's answers to a message holding a picture. */
-export interface PictureReplies {
-  /** Answers counted. */
-  n: number;
-  /** Nine cut points of the answers' lengths in characters. */
-  deciles: number[];
 }
 
 /** How often something was used, and on how many distinct days. */
@@ -267,27 +159,16 @@ export interface MediaRates {
 export interface PersonaConfig {
   cloneUserId: string;
   baseDescription: string;
-  /** Display name of the cloned user, used in style samples; the bot's name when absent. */
+  /** Display name of the cloned user, used in the prompt; the bot's name when absent. */
   name?: string;
   /** Example bank path, relative to the persona file; persona-examples.json beside it when absent. */
   examplesFile?: string;
   /** Reply post-processing; none when absent. */
   styleRules?: StyleRules;
-  /**
-   * Attitudes pushed past the real person, sent only where a server's style is turned up; with
-   * none, both styles are the real person.
-   */
-  caricature?: string;
-  /** Where they stand on particular subjects and friends, each sent only when the chat is on it. */
+  /** Where they stand on particular subjects, each sent only when the chat is on it. */
   topicNotes?: TopicNote[];
-  /** How they react to an insult, measured; the bot rolls a reaction at these rates. */
-  insultReactions?: InsultReactions;
-  /** What kind of reply they give to an ordinary message, measured; no move is rolled when absent. */
-  moves?: ReplyMoves;
   /** How often they send GIFs, stickers, reactions and emotes, measured; unrated when absent. */
   mediaRates?: MediaRates;
-  /** How often they call someone by name, measured; unchecked when absent. */
-  nameAddress?: NameAddress;
   /**
    * Typing habits measured over every reply in the export, repeats included; the bot measures
    * its example bank instead when absent, which drops repeats and so reads long.
@@ -295,18 +176,6 @@ export interface PersonaConfig {
   typingStats?: TypingStats;
   /** What they do when someone replies to them, by how deep the back-and-forth runs. */
   followUps?: FollowUps;
-  /** How they answer when chased after leaving someone; absent under 5 cases. */
-  rePing?: Shares<RePingReaction>;
   /** Share of their answers sent as a Discord reply rather than a plain message. */
   replyShare?: CountedShare;
-  /** How long their answer runs when the message answered holds a picture. */
-  pictureReplies?: PictureReplies;
-}
-
-/** Share of the person's replies that address someone by name ("john you...", "...john"). */
-export interface NameAddress {
-  /** Replies counted: those with someone else's line just before them, someone to name. */
-  replies: number;
-  /** Share of them that address someone by name. */
-  share: number;
 }

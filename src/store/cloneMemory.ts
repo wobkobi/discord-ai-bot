@@ -20,8 +20,8 @@ export function initialiseCloneMemory(): void {
 
 /**
  * Fill the cache for one user from disk if it holds nothing for them yet. The cache is
- * otherwise filled only when that user speaks, so without this the style samples would be
- * missing until the clone user's first message since startup. Runs under the same lock as
+ * otherwise filled only when that user speaks, so without this the echo check would miss
+ * their lines until the clone user's first message since startup. Runs under the same lock as
  * {@link updateCloneMemory} so a load cannot overwrite an entry appended meanwhile. A failed
  * read is logged and left uncached, so the next call tries again.
  * @param userId - Discord user ID whose clone memory to load.

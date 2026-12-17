@@ -5,10 +5,6 @@
 
 import { repeatedRun } from "@/services/replyRoll";
 import { typingStats } from "@/utils/dceExchanges";
-import { shuffled } from "./seededRandom";
-
-// The bot's own copy check, so the audit and a live reply agree on what a copy is
-export { copiedSample } from "@/services/replyRoll";
 
 /** A reply under this many characters counts as short. */
 export const SHORT_CHARS = 15;
@@ -55,20 +51,6 @@ export function habitRates(replies: readonly string[]): HabitRates {
 }
 
 /**
- * Draws spread evenly over [0, 1) in a shuffled order, like dealing a deck: whatever is picked
- * with them comes up at its share, with no lucky or unlucky run.
- * @param count - How many.
- * @param rng - Random source in [0, 1) for the order; seed it for the same deal every run.
- * @returns The draws.
- */
-export function dealtDice(count: number, rng: () => number): number[] {
-  return shuffled(
-    Array.from({ length: count }, (_, i) => (i + 0.5) / count),
-    rng,
-  );
-}
-
-/**
  * Estimated share of replies shorter than a length, read off nine decile cut points by joining
  * (0, 0) and each cut k at (k + 1) / 10 with straight lines. Past the last cut the top tenth's
  * spread is unknown, so that gives null and the caller measures another way.
@@ -92,9 +74,6 @@ export function shareUnderDeciles(cuts: readonly number[], chars: number): numbe
   return null;
 }
 
-/** A judge's pick between two replies shown as A and B. */
-export type SideAnswer = "A" | "B" | "same";
-
 /**
  * Room for a judge's one-field JSON answer. A model that reasons before it answers spends this
  * on the reasoning too, and a cap sized for the answer alone leaves it with no text.
@@ -112,23 +91,6 @@ export function readPerson(text: string, count: number): number | null {
   const m = text.match(/"person"\s*:\s*"?(\d+)/) ?? text.match(/^\s*(\d+)\s*$/);
   const n = m ? Number(m[1]) : 0;
   return n >= 1 && n <= count ? n : null;
-}
-
-/**
- * Read the judge's pick: the JSON field named, else the first A, B or "same" it gives, case
- * ignored.
- * @param text - The judge's reply.
- * @param key - Name of the field asked for; letters only.
- * @returns The answer, or null when it gave none of them.
- */
-export function readSide(text: string, key: string): SideAnswer | null {
-  const field = text.match(new RegExp(`"${key}"\\s*:\\s*"([^"]*)"`, "i"))?.[1];
-  const m = (field ?? text)
-    .trim()
-    .toLowerCase()
-    .match(/^[^a-z]*(a|b|same)\b/);
-  if (!m) return null;
-  return m[1] === "same" ? "same" : m[1] === "a" ? "A" : "B";
 }
 
 /** A reply's scores from 1 to 10: how harsh it is to whoever it answers, and how crude it is. */
@@ -196,34 +158,6 @@ export function readInvented(text: string): { invented: boolean; claim: string }
   if (!verdict) return null;
   const claim = /"claim"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(text)?.[1] ?? "";
   return { invented: verdict.toLowerCase() === "true", claim };
-}
-
-/** Picks over pairs: which side the judge chose, and the pairs with a verdict. */
-export interface SideTally {
-  bot: number;
-  real: number;
-  same: number;
-  n: number;
-}
-
-/**
- * Unshuffle the judge's A/B answers into bot and real picks. A null answer (a failed call or
- * an unreadable reply) costs that pair and is left out of `n`.
- * @param verdicts - Per pair, the answer and whether the bot's reply was shown as A.
- * @returns The tally.
- */
-export function tallySides(
-  verdicts: ReadonlyArray<{ answer: SideAnswer | null; botIsA: boolean }>,
-): SideTally {
-  const t: SideTally = { bot: 0, real: 0, same: 0, n: 0 };
-  for (const { answer, botIsA } of verdicts) {
-    if (!answer) continue;
-    t.n++;
-    if (answer === "same") t.same++;
-    else if ((answer === "A") === botIsA) t.bot++;
-    else t.real++;
-  }
-  return t;
 }
 
 /**

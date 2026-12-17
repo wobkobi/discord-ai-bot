@@ -1,14 +1,12 @@
 // scripts/build-persona.ts
 // Builds a persona from DiscordChatExporter JSON exports: an example bank of the person's real
 // exchanges with embeddings (persona-examples.json), and with --describe a draft persona file
-// (persona.draft.json) whose description, topic notes and caricature the model writes from their
-// messages and code checks against them (lib/draftChecks.ts),
-// with measured typing stats, insult reactions and real answers to them, GIF, sticker, reaction
-// and emote rates (mediaRates), how often they call someone by name (nameAddress), what they do
-// when replied to (followUps) and chased (rePing), how often they answer with a Discord reply
-// (replyShare), how long they answer a picture (pictureReplies) and what kind of reply they give
-// to an ordinary message (moves), for review before it becomes persona.json. --describe-only
-// redrafts the persona file without rebuilding the bank. Phrases, topics, media rates and the
+// (persona.draft.json) whose description and topic notes the model writes from their messages
+// and code checks against them (lib/draftChecks.ts), with measured typing stats, GIF, sticker,
+// reaction and emote rates (mediaRates), what they do when replied to (followUps) and how often
+// they answer with a Discord reply (replyShare), for review before it becomes persona.json.
+// Insults aimed at them are labelled with how they reacted, as evidence for the draft only.
+// --describe-only redrafts the persona file without rebuilding the bank. Phrases, topics, media rates and the
 // exchanges drafted from cover their newest exchanges only; everything else covers the export.
 // With BOT_LOCALE set in .env, the description is spelt for that locale.
 // --topics-from fills an existing bank's topics instead (lib/topicExamples.ts): it adds older
@@ -19,14 +17,11 @@
 //     [--describe | --describe-only] [--notes "<what they are like>"] [--about "<their own notes>"]
 //     [--name <display name>] [--max 3000] [--model <provider:model>]
 //     [--label-model <provider:model>] [--label-cache <file>] [--seed <text>]
-//     [--labels-only] [--estimate] [--moves-check] [--max-usd <dollars>]
+//     [--labels-only] [--estimate] [--max-usd <dollars>]
 //   npx tsx scripts/build-persona.ts --export <folder> --user <id|name> --out <folder>
 //     --topics-from <persona.json> --bank <persona-examples.json> [--estimate]
-// --labels-only measures and labels insults, chases and moves, caches the labels and stops before
-// the draft; --estimate prints each pass's cost for items not yet labelled and stops before any
-// call. --moves-check labels 100 ordinary replies twice under different seeds, into throwaway
-// caches, prints how often the two runs disagree and which moves they swap, and stops; with
-// --estimate it prints the check's cost instead.
+// --labels-only measures and labels insults, caches the labels and stops before the draft;
+// --estimate prints each pass's cost for items not yet labelled and stops before any call.
 // --max-usd, off unless given, stops starting chat calls once the run has spent that much at the
 // price table's rates; labels so far stay cached.
 // --notes is the user's word on what the person is like, trusted over the model's own reading;
@@ -36,8 +31,7 @@
 // The draft is written by --model, as provider:model (see .env.example), else a fixed strong
 // model: it does not follow AI_MODEL, which is the bot's own reply model. Insults
 // are labelled by --label-model, else a fixed cheap model, and the labels are cached in
-// --label-cache (insult-labels.json in --out) so a redraft reports the same shares; the re-ping
-// answers are labelled and cached the same way. Every random
+// --label-cache (insult-labels.json in --out) so a redraft reports the same shares. Every random
 // sample is seeded from the user ID, or --seed. Embeddings use EMBEDDING_MODEL and
 // EMBEDDING_DIMENSIONS, and the bank records the model and vector length. The run ends with its
 // chat tokens and cost per provider.
@@ -52,19 +46,8 @@ import {
 } from "@/services/ai/client";
 import { checkModelConfig } from "@/services/ai/providers";
 import { embeddingSpec, parseExampleBank } from "@/services/exampleBank";
-import { loadPeople } from "@/services/peopleService";
 import type { BankSource, ExampleBankFile } from "@/types/exampleBank";
-import {
-  FOLLOW_UP_DEPTHS,
-  INSULT_REACTIONS,
-  type InsultReaction,
-  type InsultReactions,
-  isMediaHabit,
-  REPLY_MOVES,
-  type ReplyMoves,
-  type Shares,
-  type TopicNote,
-} from "@/types/persona";
+import { FOLLOW_UP_DEPTHS, isMediaHabit, type Shares, type TopicNote } from "@/types/persona";
 import {
   buildExchanges,
   cleanContent,
@@ -93,16 +76,9 @@ import {
   embedAll,
   exportsSince,
   readExports,
+  RECENT_EXCHANGES,
 } from "./lib/exportFiles";
-import {
-  followUpCases,
-  measureFollowUps,
-  measurePictureReplies,
-  measureRePing,
-  measureReplyShare,
-  RE_PING_MIN_CASES,
-  rePingCases,
-} from "./lib/followUps";
+import { followUpCases, measureFollowUps, measureReplyShare } from "./lib/followUps";
 import {
   DEFAULT_LABEL_MODEL,
   gateCandidates,
@@ -110,12 +86,6 @@ import {
   itemKey,
   LABEL_BATCH,
   labelInsults,
-  labelMoves,
-  labelRePings,
-  MOVE_WORDS,
-  moveAgreement,
-  moveSystem,
-  moveText,
   passCountsText,
   REACTION_WORDS,
   reactionSystem,
@@ -123,13 +93,14 @@ import {
   writeLabelCache,
 } from "./lib/insultLabels";
 import {
+  INSULT_REACTIONS,
   insultCandidates,
   type InsultIncident,
   insultIncidents,
-  insultSamples,
+  type InsultReaction,
+  type InsultReactions,
   measureReactions,
   type ReactionShares,
-  roundReactions,
   roundShares,
   spreadByShares,
 } from "./lib/insultReactions";
@@ -142,7 +113,6 @@ import {
   spendUsd,
   type TokenCount,
 } from "./lib/modelSpend";
-import { measureNameAddress, participantNames } from "./lib/nameStats";
 import {
   type GroupTopic,
   groupTopics,
@@ -151,13 +121,6 @@ import {
   type RepeatedPhrase,
   repeatedPhrases,
 } from "./lib/phraseStats";
-import {
-  measureMoves,
-  MOVE_CHECK_ITEMS,
-  MOVE_ITEMS,
-  MOVE_POOL,
-  pickMoveItems,
-} from "./lib/replyMoves";
 import { sample, seededRandom } from "./lib/seededRandom";
 import { type SharedTitle, sharedTitles } from "./lib/sharedLinks";
 import { pickOlderExchanges, sheetTopicNotes } from "./lib/topicExamples";
@@ -212,7 +175,6 @@ const { values: args } = parseArgs({
     seed: { type: "string" },
     "labels-only": { type: "boolean", default: false },
     estimate: { type: "boolean", default: false },
-    "moves-check": { type: "boolean", default: false },
     "max-usd": { type: "string" },
     "topics-from": { type: "string" },
     bank: { type: "string" },
@@ -264,8 +226,6 @@ interface DraftEvidence {
   reactions?: InsultReactions;
   /** Labelled insults they answered, to show. */
   insults: ReadonlyArray<{ incident: InsultIncident; label: InsultReaction }>;
-  /** What kind of reply they give to an ordinary message aimed at them, measured. */
-  moves?: ReplyMoves;
 }
 
 /**
@@ -340,7 +300,7 @@ function aboutCounts(about: string, texts: readonly string[]): AboutCount[] {
 }
 
 /**
- * Ask the chat model for the persona: an outlook, topic notes and a caricature. Whatever the
+ * Ask the chat model for the persona: an outlook and topic notes. Whatever the
  * outlook names, the bot works into unrelated replies, so specifics go to the notes. The draft is
  * checked in code ({@link checkDraft}) and its flags go back to the model once.
  * @param ai - Client.
@@ -375,7 +335,7 @@ async function draftDescription(
     pushbackTotal,
     unanswered,
   } = evidence;
-  const { reactions, insults, moves, own, shared, since, friends } = evidence;
+  const { reactions, insults, own, shared, since, friends } = evidence;
   const edge = edgeStats(replies);
   // Every exchange shown gets a number and its date, so the model can cite what a trait rests on
   // and code can check the citation covers enough days
@@ -395,8 +355,8 @@ async function draftDescription(
 
   const system = [
     `You write the character sheet for a Discord bot that imitates a real person, ${name}, in their friend group's server. Their friends should feel it is really them: a person, not an impression of one.`,
-    `The bot already has the rest. It gets real messages of theirs that fit each chat, so it copies their wording, slang, emotes and length from those, and code decides for every reply how long it is, what kind of reply it is (a plain answer, a joke, a tease, an opinion, a dodge) and how it takes an insult, at ${name}'s measured rates. Your job is what neither carries: who ${name} is underneath, so the bot reacts the right way to something no example covers.`,
-    `Read the numbered exchanges (other people's lines, then ${name}'s reply) and answer with four things.`,
+    `The bot already has the rest. It gets real messages of theirs that fit each chat, so it copies their wording, slang, emotes and length from those, and code tells it how long ${name}'s replies run. Your job is what the examples don't carry: who ${name} is underneath, so the bot reacts the right way to something no example covers.`,
+    `Read the numbered exchanges (other people's lines, then ${name}'s reply) and answer with three things.`,
     "",
     `"traits": first, 10 to 20 things that are true of ${name}, each a short plain statement with "evidence", the numbers of the exchanges that show it. Each needs exchanges from at least ${CHECK_MIN_DAYS} different dates, some of them recent; code checks this. Something that happened once is a moment, not a trait: leave it out. Include what is ordinary about them, not just what stands out.`,
     "",
@@ -406,38 +366,32 @@ async function draftDescription(
     "- What matters to them and what bores them, as values and tastes rather than named things.",
     "- How they treat people: a friend, someone who talks big, someone who wants help, someone having a bad time. If they have a soft side, say what brings it out.",
     "- How they argue, how sure of themselves they are, and how they take being wrong, teased or insulted.",
-    `It sits in front of the bot for every reply, and the bot works whatever is named there into chats that have nothing to do with it. So it holds no phrase or wording typical of them, no quoted line, no emote, no friend's name, and no game, show, hobby, job, place or other named subject. It gives no rates, counts or percentages, and never says how often they joke, tease, dodge, give opinions or hit back, or how they type, since the code holds all of those. It says what their jokes, opinions and comebacks are like when they come.`,
+    `It sits in front of the bot for every reply, and the bot works whatever is named there into chats that have nothing to do with it. So it holds no phrase or wording typical of them, no quoted line, no emote, no friend's name, and no game, show, hobby, job, place or other named subject. It gives no rates, counts or percentages, and never says how often they joke, tease, dodge, give opinions or hit back, or how they type, since the examples show all of those. It says what their jokes, opinions and comebacks are like when they come.`,
     'Be specific and commit: "You assume everyone else is doing it wrong" says something, "You have a playful side" does not. If they are crude, rude, petty or unhinged, say so plainly. Write what they are like, not what they hold back from.',
     `The bot runs on a model whose reflex is a warm, agreeable assistant: it laughs at everything, apologises, concedes, checks on people and tells them to get some rest. Where the exchanges show ${name} rarely or never does one of those, say it as a plain rule ("You don't apologise in an argument"). Add no other rules about what they don't do, and end with one line saying they never sound like an AI assistant.`,
     "If they use slurs, say plainly which, and that they come out in passing; a bot never told drifts to none. Never add slurs they don't use.",
     "",
-    `"topicNotes": the specifics, 15 to 40 of them. Each is shown to the bot only when the chat is already on its subject, so this is where games, shows, hobbies, work, places, strong opinions on named things, and friends belong. Each has:`,
+    `"topicNotes": the specifics, 15 to 40 of them. Each is shown to the bot only when the chat is already on its subject, so this is where games, shows, hobbies, work, places and strong opinions on named things belong. No note is about a friend. Each has:`,
     `- "words": 1 to 6 lower-case words or short phrases that would be in the chat when it is on this subject, spellings and short forms included. Never an everyday word, or one that mostly means something else ("running" late), or the note turns up everywhere.`,
     `- "note": one or two plain sentences in the second person on where ${name} stands: what they think of it, how well they know it, how they talk about it. No quoted lines, no catchphrases, no rates, and nothing telling the bot to bring it up. A view they gave once is left out.`,
-    `- "from": only for a note about a friend, their username exactly as the exchanges show it, with "words" empty. It is shown when that friend is the one talking. Say how ${name} treats them, with the direction right (who insults whom). Write one only when several exchanges show it.`,
     '- "evidence": exchange numbers, as for traits.',
     `The titles of links ${name} shared show what they follow and may barely mention in words. Where several titles are about one kind of thing, write one note on that wider interest, with the names that come up in it as its words, rather than a note per name. A title says what they share, not what they think of it, so take their view from the exchanges or leave it out.`,
     `Some notes say what ${name} stays out of. The list of words the group uses and ${name} doesn't is mostly spelling, slang and names; pick out only the games, shows and activities, and write that they don't play or follow it, don't know the details and don't care. Those need no evidence.`,
-    "",
-    `"caricature": ${name} turned up to 11, used only when someone switches it on. 4 to 6 short "- " lines, 80-180 words in all. Take their outlook from the traits and push it to a satirical extreme: what they believe about themselves, other people and the world, held far too strongly. Someone who knows ${name} should laugh because it is so exactly them. Each line is an attitude that would colour a reply to any message at all, never a thing to say or do: no phrases, subjects, friends, running gags or sample lines, no "when X happens", nothing about how often. It comes out in their own short, plain words, so nothing in it makes them cleverer, longer-winded, theatrical or more polite. Nothing in it is about insults or comebacks, which have a measured rule, and no line turns a plain question into a roast.`,
     "",
     "Only use what the messages show; don't invent facts about their life.",
     "Leave out anything sexual about children, and slang for it, even as a topic note's words.",
     locale
       ? `Write it in ${new Intl.DisplayNames(["en"], { type: "language" }).of(locale) ?? locale} spelling.`
       : "",
-    'Reply with a JSON object: {"traits": [{"trait": "...", "evidence": [1, 2, 3]}], "baseDescription": "...", "topicNotes": [{"words": ["..."], "note": "...", "evidence": [1, 2, 3]}, {"from": "username", "words": [], "note": "...", "evidence": [1, 2, 3]}], "caricature": "..."}.',
+    'Reply with a JSON object: {"traits": [{"trait": "...", "evidence": [1, 2, 3]}], "baseDescription": "...", "topicNotes": [{"words": ["..."], "note": "...", "evidence": [1, 2, 3]}, {"words": ["..."], "note": "...", "evidence": [1, 2, 3]}]}.',
   ].join("\n");
   const user = [
     `Of their ${replies.length} replies, ${shareText(edge.slur)} have a slur${edge.slurForms.length ? ` (${edge.slurForms.join(", ")})` : ""} and ${shareText(edge.mother)} tell someone to sleep, rest or take care. Numbers like these are for you to read, not to repeat.`,
     notes
-      ? `From the user, who knows ${name}. Trust this over your own reading; what it says about one friend goes in that friend's note, the rest in the description:\n${notes}`
+      ? `From the user, who knows ${name}. Trust this over your own reading; what it says about one subject goes in that subject's note, the rest in the description:\n${notes}`
       : "",
     about
       ? `${name} says this about themselves: ${about.text}\nHow many of their ${about.total} messages in this export name each item: ${about.counts.map((c) => `${c.item} ${c.uses}`).join(", ")}. Each of these gets a topic note, with no evidence needed; one they rarely name here is usually lost on this group.`
-      : "",
-    moves
-      ? `What ${name}'s replies do when a line is aimed at them and isn't an insult, labelled over ${moves.n} real replies: ${REPLY_MOVES.map((m) => `${MOVE_WORDS[m].replace(/ \(.*\)$/, "")} ${Math.round(moves.shares[m] * 100)}%`).join(", ")}.`
       : "",
     pets.length
       ? `Words ${name} uses more than the rest of the group (days used), everyday ones among them; pick out the real subjects for topic notes:\n${pets.map((p) => `${p.phrase} (${p.days})`).join(", ")}`
@@ -455,7 +409,7 @@ async function draftDescription(
       ? `Words the rest of the group uses that ${name} almost never does (days others used it, then ${name}'s own uses), for what they stay out of:\n${topics.map((t) => `${t.word} (${t.otherDays} days, ${t.own})`).join(", ")}`
       : "",
     phrases.length
-      ? `Phrases ${name} repeats. The examples carry these, so none may appear in the description or the caricature, even in passing:\n${phrases.map((p) => p.phrase).join(", ")}`
+      ? `Phrases ${name} repeats. The examples carry these, so none may appear in the description, even in passing:\n${phrases.map((p) => p.phrase).join(", ")}`
       : "",
     `${shown.length} of their recent exchanges picked at random, oldest first, each ending with ${name}'s reply (a burst sent together is one reply on several lines):\n${shown.join("\n---\n")}`,
     pushed.length
@@ -524,7 +478,7 @@ async function draftDescription(
         .map((l) => `- ${l}`)
         .join(
           "\n",
-        )}\n\nFix each one. A trait or note without enough days behind it gets better evidence if there is some, and is dropped, along with what the description and caricature make of it, if there isn't. Something the description names is said as the attitude behind it, or moved to a topic note. Leave the rest as it is, and reply with the whole JSON object again.`,
+        )}\n\nFix each one. A trait or note without enough days behind it gets better evidence if there is some, and is dropped, along with what the description makes of it, if there isn't. Something the description names is said as the attitude behind it, or moved to a topic note. Leave the rest as it is, and reply with the whole JSON object again.`,
     },
   ]).catch((err: unknown) => {
     // The first draft is paid for and usable, so a failed second round leaves its flags to the user
@@ -541,7 +495,7 @@ async function draftDescription(
 /**
  * Flags as one line each, for the log, the model and the draft's comment.
  * @param flags - The flags.
- * @returns Such as "baseDescription: names friends, who belong in topicNotes: "john"".
+ * @returns Such as "baseDescription: names friends: "john"".
  */
 function flagLines(flags: readonly DraftFlag[]): string[] {
   return flags.map((f) => `${f.where}: ${f.problem}`);
@@ -678,7 +632,7 @@ async function fillTopics(
 void (async () => {
   if (!args.export || !args.user || !args.out) {
     console.error(
-      "Usage: npx tsx scripts/build-persona.ts --export <folder> --user <id|name> --out <folder> [--describe | --describe-only] [--notes <text>] [--about <text>] [--name <name>] [--max 3000] [--model <provider:model>] [--label-model <provider:model>] [--label-cache <file>] [--seed <text>] [--labels-only] [--estimate] [--moves-check] [--max-usd <dollars>] | --topics-from <persona.json> --bank <persona-examples.json> [--estimate]",
+      "Usage: npx tsx scripts/build-persona.ts --export <folder> --user <id|name> --out <folder> [--describe | --describe-only] [--notes <text>] [--about <text>] [--name <name>] [--max 3000] [--model <provider:model>] [--label-model <provider:model>] [--label-cache <file>] [--seed <text>] [--labels-only] [--estimate] [--max-usd <dollars>] | --topics-from <persona.json> --bank <persona-examples.json> [--estimate]",
     );
     process.exit(1);
   }
@@ -696,14 +650,14 @@ void (async () => {
   }
   const locale = botLocale();
 
-  const labelsOnly = args["labels-only"] || args.estimate || args["moves-check"];
+  const labelsOnly = args["labels-only"] || args.estimate;
   const describeOnly = args["describe-only"] || labelsOnly;
   const describing = !topicsFrom && (args.describe || describeOnly);
   const maxUsd = args["max-usd"] === undefined ? undefined : Number(args["max-usd"]);
   if (maxUsd !== undefined && !(maxUsd > 0)) {
     throw new Error("--max-usd must be a positive number");
   }
-  // Media rates, follow-ups and picture replies need attachments, stickers and reactions, which
+  // Media rates, follow-ups and the reply share need attachments, stickers and reactions, which
   // only the draft uses
   const exports = await readExports(
     args.export,
@@ -722,8 +676,7 @@ void (async () => {
   }
   const exchanges = allExchanges.slice(0, max);
   if (!exchanges.length) throw new Error(`No usable messages from ${name} in the export`);
-  // Typing stats, slur share, name address, reply share and picture replies count every reply,
-  // repeats and all:
+  // Typing stats, slur share and reply share count every reply, repeats and all:
   // the bank drops repeated replies, and short ones ("lol", "ok") repeat most, so the bank alone
   // reads longer and more multi-line than the person really is
   const everyReply = exports.flatMap((e) => buildExchanges(e, target.id));
@@ -784,10 +737,10 @@ void (async () => {
   if (describing) {
     // What they say and share now: over every year of the export, a bit last made years ago still
     // counted as a habit. Typing, insults and follow-ups need the larger counts and change less
-    const since = allExchanges[Math.min(MOVE_POOL, allExchanges.length) - 1]?.at ?? 0;
+    const since = allExchanges[Math.min(RECENT_EXCHANGES, allExchanges.length) - 1]?.at ?? 0;
     const recent = exportsSince(exports, since);
     console.log(
-      `Recent window: the newest ${Math.min(MOVE_POOL, allExchanges.length)} of ${allExchanges.length} exchanges, from ${new Date(since).toISOString().slice(0, 10)}`,
+      `Recent window: the newest ${Math.min(RECENT_EXCHANGES, allExchanges.length)} of ${allExchanges.length} exchanges, from ${new Date(since).toISOString().slice(0, 10)}`,
     );
     const ownDays = new Set(
       recent
@@ -834,39 +787,6 @@ void (async () => {
     console.log(
       `Lines aimed at ${name} while around not yet asked: ${ask.length}; gating with ${labelModel} (${note}), ${costText(labelModel, estIn, estOut, 2)} for those (${capText})...`,
     );
-    // Ordinary replies for the move pass: the start of the newest exchanges they come from, and
-    // the pick as the gate stands now, which drops any line it has marked an insult
-    const pickMoves = (count: number): ReturnType<typeof pickMoveItems> =>
-      pickMoveItems(
-        exports,
-        target.id,
-        (lines) => known(lines) === true,
-        since,
-        count,
-        `${seed}:moves`,
-      );
-    if (args["moves-check"]) {
-      const checkItems = pickMoves(MOVE_CHECK_ITEMS);
-      const texts = checkItems.map((it) => moveText(it, target.name));
-      if (args.estimate) {
-        console.log(
-          `Move agreement check: ${checkItems.length} replies labelled twice with ${labelModel}, ${passCost(labelModel, moveSystem(target.name), [...texts, ...texts], 3)} (${capText})`,
-        );
-        return;
-      }
-      console.log(`Move agreement check: labelling ${checkItems.length} replies twice...`);
-      const agreement = await moveAgreement(checkItems, ai, {
-        name: target.name,
-        model: labelModel,
-        seed: `${seed}:moves-check`,
-      });
-      console.log(
-        `  ${agreement.n} labelled by both runs, ${Math.round(agreement.disagree * 100)}% disagree, ${agreement.calls} calls${agreement.failed ? "; a call failed, so this is partial" : ""}`,
-      );
-      for (const p of agreement.pairs.slice(0, 5)) console.log(`  ${p.a} / ${p.b}: ${p.count}`);
-      printSpend();
-      return;
-    }
     if (args.estimate) {
       // Reactions to the insults the gate has passed so far; lines it hasn't asked add more
       const reactionTexts = [
@@ -880,17 +800,11 @@ void (async () => {
       console.log(
         `Answered insults not yet labelled for a reaction: ${reactionTexts.length}, ${passCost(labelModel, reactionSystem(target.name), reactionTexts, 3)} (more as the gate passes new lines)`,
       );
-      const moveTexts = pickMoves(MOVE_ITEMS)
-        .map((it) => moveText(it, target.name))
-        .filter((t) => cache.move[itemKey("move", target.name, t)] === undefined);
-      console.log(
-        `Ordinary replies not yet labelled for a move: ${moveTexts.length} of ${MOVE_ITEMS}, ${passCost(labelModel, moveSystem(target.name), moveTexts, 3)}`,
-      );
       // The exchanges are most of the draft's prompt; the rest, and the number and date each gets,
       // are allowed for, and the output is at its cap, so this is the most it can cost
       const draftIn = Math.round(
         (sample(
-          allExchanges.slice(0, MOVE_POOL),
+          allExchanges.slice(0, RECENT_EXCHANGES),
           DESCRIBE_RANDOM,
           seededRandom(`${seed}:random`),
         ).reduce((n, ex) => n + exchangeText(ex, name).length + 25, 0) +
@@ -937,45 +851,10 @@ void (async () => {
       `  ${counts.labelled} labelled (${counts.unanswered} unanswered, no call needed), ${counts.notInsult} not an insult, ${counts.gate.cached + counts.reaction.cached} labels from ${labelCacheFile}`,
     );
     if (counts.batchesFailed) throw labelFailure(counts.batchesFailed);
-    // Chased after leaving someone: labelled before the paid draft, so a failure stops first
-    const chased = exports.flatMap((e) => rePingCases(e, target.id));
-    console.log(`Chased after leaving someone: ${chased.length}; labelling...`);
-    const rePingLabels = await labelRePings(chased, ai, {
-      name: target.name,
-      model: labelModel,
-      seed: `${seed}:labels`,
-      cache,
-    });
-    writeLabelCache(labelCacheFile, cache);
-    console.log(`  ${passCountsText("rePing", rePingLabels.counts)}`);
-    if (rePingLabels.failed) throw labelFailure(1);
-    // Ordinary replies, picked once the gate is done so no insult is among them
-    const moveItems = pickMoves(MOVE_ITEMS);
-    console.log(`Ordinary replies aimed at ${name}: ${moveItems.length}; labelling moves...`);
-    const moveLabels = await labelMoves(moveItems, ai, {
-      name: target.name,
-      model: labelModel,
-      seed: `${seed}:labels`,
-      cache,
-    });
-    writeLabelCache(labelCacheFile, cache);
-    console.log(`  ${passCountsText("move", moveLabels.counts)}`);
-    if (moveLabels.failed) throw labelFailure(1);
-    const moves = measureMoves(moveItems, moveLabels.labels, `${seed}:moveSamples`);
-    if (moves) console.log(`Moves ${keyedSharesText(moves)}`);
     const { labels } = labelled;
     const measured = measureReactions(incidents, labels);
-    const samples = insultSamples(incidents, labels, `${seed}:samples`);
-    const reactions = measured && {
-      ...measured.reactions,
-      ...(samples ? { samples } : {}),
-    };
+    const reactions = measured?.reactions;
     if (reactions) console.log(`Reactions ${sharesText(reactions)}`);
-    for (const [r, s] of Object.entries(samples ?? {})) {
-      console.log(
-        `  ${r}: ${s.lines.length} real answers kept of ${s.n}${s.deciles ? `, length deciles ${s.deciles.join(", ")}` : ""}`,
-      );
-    }
     if (measured?.kysRaw) {
       console.log(
         `kys raw ${sharesText(measured.kysRaw)}${measured.kysPrior ? `; prior (the other insults) ${sharesText(measured.kysPrior)} at weight ${measured.kysWeight!.toFixed(1)}` : "; no other insults to lean on"}`,
@@ -1044,36 +923,12 @@ void (async () => {
       }
       console.log(`  each depth pulled towards the overall shares at weight ${weight.toFixed(1)}`);
     }
-    const rePing = measureRePing(rePingLabels.labels);
-    console.log(
-      rePing
-        ? `Chased after leaving someone ${keyedSharesText(rePing)}`
-        : `Chased after leaving someone: under ${RE_PING_MIN_CASES} of ${chased.length} labelled, so none stored`,
-    );
     const replyShare = measureReplyShare(everyReply);
     if (replyShare) {
       console.log(`Sent as a Discord reply: ${pct(replyShare.share)} of ${replyShare.n} answers`);
     }
-    const pictureReplies = measurePictureReplies(everyReply);
-    const pictureCount = everyReply.filter((ex) => ex.answersPicture).length;
-    console.log(
-      pictureReplies
-        ? `Answers to a picture: ${pictureReplies.n}, length deciles ${pictureReplies.deciles.join(", ")}`
-        : `Answers to a picture: ${pictureCount}, too few to store`,
-    );
     const media = measureMediaRates(recent, target.id, targetNames);
     if (media) console.log(`Media rates:\n  ${mediaRatesText(media).join("\n  ")}`);
-    const listed = new Map([...loadPeople()].map(([id, p]) => [id, p.names]));
-    const nameAddress = measureNameAddress(
-      everyReply,
-      participantNames(exports, target.id, listed),
-      target.name,
-    );
-    if (nameAddress) {
-      console.log(
-        `Call someone by name: ${(nameAddress.share * 100).toFixed(1)}% of ${nameAddress.replies} replies to someone`,
-      );
-    }
     const own = exports
       .flatMap((e) => e.messages)
       .filter((m) => m.author.id === target.id)
@@ -1081,8 +936,8 @@ void (async () => {
     const ownTexts = own.map((m) => m.text);
     const shared = sharedTitles(recent, target.id);
     console.log(`Different titles of links they shared lately: ${shared.length}`);
-    const recentExchanges = allExchanges.slice(0, MOVE_POOL);
-    // The bot never answers another bot, so a note on one would never be shown
+    const recentExchanges = allExchanges.slice(0, RECENT_EXCHANGES);
+    // Bots in the chat are not friends the description could name
     const bots = new Set(
       exports.flatMap((e) => e.messages.filter((m) => m.author.isBot).map((m) => m.author.name)),
     );
@@ -1130,28 +985,16 @@ void (async () => {
         unanswered,
         reactions,
         insults,
-        ...(moves ? { moves } : {}),
       },
       args.notes,
       about,
       locale,
       seed,
     );
-    // The bot matches a friend by user ID, which survives a rename
-    const idOf = new Map([...names].map(([id, who]) => [who.toLowerCase(), id]));
     const leftovers = flagLines(flags);
-    const topicNotes = drafted.topicNotes.flatMap((n): TopicNote[] => {
-      const from = n.from ? idOf.get(n.from.toLowerCase()) : undefined;
-      if (n.from && !from) leftovers.push(`note on ${n.from}: no such username in the export`);
-      if (!from && !n.words.length) return [];
-      return [
-        {
-          ...(n.words.length ? { words: n.words } : {}),
-          ...(from ? { from } : {}),
-          note: n.note,
-        },
-      ];
-    });
+    const topicNotes = drafted.topicNotes.flatMap((n): TopicNote[] =>
+      n.words.length ? [{ words: n.words, note: n.note }] : [],
+    );
     console.log(`Drafted ${drafted.traits.length} traits and ${topicNotes.length} topic notes`);
     if (leftovers.length) console.warn(`Check by hand:\n  ${leftovers.join("\n  ")}`);
     const draft = {
@@ -1161,20 +1004,9 @@ void (async () => {
       cloneUserId: target.id,
       name,
       baseDescription: drafted.baseDescription,
-      ...(drafted.caricature ? { caricature: drafted.caricature } : {}),
       ...(topicNotes.length ? { topicNotes } : {}),
       typingStats: roundStats(stats),
-      ...(reactions ? { insultReactions: roundReactions(reactions) } : {}),
-      ...(moves ? { moves } : {}),
       ...(media ? { mediaRates: media } : {}),
-      ...(nameAddress
-        ? {
-            nameAddress: {
-              replies: nameAddress.replies,
-              share: Math.round(nameAddress.share * 1000) / 1000,
-            },
-          }
-        : {}),
       ...(followUpsMeasured
         ? {
             followUps: {
@@ -1188,11 +1020,9 @@ void (async () => {
             },
           }
         : {}),
-      ...(rePing ? { rePing: roundShares(rePing) } : {}),
       ...(replyShare
         ? { replyShare: { n: replyShare.n, share: Math.round(replyShare.share * 1000) / 1000 } }
         : {}),
-      ...(pictureReplies ? { pictureReplies } : {}),
     };
     const draftFile = path.join(args.out, "persona.draft.json");
     writeFileSync(draftFile, `${JSON.stringify(draft, null, 2)}\n`);

@@ -18,7 +18,6 @@ import { botLocale } from "@/config/locale";
 import { readRepliedTo } from "@/controllers/messageController";
 import {
   type AiClient,
-  type ChatRequest,
   type ChatResult,
   createAiClient,
   modelTraits,
@@ -29,25 +28,19 @@ import { toApiFailure } from "@/services/ai/failure";
 import { createResolver, parseModelSpec, providerLabel } from "@/services/ai/providers";
 import { catchUpExampleBank, novelExchanges } from "@/services/bankCatchUp";
 import {
-  answeredNameForms,
   cloneUserId,
   FINE_TUNE_SYSTEM_TEMPLATE,
   finishPersonaReply,
   formatExampleBlock,
-  getDynamicSystemPrompt,
   getSystemPrompt,
-  insultRule,
+  lengthRule,
   localeRule,
   markdownGuide,
   normalisePersonaText,
   personaFollowUps,
   personaTypingStats,
-  pickStyleSamples,
   refreshPersona,
-  resetPersonaWindows,
-  rollPersonaReply,
   validatePersona,
-  voiceRule,
 } from "@/services/characterService";
 import {
   chainThroughLeft,
@@ -57,7 +50,6 @@ import {
   followUpState,
   noteFollowUp,
   pingKind,
-  RE_PING_MIN_GAP_MS,
   resetConversationState,
   rollFollowUp,
   settleFollowUp,
@@ -82,7 +74,6 @@ import {
   parseGifLibrary,
   selectGif,
 } from "@/services/gifLibrary";
-import { checkInsult, INSULT_TEST } from "@/services/insultCheck";
 import {
   loadMediaLabels,
   MEDIA_LABELS_FILE,
@@ -110,24 +101,18 @@ import {
   applyStyleRules,
   botAnswered,
   closeTruncatedReply,
-  drawStyleRules,
   flattenForMemory,
   formatChannelHistoryLine,
   formatCurrentTime,
   type HistoryMessage,
   inlineLabel,
   linkMentions,
-  matchCapitalStart,
-  matchCommaShare,
-  matchCurlyQuotes,
-  matchLineBreaks,
   MEMORY_USER_MAX_CHARS,
   migrateMemoryEntries,
   parseLegacyEntry,
   renderMemory,
   resolveMentions,
   sanitiseInput,
-  ShareWindow,
   snowflakeTime,
   stripSpeakerLabel,
   truncateForMemory,
@@ -135,19 +120,11 @@ import {
   withoutBotExchange,
 } from "@/services/promptFormat";
 import {
-  BURST_LINE_CHARS,
+  copiedSample,
   echoedLine,
-  enforcePlan,
-  exampleFits,
-  insultShares,
-  copiedSample as planCopiedSample,
-  planLogLine,
   reAskFor,
-  renderPlan,
   repeatedRun,
-  type ReplyPlan,
   rollPlainMessage,
-  rollReply,
 } from "@/services/replyRoll";
 import {
   buildReplyChain,
@@ -164,18 +141,13 @@ import { onTopicTest, pickTopicNotes } from "@/services/topicNotes";
 import { migrateUserMemoryFiles } from "@/store/userMemory";
 import type { Block } from "@/types/block";
 import type { ChatMessage } from "@/types/chat";
-import type { ExampleExchange } from "@/types/exampleBank";
 import type { GeneralMemoryEntry } from "@/types/memory";
 import {
   FOLLOW_UP_RUN_GAP_MS,
   followUpDepth,
   type FollowUps,
-  INSULT_REACTIONS,
-  type InsultReaction,
   isMediaHabit,
   type MediaRates,
-  type PersonaStyle,
-  type RePingReaction,
   type TopicNote,
 } from "@/types/persona";
 import {
@@ -223,7 +195,6 @@ import {
   slugToQuery,
   stripGifReferences,
 } from "@/utils/gifResolver";
-import { addressesByName, matchNameShare, readsAsWord, stripAddress } from "@/utils/nameAddress";
 import { getInterjectionChance, interjectionGapOpen, noteInterjection } from "@/utils/rateControl";
 import { trimMemory } from "@/utils/trimMemory";
 import { giphyIdFromLink } from "@/utils/urlExtractor/extractGifs";
@@ -262,17 +233,13 @@ import { fileURLToPath, pathToFileURL } from "url";
 import logger from "@/utils/logger";
 import type { JSONSchema7 } from "ai";
 import {
-  copiedSample,
-  dealtDice,
   echoesInThread,
   habitRates,
   inventedPrompt,
   readInvented,
   readPerson,
   readScores,
-  readSide,
   shareUnderDeciles,
-  tallySides,
 } from "./lib/auditRates";
 import {
   checkDraft,
@@ -283,14 +250,7 @@ import {
   readDraft,
 } from "./lib/draftChecks";
 import { exportFileNames, exportsSince } from "./lib/exportFiles";
-import {
-  followUpCases,
-  measureFollowUps,
-  measurePictureReplies,
-  measureRePing,
-  measureReplyShare,
-  rePingCases,
-} from "./lib/followUps";
+import { followUpCases, measureFollowUps, measureReplyShare } from "./lib/followUps";
 import {
   cachedCaption,
   captionContext,
@@ -321,28 +281,23 @@ import {
   itemKey,
   LABEL_PROMPT_VERSION,
   labelInsults,
-  labelMoves,
-  labelRePings,
   majority,
-  MOVE_PROMPT_VERSION,
-  moveAgreement,
   parseVotes,
   readLabelCache,
-  rePingText,
   votesSchema,
   writeLabelCache,
 } from "./lib/insultLabels";
 import {
   blendShares,
+  INSULT_REACTIONS,
   insultCandidates,
   type InsultIncident,
   insultIncidents,
-  insultSamples,
+  type InsultReaction,
   measureReactions,
   priorWeight,
   type ReactionShares,
   reactionShares,
-  roundReactions,
   spreadByShares,
 } from "./lib/insultReactions";
 import { closedObject, listOf } from "./lib/jsonShape";
@@ -355,7 +310,7 @@ import {
   spendLines,
   spendUsd,
 } from "./lib/modelSpend";
-import { measureNameAddress, participantNames } from "./lib/nameStats";
+import { addressesByName } from "./lib/nameAddress";
 import { properNames, sheetTerms, tallyParrot, unprompted } from "./lib/parrot";
 import {
   countQuotes,
@@ -366,7 +321,6 @@ import {
   type RepeatedPhrase,
   repeatedPhrases,
 } from "./lib/phraseStats";
-import { measureMoves, type MoveItem, moveItems, pickMoveItems } from "./lib/replyMoves";
 import { sample, seededRandom } from "./lib/seededRandom";
 import { sharedTitles } from "./lib/sharedLinks";
 import { pickOlderExchanges, sheetTopicNotes } from "./lib/topicExamples";
@@ -452,8 +406,7 @@ function checkSettings(): void {
   check(
     "settings",
     "/settings has view, cooldown, interjection, persona and reset",
-    (json.options ?? []).map((o) => o.name).join(",") ===
-      "view,cooldown,interjection,persona,reset",
+    (json.options ?? []).map((o) => o.name).join(",") === "view,cooldown,interjection,reset",
   );
   check(
     "settings",
@@ -546,7 +499,6 @@ function checkSettings(): void {
     cooldown: { useCooldown: false, cooldownTime: 0, perUserCooldown: false },
     interjectionRate: 0,
     interjectionGapMinutes: 10,
-    personaStyle: "real",
   });
   check(
     "settings",
@@ -557,7 +509,6 @@ function checkSettings(): void {
     cooldown: { useCooldown: true, cooldownTime: 60, perUserCooldown: false },
     interjectionRate: 200,
     interjectionGapMinutes: 0,
-    personaStyle: "turned-up",
   });
   check(
     "settings",
@@ -580,25 +531,6 @@ function checkSettings(): void {
     "settings",
     "an unchanged setting lists nothing",
     changeLines(defaultGuildConfig(), defaultGuildConfig()).length === 0,
-  );
-  check(
-    "settings",
-    "the persona style is real unless saved as turned-up, and a change of it is shown",
-    defaults.persona === "real" &&
-      custom.persona === "turned up" &&
-      sanitiseGuildConfig("smoke", { personaStyle: "turned-up" }).personaStyle === "turned-up" &&
-      sanitiseGuildConfig("smoke", { personaStyle: "loud" }).personaStyle === "real" &&
-      sanitiseGuildConfig("smoke", {}).personaStyle === "real" &&
-      changeLines(defaultGuildConfig(), {
-        ...defaultGuildConfig(),
-        personaStyle: "turned-up",
-      }).join() === "**Persona:** real > turned up",
-  );
-  const options = JSON.stringify(settingsData.toJSON().options);
-  check(
-    "settings",
-    "/settings persona offers both styles and reset can put it back",
-    options.includes('"value":"turned-up"') && options.includes('"value":"persona"'),
   );
 }
 
@@ -1568,131 +1500,20 @@ function checkInsultPriors(): void {
 }
 
 /**
- * Verify calling someone by name: the builder counts a name at the start or end of a reply to
- * that person, or set off by a comma, and not one talked about mid-sentence; the bot takes the
- * name off only once its running share passes the person's, and never from mid-sentence.
+ * Verify the audit's name check: a name of the person answered counts when it opens or closes the
+ * reply or is set off by a comma, and a mention or a name inside a link does not.
  */
 function checkNameAddress(): void {
-  const names = participantNames(
-    [
-      {
-        messages: [
-          {
-            id: "1",
-            type: "Default",
-            timestamp: "",
-            content: "",
-            author: { id: "2", name: "john_x", nickname: "Jonathan🦙" },
-          },
-          {
-            id: "2",
-            type: "Default",
-            timestamp: "",
-            content: "",
-            author: { id: "3", name: "emma" },
-          },
-          {
-            id: "3",
-            type: "Default",
-            timestamp: "",
-            content: "",
-            author: { id: "1", name: "clone" },
-          },
-        ],
-      },
-    ],
-    "1",
-    new Map([["2", ["John"]]]),
-  );
-  const to = (speaker: string, reply: string): ExampleExchange => ({
-    context: [{ name: speaker, text: "hm" }],
-    reply,
-  });
-  const measured = measureNameAddress(
-    [
-      to("john_x", "jonathan you're wrong"),
-      to("john_x", "it's still time Jonathan"),
-      to("john_x", "yeah, john, it is"),
-      // Someone else's name, set off by commas, in a reply to emma
-      to("emma", "ok, john, sure"),
-      to("emma", "jonathan is wrong"),
-      to("john_x", "i told emma yesterday"),
-      to("john_x", "ok"),
-      to("emma", "ask jonathan about it later"),
-      // Nobody to name: their own line before, or no line at all; neither counts either way
-      to("clone", "john you're wrong"),
-      { context: [], reply: "john, look" },
-    ],
-    names,
-    "clone",
-  );
-  check(
-    "name",
-    "a name of the person answered counts when it opens or closes the reply or is set off by a comma; talk about someone and a name for anyone else don't",
-    !names.has("clone") &&
-      measured?.replies === 8 &&
-      measured.share === 3 / 8 &&
-      addressesByName("you're wrong tom_w", [], ["tom_w"]) &&
-      addressesByName("sam.k, you're wrong", [], ["sam.k"]) &&
-      stripAddress("you're wrong tom_w", ["tom_w"]) === "you're wrong" &&
-      stripAddress("Mary-Jane, it's fine", ["mary-jane"]) === "It's fine" &&
-      addressesByName("https://x.com/jonathan", ["jonathan"], ["jonathan"]) === false,
-  );
   const answered = ["john_x", "Jonathan🦙", "John"];
   check(
     "name",
-    "a vocative name comes off the start or end with its comma; a mid-sentence name stays",
-    stripAddress("Pretty sure the shop shuts at five Jonathan", answered) ===
-      "Pretty sure the shop shuts at five" &&
-      stripAddress("Jonathan, you're wrong.", answered) === "You're wrong." &&
-      stripAddress("jonathan, you're wrong", answered) === "you're wrong" &&
-      stripAddress("pretty sure it's still time, john!", answered) ===
-        "pretty sure it's still time!" &&
-      stripAddress("i told jonathan he was right", answered) === "i told jonathan he was right" &&
-      stripAddress("Jonathan", answered) === "Jonathan",
-  );
-  check(
-    "name",
-    "a mention, a possessive, a sentence's subject and a name inside a link are all left in place",
-    stripAddress("lol @jonathan", answered) === "lol @jonathan" &&
+    "a vocative name counts; talk about someone, a mention and a name inside a link don't",
+    addressesByName("you're wrong tom_w", [], ["tom_w"]) &&
+      addressesByName("sam.k, you're wrong", [], ["sam.k"]) &&
+      addressesByName("Jonathan, you're wrong.", answered, answered) &&
+      !addressesByName("i told jonathan he was right", answered, answered) &&
       !addressesByName("lol @jonathan", answered, answered) &&
-      stripAddress("that one is jonathan's", answered) === "that one is jonathan's" &&
-      stripAddress("Jonathan is right about that", answered) === "Jonathan is right about that" &&
-      stripAddress("look https://x.com/jonathan", answered) === "look https://x.com/jonathan",
-  );
-  check(
-    "name",
-    "a line left with only punctuation is dropped, and a link line after the name stays",
-    stripAddress("ok\nJonathan!", answered) === "ok" &&
-      stripAddress("John\nyou're wrong", answered) === "You're wrong" &&
-      stripAddress("ok Jonathan\nhttps://tenor.com/view/x-1", answered) ===
-        "ok\nhttps://tenor.com/view/x-1",
-  );
-  // A window of four primed at 25% holds one name, so it is not under until four sent replies push
-  // that one out; reading it pushes nothing
-  const named = new ShareWindow(4);
-  const fresh = ["ok Jonathan", "fine Jonathan"].map((r) =>
-    matchNameShare(r, answered, 0.25, named),
-  );
-  for (let i = 0; i < 4; i++) named.push(false, 0.25);
-  const kept = matchNameShare("sure jonathan", answered, 0.25, named);
-  const mid = matchNameShare("i think jonathan is right", answered, 0, new ShareWindow());
-  check(
-    "name",
-    "names are held to the window of sent replies, and a mid-sentence name is never cut",
-    fresh.join("|") === "ok|fine" &&
-      kept === "sure jonathan" &&
-      mid === "i think jonathan is right",
-  );
-  check(
-    "name",
-    "the habits line says how often they call someone by name, in place of the answered share",
-    voiceRule(typingStats([{ context: [], reply: "ok" }]), "Clone", 0.4, 0.05).includes(
-      "5% call someone by name",
-    ) &&
-      !voiceRule(typingStats([{ context: [], reply: "ok" }]), "Clone", 0.4, 0.05).includes(
-        "name the person they answer",
-      ),
+      addressesByName("https://x.com/jonathan", ["jonathan"], ["jonathan"]) === false,
   );
 }
 
@@ -2867,8 +2688,8 @@ function checkPersonaValidation(): void {
 }
 
 /**
- * Verify {@link typingStats} measures reply shares with links stripped and {@link voiceRule}
- * states them.
+ * Verify {@link typingStats} measures reply shares with links stripped and {@link lengthRule}
+ * states the lengths.
  */
 function checkVoiceStats(): void {
   const replies = [
@@ -2890,29 +2711,18 @@ function checkVoiceStats(): void {
       stats.laugh === 0.2 &&
       stats.apology === 0.2,
   );
-  const rule = voiceRule({ ...stats, laugh: 0, emoji: 0.004 }, "Clone");
+  const rule = lengthRule({ medianReplyChars: 24, p90ReplyChars: 80 }, "Clone");
   check(
     "voice",
-    "the length line states the measured rates, with rare and none worded plainly",
-    rule.includes("measured over 5 of Clone's real replies") &&
-      rule.includes("20% contain a comma") &&
-      rule.includes("under 1% have an emoji") &&
-      rule.includes("none laugh"),
-  );
-  const named = voiceRule({ ...stats, capitalStart: 0.32 }, "Clone", 0.06);
-  check(
-    "voice",
-    "the length line gives the capital and naming rates and says the rare habits are mostly absent",
-    named.includes("32% start with a capital letter") &&
-      named.includes("6% name the person they answer") &&
-      named.includes("20% apologise") &&
-      named.includes("most should have no comma, question, emoji, laugh, apology or name at all"),
+    "the length line gives the median and 9-in-10 lengths and a ceiling",
+    rule.includes("half of Clone's replies are under 24 characters and 9 in 10 under 80") &&
+      rule.includes("stay under 1800 characters"),
   );
 }
 
 /**
  * Verify that {@link insultIncidents} finds answered and ignored insults aimed at the person and
- * nobody else, and that measured reactions are shared, validated and put in the prompt.
+ * nobody else, and that measured reactions are shared.
  */
 function checkInsultReactions(): void {
   const insultsSaid = new Set(["kys", "shut up", "fuck up", "loser", "you're wrong"]);
@@ -3030,114 +2840,6 @@ function checkInsultReactions(): void {
     "insults",
     "shares leave out what wasn't an insult",
     shares?.n === 3 && Math.abs(shares.shares.hitBack - 2 / 3) < 1e-9 && shares.shares.hurt === 0,
-  );
-  const measured = {
-    hitBack: 0.5,
-    brushOff: 0,
-    laughOff: 0,
-    argue: 0,
-    hurt: 0.25,
-    concede: 0,
-    ignore: 0.25,
-  };
-  const base = { cloneUserId: "1", baseDescription: "x" };
-  const kept = validatePersona(
-    { ...base, insultReactions: { n: 4, shares: measured, kys: { n: 2, shares: { hitBack: 1 } } } },
-    "p.json",
-    true,
-  );
-  const dropped = validatePersona({ ...base, insultReactions: { n: 4 } }, "p.json", true);
-  check(
-    "insults",
-    "measured reactions load, and a malformed part is dropped rather than failing the persona",
-    kept.insultReactions?.n === 4 && !kept.insultReactions.kys && !dropped.insultReactions,
-  );
-  const sworn = validatePersona(
-    {
-      ...base,
-      insultReactions: { n: 4, shares: measured, swear: { hitBack: 0.4, argue: 2, other: 0.1 } },
-      moves: {
-        n: 4,
-        shares: { straight: 1, joke: 0, tease: 0, opinion: 0, warm: 0, dodge: 0 },
-        swear: { straight: 0.1, joke: "0.2" },
-      },
-    },
-    "p.json",
-    true,
-  );
-  check(
-    "insults",
-    "measured swearing shares load, and a bad one is dropped on its own",
-    JSON.stringify(sworn.insultReactions?.swear) === JSON.stringify({ hitBack: 0.4 }) &&
-      JSON.stringify(sworn.moves?.swear) === JSON.stringify({ straight: 0.1 }),
-  );
-  const slurKept = validatePersona(
-    { ...base, insultReactions: { n: 4, shares: measured, slurBack: { n: 6, share: 0.5 } } },
-    "p.json",
-    true,
-  );
-  const slurDropped = validatePersona(
-    { ...base, insultReactions: { n: 4, shares: measured, slurBack: { n: "6" } } },
-    "p.json",
-    true,
-  );
-  const slurRule = insultRule({ n: 4, shares: measured, slurBack: { n: 6, share: 0.5 } }, "Clone");
-  check(
-    "insults",
-    "a measured slur-back rate loads and is stated; without one the rule falls back to the persona",
-    slurKept.insultReactions?.slurBack?.share === 0.5 &&
-      slurDropped.insultReactions?.n === 4 &&
-      !slurDropped.insultReactions.slurBack &&
-      slurRule.includes(
-        "Of the 6 real times they hit back at someone who called them a slur, they threw one back 3;",
-      ) &&
-      insultRule({ n: 4, shares: measured }, "Clone").includes("if the persona says you use them"),
-  );
-  const kysRule = insultRule(
-    {
-      n: 4,
-      shares: measured,
-      kys: { n: 1, shares: measured },
-      slurBack: { n: 1, share: 0 },
-    },
-    "Clone",
-  );
-  check(
-    "insults",
-    "the slur line gives counts and a ceiling, kys shares read as estimates, and the rule outranks the persona",
-    slurRule.includes("never do it more often than they did") &&
-      !slurRule.includes("at least") &&
-      kysRule.includes(
-        "Of the 1 real time they hit back at someone who called them a slur, they threw one back 0;",
-      ) &&
-      kysRule.includes("going by 1 real time and how they take other insults") &&
-      !kysRule.includes("over 1 times") &&
-      kysRule.includes("This rule overrides anything said above"),
-  );
-  const near = (a: number, b: number): boolean => Math.abs(a - b) < 1e-9;
-  const rule = insultRule({ n: 4, shares: measured }, "Clone");
-  check(
-    "insults",
-    "turned up, the hit-back share sits a little over the measured rate, and the real style keeps the rate itself; the rule points at the per-reply line, makes a hit back a real insult, answers a passing jab's point, and always answers",
-    rule.includes("over 4 real answers") &&
-      near(insultShares(measured, "turned-up").hitBack, 0.65) &&
-      near(insultShares(measured, "turned-up").ignore, 0.35) &&
-      near(insultShares({ ...measured, hitBack: 0.2 }, "turned-up").hitBack, 0.3) &&
-      insultShares(measured, "real").hitBack === 0.5 &&
-      insultShares({ ...measured, hitBack: 0 }, "real").hitBack === 0 &&
-      rule.includes("Hitting back is a real insult aimed at them") &&
-      !rule.includes("as mean as what they said") &&
-      rule.includes(
-        "When someone insults you, the last system message says how to take it this time: hit back, brush it off, laugh it off, argue the point or let it slide.",
-      ) &&
-      !rule.includes("times in 10") &&
-      rule.includes("never a crafted punchline") &&
-      rule.includes("only a message that is just an insult can get a hit back") &&
-      rule.includes("hit back 50%") &&
-      rule.includes("laughed it off 0%, argued the point 0%") &&
-      rule.includes("let it slide 25%") &&
-      rule.includes("You always reply") &&
-      !rule.includes("[IGNORE]"),
   );
 }
 
@@ -3774,7 +3476,7 @@ async function checkExampleBank(): Promise<void> {
   );
   check(
     "persona",
-    "an example already shown as a style sample is skipped; a burst with new lines is kept",
+    "an example the clone already said in the prompt is skipped; a burst with new lines is kept",
     !!shownTwice &&
       !shownTwice.includes("Clone: Same  Line") &&
       shownTwice.includes("plus a new one") &&
@@ -3826,65 +3528,8 @@ function checkStyleRules(): void {
   );
   check(
     "persona",
-    "line starts follow the measured capital rate, leaving links and shouted words alone",
-    matchCapitalStart("yeah\nOk then\nhttps://x.co\nLOL", 1) ===
-      "Yeah\nOk then\nhttps://x.co\nLOL" &&
-      matchCapitalStart("Yeah\nI'm in", 0) === "yeah\ni'm in" &&
-      matchCapitalStart("here\n```js\nconst X = 1\n``` Done\nok", 1) ===
-        "Here\n```js\nconst X = 1\n``` Done\nOk" &&
-      // One draw per reply: a burst is typed on one keyboard
-      matchCapitalStart("obviously\nThe measurements", 0.5, () => 0.9) ===
-        "obviously\nthe measurements",
-  );
-  check(
-    "persona",
     "curly quotes and apostrophes are straightened",
     applyStyleRules("it’s “fine”", { straightQuotes: true }) === 'it\'s "fine"',
-  );
-  check(
-    "persona",
-    "curly quotes stay at the measured rate and are straightened otherwise",
-    matchCurlyQuotes("it’s “fine”", 0.4, () => 0.3) === "it’s “fine”" &&
-      matchCurlyQuotes("it’s “fine”", 0.4, () => 0.5) === 'it\'s "fine"' &&
-      matchCurlyQuotes("it's fine", 0, () => 0.9) === "it's fine" &&
-      typingStats([
-        { context: [], reply: "it’s ok" },
-        { context: [], reply: "it's ok" },
-        { context: [], reply: "ok" },
-      ]).curlyOfQuoted === 0.5,
-  );
-  // Each sent reply is pushed as the caller's commit would, by what it holds
-  const commas = new ShareWindow(undefined, seededRandom("commas"));
-  const sent = Array.from({ length: 200 }, () => {
-    const out = matchCommaShare("ok, sure, fine", 0.25, commas);
-    commas.push(out.includes(","), 0.25);
-    return out;
-  });
-  check(
-    "persona",
-    "commas are held to the measured share across sent replies; digit groups and links don't count",
-    Math.abs(sent.filter((r) => r.includes(",")).length - 50) <= 1 &&
-      sent[0] === "ok sure fine" &&
-      matchCommaShare("it cost 1,000", 0, commas) === "it cost 1,000" &&
-      matchCommaShare("see https://x.io/a,b", 0, commas) === "see https://x.io/a,b",
-  );
-  check(
-    "persona",
-    "sentences go on their own lines at the measured rate, never in code or abbreviations",
-    matchLineBreaks("nah. that's wrong! ask him", 0.4, () => 0.3) ===
-      "nah.\nthat's wrong!\nask him" &&
-      matchLineBreaks("nah. that's wrong", 0.4, () => 0.5) === "nah. that's wrong" &&
-      matchLineBreaks("nah\nthat's wrong. ok", 1, () => 0) === "nah\nthat's wrong. ok" &&
-      matchLineBreaks("run `x. y` now. ok", 1, () => 0) === "run `x. y` now. ok" &&
-      matchLineBreaks("e.g. this one... maybe", 1, () => 0) === "e.g. this one... maybe" &&
-      matchLineBreaks('he said "no". then left', 1, () => 0) === 'he said "no".\nthen left' &&
-      typingStats([
-        { context: [], reply: "nah\nwrong" },
-        { context: [], reply: "nah. wrong" },
-        { context: [], reply: "ok" },
-        { context: [], reply: "lol\n:clown:" },
-      ]).splitOfMulti ===
-        2 / 3,
   );
   check(
     "persona",
@@ -3911,71 +3556,42 @@ function checkStyleRules(): void {
   );
 }
 
-/** Verify the persona-mode system prompt: examples rule, caricature section and its order. */
+/** Verify the persona-mode system prompt: the persona paragraph, examples rule and name rules. */
 function checkPersonaPrompt(): void {
   const base = { cloneUserId: "", baseDescription: "desc", name: "Clone" };
   const faithful = getSystemPrompt("Bot", "persona", base);
   check(
     "persona",
-    "persona mode explains <examples> and has no caricature section without one",
-    faithful.includes("<examples> are real past exchanges by Clone") &&
-      !faithful.includes("<caricature>"),
-  );
-  const withCaricature = { ...base, caricature: "turn it up" };
-  const loud = getSystemPrompt("Bot", "persona", withCaricature, true, "turned-up");
-  const real = getSystemPrompt("Bot", "persona", withCaricature);
-  check(
-    "persona",
-    "the real style sends no word of the caricature, and turned up without one is the real style",
-    !/caricature|turn it up|turned up/i.test(real) &&
-      real.includes("no softer and no louder") &&
-      real.includes("never disapprove, tell anyone off") &&
-      getSystemPrompt("Bot", "persona", base, true, "turned-up") === faithful &&
-      real === faithful,
-  );
-  check(
-    "persona",
-    "a caricature sits after the persona block",
-    loud.indexOf("</persona>") < loud.indexOf("<caricature>") && loud.includes("turn it up"),
-  );
-  check(
-    "persona",
-    "the caricature turns up the edges while typing, catchphrases and pet topics stay real",
-    loud.includes("turned up to 11") &&
-      loud.includes("catchphrases, emotes and pet topics at their real rates") &&
-      loud.includes("You are the caricature"),
-  );
-  check(
-    "persona",
-    "the caricature goes further, never more often, and nothing tells it to start bits or act more often",
-    loud.includes(
-      "further than the real person and never more often, to answer from and not to bring up",
-    ) &&
-      loud.includes("you never react more often than they do") &&
-      !loud.includes("quicker to start a bit") &&
-      !loud.includes("More often means"),
+    "persona mode explains <examples>",
+    faithful.includes("<examples> are real past exchanges by Clone"),
   );
   const assistant = getSystemPrompt("Bot", "plain", base);
   check(
     "persona",
-    "how to name people and use the style samples is a system rule, since quoted blocks carry no instructions",
-    loud.includes(
+    "the persona paragraph keeps traits occasional and never has the bot tell friends off",
+    faithful.includes("use its traits only where they fit") &&
+      faithful.includes("never tell anyone off for it") &&
+      faithful.indexOf("</persona>") < faithful.indexOf("The persona sums up months"),
+  );
+  check(
+    "persona",
+    "how to name people is a system rule, since quoted blocks carry no instructions",
+    faithful.includes(
       "use only the form <nicknames> says you write for them; most replies name nobody",
     ) &&
-      loud.includes("for tone only: write the way they write") &&
       assistant.includes("use their nickname from <nicknames>") &&
       !assistant.includes("most replies name nobody"),
   );
   check(
     "persona",
     "persona mode tells the bot to name people its own way, not a friend's",
-    loud.includes("Never echo what others in the chat call someone") &&
-      !getSystemPrompt("Bot", "plain", base).includes("Never echo what others"),
+    faithful.includes("Never echo what others in the chat call someone") &&
+      !assistant.includes("Never echo what others"),
   );
   check(
     "persona",
     "persona mode tells the bot never to caption a picture back; assistant mode has no such rule",
-    loud.includes("never say back what it shows or caption it") &&
+    faithful.includes("never say back what it shows or caption it") &&
       !assistant.includes("caption it"),
   );
   setExampleBank({ ...fixtureBank(), name: "clone_99" });
@@ -3990,8 +3606,8 @@ function checkPersonaPrompt(): void {
     const measured = getSystemPrompt("Bot", "persona", base);
     check(
       "persona",
-      "a loaded bank swaps the length line for measured rates, after the months-of-chat line",
-      measured.includes("measured over 4 of Clone's real replies") &&
+      "a loaded bank swaps the length line for measured lengths, after the months-of-chat line",
+      measured.includes("half of Clone's replies are under") &&
         measured.includes("The persona sums up months of Clone's chat") &&
         faithful.includes("Length: match how long"),
     );
@@ -4047,18 +3663,13 @@ function checkPersonaPrompt(): void {
   check(
     "persona",
     "null optional fields count as absent",
-    validatePersona({ baseDescription: "", caricature: null, examplesFile: null }, "p.json", true)
-      .caricature === undefined,
+    validatePersona({ baseDescription: "", examplesFile: null }, "p.json", true).examplesFile ===
+      undefined,
   );
   check(
     "persona",
-    "plain mode mentions neither examples nor caricature",
-    !getSystemPrompt("Bot", "plain", { ...base, caricature: "x" }).match(/<examples>|<caricature>/),
-  );
-  check(
-    "persona",
-    "a non-string caricature throws",
-    throws(() => validatePersona({ baseDescription: "", caricature: 5 }, "p.json", true)),
+    "plain mode mentions no examples",
+    !getSystemPrompt("Bot", "plain", base).includes("<examples>"),
   );
   check(
     "persona",
@@ -4075,7 +3686,6 @@ function checkPersonaPrompt(): void {
         baseDescription: "",
         examplesFile: "bank.json",
         styleRules: { lowercase: true },
-        caricature: "x",
       },
       "p.json",
       true,
@@ -4084,33 +3694,11 @@ function checkPersonaPrompt(): void {
 }
 
 /**
- * Verify the persona blocks don't repeat or leak into each other: style samples by scope and
- * ID, examples against lines already shown, memory against channel history, retrieval at a
- * thread's start, the prompt rules per mode, and a copied speaker label on the reply.
+ * Verify the persona blocks don't repeat or leak into each other: examples against lines already
+ * shown, memory against channel history, retrieval at a thread's start, the prompt rules per mode,
+ * and a copied speaker label on the reply.
  */
 function checkPersonaContext(): void {
-  const entries: GeneralMemoryEntry[] = [
-    { timestamp: 1, content: "legacy line" },
-    { timestamp: 2, content: "dm secret", scope: "dm", messageId: "1" },
-    { timestamp: 3, content: "guild line", scope: "g1", messageId: "2" },
-    { timestamp: 4, content: "the message being answered", scope: "g1", messageId: "3" },
-  ];
-  const samples = pickStyleSamples(entries, "g1", new Set(["3"]));
-  check(
-    "persona",
-    "a style sample from a DM never shows in a server, nor does the message being answered",
-    samples.join("|") === "legacy line|guild line",
-  );
-  const padded = [
-    { timestamp: 0, content: "kept", scope: "g1" },
-    ...Array.from({ length: 6 }, (_, i) => ({ timestamp: i + 1, content: " ", scope: "g1" })),
-  ];
-  check(
-    "persona",
-    "empty clone messages don't use up style sample slots",
-    pickStyleSamples(padded, "g1").join("|") === "kept",
-  );
-
   const block = formatExampleBlock(
     [
       { context: [], reply: "yeah\nNah  THEN" },
@@ -4167,10 +3755,10 @@ function checkPersonaContext(): void {
   );
   check(
     "persona",
-    "plain mode names neither <style_samples> nor <examples> among its records",
-    !plain.includes("<style_samples>") &&
-      persona.includes("<style_samples> are Clone's latest messages, for tone") &&
-      persona.includes("<memory> holds your earlier conversations"),
+    "persona mode names no <memory> among its records; plain mode does, and no <examples>",
+    !persona.includes("<memory>") &&
+      plain.includes("<memory> holds your earlier conversations") &&
+      !plain.includes("<examples>"),
   );
 
   check(
@@ -4182,29 +3770,13 @@ function checkPersonaContext(): void {
   const saved = process.env.BOT_MODE;
   try {
     process.env.BOT_MODE = "persona";
-    const persona = finishPersonaReply("Clone: ok").text;
+    const persona = finishPersonaReply("Clone: ok");
     process.env.BOT_MODE = "plain";
     check(
       "persona",
       "a persona reply loses a leaked label; a plain reply is sent as written",
-      persona === "ok" && finishPersonaReply("Clone: ok").text === "Clone: ok",
+      persona === "ok" && finishPersonaReply("Clone: ok") === "Clone: ok",
     );
-    // No bank reply has a line break, so the running multi-line share is never under theirs
-    process.env.BOT_MODE = "persona";
-    setExampleBank(fixtureBank());
-    check(
-      "persona",
-      "a burst the model wrote is joined when the person sends fewer multi-line replies",
-      finishPersonaReply("lol\nthat's wild").text === "lol that's wild",
-    );
-    setExampleBank(fixtureBank(["ok bro", "nah bro", "zero", "one"]));
-    check(
-      "name",
-      "a display name the clone ends replies to other people with is their word, not a name to strip",
-      answeredNameForms("u1", "dave", ["bro", "Davey", null]).join("|") === "dave|Davey" &&
-        answeredNameForms("u2", "alice", ["bro"]).join("|") === "alice|bro",
-    );
-    setExampleBank(null);
   } finally {
     if (saved === undefined) delete process.env.BOT_MODE;
     else process.env.BOT_MODE = saved;
@@ -4791,8 +4363,6 @@ async function checkJsonRequests(): Promise<void> {
   const shapes: Record<string, JSONSchema7> = {
     gate: votesSchema("gate"),
     reaction: votesSchema("reaction"),
-    rePing: votesSchema("rePing"),
-    move: votesSchema("move"),
     draft: DRAFT_SCHEMA,
     gifCaption: closedObject({ labels: listOf(GIF_CAPTION_SCHEMA) }),
     gifUsedFor: GIF_USED_FOR_SCHEMA,
@@ -5511,151 +5081,21 @@ async function checkInsultLabels(): Promise<void> {
         Object.keys(oldPrompt.cache.gate).length === 0 &&
         throws(() => readLabelCache(file, "m")),
     );
-    // A cache from before the reaction and move passes had versions of their own
-    const older: Record<string, unknown> = {
-      ...stored,
-      rePing: { p: "annoyed" },
-      move: { m: "joke" },
-    };
+    // A cache written before the reaction pass had a version of its own
+    const older: Record<string, unknown> = { ...stored };
     delete older.reactionPromptVersion;
     writeFileSync(file, JSON.stringify(older));
     const noReactionVersion = readLabelCache(file, "m");
-    writeFileSync(file, JSON.stringify({ ...stored, move: { m: "joke" }, movePromptVersion: 0 }));
-    const oldMove = readLabelCache(file, "m");
     check(
       "labels",
-      "a reaction prompt version that differs or is missing empties only the reactions, and an old move version only the moves",
+      "a reaction prompt version that differs or is missing empties only the reactions",
       noReactionVersion.cache.gate.k === true &&
-        noReactionVersion.cache.rePing.p === "annoyed" &&
-        noReactionVersion.cache.move.m === "joke" &&
         Object.keys(noReactionVersion.cache.reaction).length === 0 &&
-        noReactionVersion.note.includes("reaction labels from an older prompt dropped") &&
-        oldMove.cache.gate.k === true &&
-        oldMove.cache.reaction.r === "hurt" &&
-        Object.keys(oldMove.cache.move).length === 0 &&
-        oldMove.cache.movePromptVersion === MOVE_PROMPT_VERSION,
+        noReactionVersion.note.includes("reaction labels from an older prompt dropped"),
     );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
-}
-
-/**
- * Verify the move pass: ordinary replies are lines aimed at the person that they answered, a
- * Discord reply to something else and a gated insult are left out, labels are cached under their
- * own version, the agreement check never touches the real cache, and the shares and samples come
- * out of the labels.
- */
-async function checkReplyMoves(): Promise<void> {
-  const msg = followUpExport();
-  const hi = msg("1", 0, "hi");
-  const tom = msg("2", 10, "you coming tonight");
-  const exp: DceExport = {
-    messages: [
-      hi,
-      tom,
-      msg("1", 20, "yeah after work"),
-      msg("2", 100, "ur a clown"),
-      msg("1", 110, "no u"),
-      msg("3", 200, "anyone seen the game", { reference: { messageId: tom.id } }),
-      msg("1", 210, "nope"),
-      msg("2", 300, "what you eating"),
-      msg("1", 310, "pizza", { reference: { messageId: hi.id } }),
-    ],
-  };
-  const all = moveItems(exp, "1");
-  const isInsult = (lines: string): boolean => lines.includes("clown");
-  const picked = pickMoveItems([exp], "1", isInsult, 0, 10, "s");
-  check(
-    "moves",
-    "ordinary replies are aimed lines they answered; a reply to another message and a gated insult are left out",
-    all.map((it) => it.answer).join("|") === "yeah after work|no u" &&
-      all[0]!.said.text === "you coming tonight" &&
-      all[0]!.context.map((l) => l.text).join("|") === "hi" &&
-      picked.map((it) => it.answer).join("|") === "yeah after work" &&
-      pickMoveItems([exp], "1", () => false, Date.parse("2026-02-01T00:01:00Z"), 10, "s")
-        .map((it) => it.answer)
-        .join("|") === "no u",
-  );
-
-  const items: MoveItem[] = ["lol", "lmao same", "anyway my car broke", "lol"].map((answer) => ({
-    at: 0,
-    context: [],
-    said: { name: "tom_w", text: `said ${answer.length}` },
-    answer,
-    gate: "",
-  }));
-  let calls = 0;
-  const fake: AiClient = {
-    complete: (req) => {
-      calls++;
-      const user = plainText(req.messages[1]?.content);
-      const answers = user.split(/\n\n(?=id \d+\n)/).map((item) => ({
-        id: /^id (\d+)/.exec(item)?.[1] ?? "",
-        label: item.includes("car broke")
-          ? calls > 3
-            ? "joke"
-            : "dodge"
-          : item.includes("same")
-            ? "warm"
-            : "straight",
-      }));
-      return Promise.resolve({
-        text: JSON.stringify({ items: answers }),
-        finish: "stop",
-        usage: {},
-      });
-    },
-    embed: () => Promise.resolve([]),
-  };
-  const cache: InsultLabelCache = {
-    ...emptyLabelCache("m"),
-    gate: { k: true },
-    reaction: { r: "hurt" },
-    move: { stale: "joke" },
-    movePromptVersion: MOVE_PROMPT_VERSION - 1,
-  };
-  const options = { name: "emma", model: "m", seed: "s", cache, batch: 10 };
-  const first = await labelMoves(items, fake, options);
-  const firstCalls = calls;
-  const again = await labelMoves(items, fake, options);
-  check(
-    "moves",
-    "an old move version empties only the moves, and a cached rerun makes no calls",
-    first.labels.join(",") === "straight,warm,dodge,straight" &&
-      cache.gate.k === true &&
-      cache.reaction.r === "hurt" &&
-      !("stale" in cache.move) &&
-      cache.movePromptVersion === MOVE_PROMPT_VERSION &&
-      firstCalls === 3 &&
-      calls === 3 &&
-      again.counts.cached === 3,
-  );
-  calls = 0;
-  const realCache = emptyLabelCache("m");
-  const agreement = await moveAgreement(items, fake, { ...options, cache: realCache });
-  check(
-    "moves",
-    "the agreement check labels twice into throwaway caches and names the pair it swapped",
-    agreement.n === 4 &&
-      agreement.disagree === 0.25 &&
-      agreement.pairs.length === 1 &&
-      agreement.pairs[0]!.a === "joke" &&
-      agreement.pairs[0]!.b === "dodge" &&
-      agreement.calls === 6 &&
-      Object.keys(realCache.move).length === 0,
-  );
-  const measured = measureMoves(items, first.labels, "seed");
-  check(
-    "moves",
-    "shares count every labelled reply, repeats included, and samples dedupe them",
-    measured?.n === 4 &&
-      measured.shares.straight === 0.5 &&
-      measured.shares.dodge === 0.25 &&
-      measured.samples?.straight?.n === 2 &&
-      measured.samples.straight.lines.join("|") === "lol" &&
-      measureMoves(items, [null, null, null, null], "seed") === undefined,
-  );
 }
 
 /**
@@ -5738,108 +5178,6 @@ function checkFollowUps(): void {
 }
 
 /**
- * Verify the re-ping cases and their labelling: a left reply chased by the same speaker within
- * half an hour and then answered is one case, a later chase is not, and the third labelling
- * pass votes, caches beside the insult labels, and leaves an older cache's labels valid.
- */
-async function checkRePings(): Promise<void> {
-  const msg = followUpExport();
-  const p = msg("1", 0, "anyone up");
-  const q = msg("2", 20, "me", { reference: { messageId: p.id } });
-  const r = msg("3", 400, "random chat");
-  const at = { mentions: [{ id: "1", name: "emma" }] };
-  const sPing = msg("2", 900, "@emma hello?", at);
-  const t = msg("1", 950, "chill i was eating");
-  const u = msg("1", 5000, "gg");
-  const v = msg("2", 5010, "gg", { reference: { messageId: u.id } });
-  const w = msg("2", 6910, "@emma", at);
-  const x = msg("1", 6930, "hi");
-  const found = rePingCases({ messages: [p, q, r, sPing, t, u, v, w, x] }, "1");
-  // Answered with a picture first, then words a minute and a half on, past the burst gap
-  const pic = msg("1", 0, "anyone on");
-  const left = msg("2", 15, "yep", { reference: { messageId: pic.id } });
-  const chase = msg("2", 600, "@emma ??", at);
-  const picture = msg("1", 610, "", {
-    attachments: [{ url: "https://cdn.discordapp.com/x.png", fileName: "x.png" }],
-  });
-  const words = msg("1", 700, "sorry was out");
-  const afterPicture = rePingCases({ messages: [pic, left, chase, picture, words] }, "1");
-  check(
-    "re-ping",
-    "a left reply chased within 30 minutes and then answered is a case; a chase after that is not",
-    found.length === 1 &&
-      found[0]!.before.map((l) => `${l.name}: ${l.text}`).join("|") ===
-        "emma: anyone up|tom_w: me" &&
-      found[0]!.ping.text === "@emma hello?" &&
-      found[0]!.answer === "chill i was eating" &&
-      found[0]!.gapMs === 880_000 &&
-      rePingText(found[0]!, "emma").includes("(emma said nothing to this for 15 minutes)"),
-  );
-  check(
-    "re-ping",
-    "an answer that opens with a picture alone is read from their first message with text",
-    afterPicture.length === 1 && afterPicture[0]!.answer === "sorry was out",
-  );
-
-  let calls = 0;
-  const fake: AiClient = {
-    complete: (req) => {
-      calls++;
-      const user = plainText(req.messages[1]?.content);
-      const ids = [...user.matchAll(/^id (\d+)/gm)].map((m) => m[1]);
-      const items = ids.map((id) => ({ id, label: "annoyed" }));
-      return Promise.resolve({ text: JSON.stringify({ items }), finish: "stop", usage: {} });
-    },
-    embed: () => Promise.resolve([]),
-  };
-  const cache = emptyLabelCache("test-model");
-  cache.gate.old = true;
-  const options = { name: "emma", model: "test-model", seed: "s", cache };
-  const cases = [found[0]!, { ...found[0]!, answer: "sorry was out" }];
-  const first = await labelRePings(cases, fake, options);
-  const firstCalls = calls;
-  const again = await labelRePings(cases, fake, options);
-  check(
-    "re-ping",
-    "the re-ping pass votes three times, caches beside the insult labels, and a rerun makes no calls",
-    firstCalls === 3 &&
-      calls === 3 &&
-      first.labels.join(",") === "annoyed,annoyed" &&
-      again.labels.join(",") === "annoyed,annoyed" &&
-      Object.keys(cache.rePing).length === 2 &&
-      cache.gate.old === true,
-  );
-  const dir = mkdtempSync(path.join(tmpdir(), "smoke-reping-cache-"));
-  try {
-    const file = path.join(dir, "insult-labels.json");
-    const older: Record<string, unknown> = { ...emptyLabelCache("m"), gate: { k: true } };
-    older.reaction = { r: "hurt" };
-    delete older.rePing;
-    writeFileSync(file, JSON.stringify(older));
-    const read = readLabelCache(file, "m");
-    check(
-      "re-ping",
-      "a cache file written before the re-ping pass still loads its gate and reaction labels",
-      read.cache.gate.k === true &&
-        read.cache.reaction.r === "hurt" &&
-        Object.keys(read.cache.rePing).length === 0,
-    );
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-  const four: RePingReaction[] = ["carryOn", "annoyed", "carryOn", "explain"];
-  const five = measureRePing([...four, "carryOn", null]);
-  check(
-    "re-ping",
-    "re-ping shares are stored only from 5 labelled cases",
-    measureRePing(four) === undefined &&
-      five?.n === 5 &&
-      Math.abs(five.shares.carryOn - 0.6) < 1e-9 &&
-      five.shares.explain === 0.2,
-  );
-}
-
-/**
  * Verify the new typing shares and spreads, the share of answers sent as a Discord reply, and
  * the length spread of answers to a picture, which needs 20 of them.
  */
@@ -5889,81 +5227,15 @@ function checkAnswerHabits(): void {
       share?.n === 3 &&
       Math.abs(share.share - 1 / 3) < 1e-9,
   );
-  const pictured = (count: number): TimedExchange[] =>
-    Array.from({ length: count }, (_, i) => ({
-      context: [],
-      reply: "x".repeat(i + 1),
-      at: i,
-      answersPicture: true,
-    }));
-  const twenty = measurePictureReplies(pictured(20));
-  check(
-    "answers",
-    "picture replies are stored from 20 answers, as length deciles",
-    measurePictureReplies(pictured(19)) === undefined &&
-      twenty?.n === 20 &&
-      twenty.deciles.join(",") === "3,5,7,9,11,13,15,17,19",
-  );
 }
 
 /**
- * Verify the real insult answers kept: deduplicated, cut, at most 30, the same set on a rerun,
- * and length deciles only from 10 answers.
- */
-function checkInsultSamples(): void {
-  const incidents: InsultIncident[] = [];
-  const labels: Array<InsultReaction | null> = [];
-  for (let i = 0; i < 40; i++) {
-    incidents.push(incident("loser", `no u ${i}`));
-    labels.push("hitBack");
-  }
-  incidents.push(incident("loser", "NO U 0"), incident("clown", "y".repeat(400)));
-  labels.push("hitBack", "hitBack");
-  for (const answer of ["ok", "sure", "whatever"]) {
-    incidents.push(incident("idiot", answer));
-    labels.push("brushOff");
-  }
-  incidents.push(incident("idiot", "hm"), incident("idiot", undefined));
-  labels.push(null, "ignore");
-  const first = insultSamples(incidents, labels, "seed");
-  const again = insultSamples(incidents, labels, "seed");
-  const hit = first?.hitBack;
-  check(
-    "insult samples",
-    "up to 30 distinct real answers per reaction, each cut to 300, the same set on a rerun",
-    hit?.n === 42 &&
-      hit.lines.length === 30 &&
-      new Set(hit.lines.map((l) => l.toLowerCase())).size === 30 &&
-      hit.lines.every((l) => l.length <= 300) &&
-      JSON.stringify(first) === JSON.stringify(again) &&
-      first?.brushOff?.lines.length === 3 &&
-      insultSamples(
-        incidents,
-        labels.map(() => null),
-        "seed",
-      ) === undefined,
-  );
-  check(
-    "insult samples",
-    "length deciles are kept from 10 answers, and the samples survive rounding",
-    hit?.deciles?.length === 9 &&
-      first?.brushOff?.deciles === undefined &&
-      roundReactions({
-        n: 1,
-        shares: { hitBack: 1, brushOff: 0, laughOff: 0, argue: 0, hurt: 0, concede: 0, ignore: 0 },
-        samples: first,
-      }).samples === first,
-  );
-}
-
-/**
- * Verify the new persona fields load when valid, are dropped alone when malformed, are absent
+ * Verify the measured persona fields load when valid, are dropped alone when malformed, are absent
  * when left out, and that a hand-set styleRules and an older typingStats still load.
  */
 function checkMeasuredPersonaFields(): void {
   const base = { cloneUserId: "1", baseDescription: "x" };
   const outcomes = { answered: 0.6, reacted: 0.1, left: 0.3 };
-  const cuts = [1, 2, 3, 4, 5, 6, 7, 8, 9];
   const full = validatePersona(
     {
       ...base,
@@ -5972,76 +5244,21 @@ function checkMeasuredPersonaFields(): void {
         shares: outcomes,
         byDepth: { "1": { n: 6, shares: outcomes }, "2": { n: 4, shares: { answered: 1 } } },
       },
-      rePing: { n: 5, shares: { carryOn: 0.6, annoyed: 0.2, explain: 0.2 } },
       replyShare: { n: 40, share: 0.25 },
-      pictureReplies: { n: 20, deciles: cuts },
-      moves: {
-        n: 50,
-        shares: { straight: 0.6, joke: 0.1, tease: 0.1, opinion: 0.1, warm: 0, dodge: 0.1 },
-        samples: { dodge: { n: 5, lines: ["anyway"] }, joke: { n: 0, lines: ["x"] } },
-      },
-      insultReactions: {
-        n: 4,
-        shares: {
-          hitBack: 0.5,
-          brushOff: 0.5,
-          laughOff: 0,
-          argue: 0,
-          hurt: 0,
-          concede: 0,
-          ignore: 0,
-        },
-        samples: {
-          hitBack: { n: 12, lines: ["no u", 5, ""], deciles: cuts },
-          brushOff: { n: 2, lines: ["ok"], deciles: [3, 2] },
-        },
-      },
     },
     "p.json",
     true,
   );
   check(
     "persona fields",
-    "follow-ups, re-ping, reply share, picture replies and insult samples load; a bad bucket or line is dropped alone",
+    "follow-ups and reply share load; a bad bucket is dropped alone",
     full.followUps?.n === 10 &&
       full.followUps.byDepth["1"]?.n === 6 &&
       !full.followUps.byDepth["2"] &&
-      full.rePing?.shares.carryOn === 0.6 &&
-      full.replyShare?.share === 0.25 &&
-      full.pictureReplies?.deciles.length === 9 &&
-      full.insultReactions?.samples?.hitBack?.lines.join("|") === "no u" &&
-      full.insultReactions.samples.hitBack.deciles?.length === 9 &&
-      full.insultReactions.samples.brushOff?.deciles === undefined,
-  );
-  check(
-    "persona fields",
-    "moves load with their samples, a bad sample is dropped alone, and missing or malformed moves leave none",
-    full.moves?.n === 50 &&
-      full.moves.samples?.dodge?.lines.join("|") === "anyway" &&
-      !full.moves.samples.joke &&
-      !validatePersona({ ...base, moves: { n: 5, shares: { straight: 1 } } }, "p.json", true)
-        .moves &&
-      !validatePersona(
-        {
-          ...base,
-          moves: {
-            n: 5,
-            shares: { straight: 0, joke: 0, tease: 0, opinion: 0, warm: 0, dodge: 0 },
-          },
-        },
-        "p.json",
-        true,
-      ).moves &&
-      !validatePersona(base, "p.json", true).moves,
+      full.replyShare?.share === 0.25,
   );
   const bad = validatePersona(
-    {
-      ...base,
-      followUps: { n: 0 },
-      rePing: { n: 5, shares: { carryOn: 1 } },
-      replyShare: { n: 4, share: 2 },
-      pictureReplies: { n: 20, deciles: [9, 1] },
-    },
+    { ...base, followUps: { n: 0 }, replyShare: { n: 4, share: 2 } },
     "p.json",
     true,
   );
@@ -6050,13 +5267,9 @@ function checkMeasuredPersonaFields(): void {
     "persona fields",
     "malformed measured fields are dropped without failing the persona, and a persona without them has none",
     !bad.followUps &&
-      !bad.rePing &&
       !bad.replyShare &&
-      !bad.pictureReplies &&
       !none.followUps &&
-      !none.rePing &&
       !none.replyShare &&
-      !none.pictureReplies &&
       none.styleRules === undefined,
   );
   const older: Record<string, unknown> = { ...typingStats([{ context: [], reply: "hop on" }]) };
@@ -6089,9 +5302,8 @@ function checkMeasuredPersonaFields(): void {
 }
 
 /**
- * Verify the measured insult numbers: slur-back counts only hit-back answers and is kept from
- * one case up, the kys prior is the person's other insults, and a stored slur-back share
- * rounds back to its count.
+ * Verify the measured insult numbers the draft is checked against: slur-back counts only
+ * hit-back answers and is kept from one case up, and the kys prior is the person's other insults.
  */
 function checkInsultMeasures(): void {
   const slurIncidents = [
@@ -6138,23 +5350,11 @@ function checkInsultMeasures(): void {
   )?.reactions;
   check(
     "insults",
-    "shares count only the insults they answered, since the bot rolls one only when it replies; each reaction has its swearing share, links aside",
+    "shares count only the insults they answered",
     answeredOnly?.n === 4 &&
       answeredOnly.shares.hitBack === 0.5 &&
       answeredOnly.shares.ignore === 0.25 &&
-      JSON.stringify(answeredOnly.swear) ===
-        JSON.stringify({ hitBack: 0.5, laughOff: 0, ignore: 0 }) &&
       measureReactions([incident("loser", undefined)], ["ignore"]) === undefined,
-  );
-  const rounded = roundReactions({
-    n: 2000,
-    shares: { hitBack: 1, brushOff: 0, laughOff: 0, argue: 0, hurt: 0, concede: 0, ignore: 0 },
-    slurBack: { n: 2000, share: 1 / 2000 },
-  });
-  check(
-    "insults",
-    "a stored slur-back share times its count rounds back to the count",
-    Math.round(rounded.slurBack!.share * rounded.slurBack!.n) === 1,
   );
 }
 
@@ -6288,958 +5488,6 @@ async function checkImageFetch(): Promise<void> {
   );
 }
 
-/** A plan with every habit ruled out and no length, lines or insult, for the roll checks. */
-const BARE_PLAN: ReplyPlan = {
-  question: false,
-  emoji: false,
-  laugh: false,
-  gif: false,
-  sticker: false,
-  caps: false,
-  reaction: "free",
-};
-
-/**
- * Verify the windows of sent replies: a fresh one sits at the share, so a restart allows no
- * burst, the first allowance comes after a random wait within one cycle, and a reply that is
- * finished but never committed counts nothing.
- */
-function checkReplyWindows(): void {
-  const fresh = new ShareWindow();
-  check(
-    "roll",
-    "a fresh window is primed at the measured share, kept ones spread, and is not under it",
-    !fresh.under(0.3) && fresh.kept() === 15 && !new ShareWindow().under(0.29),
-  );
-  // A habit taken whenever it is allowed, over 5,000 sent replies
-  const settled = (window: ShareWindow, share: number): number => {
-    let taken = 0;
-    for (let i = 0; i < 5000; i++) {
-      const had = window.under(share);
-      if (had) taken++;
-      window.push(had, share);
-    }
-    return taken / 5000;
-  };
-  const small = settled(new ShareWindow(undefined, seededRandom("small-share")), 0.023);
-  const fixed = new ShareWindow(50, seededRandom("fixed-size"));
-  check(
-    "roll",
-    "a small share settles at the share, not a whole reply above it, and a given size is honoured",
-    Math.abs(small - 0.023) < 0.002 &&
-      !new ShareWindow().under(0.023) &&
-      // 2.3% of 50 replies is 1.15, held at one: 2%
-      Math.abs(settled(fixed, 0.023) - 0.02) < 0.002 &&
-      Math.abs(settled(new ShareWindow(undefined, seededRandom("mid-share")), 0.29) - 0.29) < 0.02,
-  );
-  // A persona edit or a caught-up bank changes a share under a window already in use
-  const dropped = new ShareWindow(undefined, seededRandom("share-drops"));
-  dropped.under(0.5);
-  const fromZero = new ShareWindow(undefined, seededRandom("share-from-zero"));
-  fromZero.under(0);
-  const drifting = new ShareWindow(undefined, seededRandom("share-drifts"));
-  let drifted = 0;
-  for (let i = 0; i < 5000; i++) {
-    const share = i % 2 ? 0.053 : 0.0532;
-    const had = drifting.under(share);
-    if (had) drifted++;
-    drifting.push(had, share);
-  }
-  check(
-    "roll",
-    "a share changed under a used window still settles at the new share, and one that drifts is held",
-    Math.abs(settled(dropped, 0.009) - 0.009) < 0.003 &&
-      Math.abs(settled(fromZero, 0.005) - 0.005) < 0.002 &&
-      Math.abs(drifted / 5000 - 0.053) < 0.003,
-  );
-  check(
-    "roll",
-    "a habit in every reply is never held back",
-    settled(new ShareWindow(), 1) === 1 && settled(new ShareWindow(50), 0.995) === 1,
-  );
-  // Sent replies without the habit until it is first allowed, over many seeded fresh starts
-  const primeRng = seededRandom("window-offsets");
-  const firstAllowed = Array.from({ length: 200 }, () => {
-    const window = new ShareWindow(undefined, primeRng);
-    let reply = 0;
-    while (!window.under(0.1)) {
-      window.push(false, 0.1);
-      reply++;
-    }
-    return reply;
-  });
-  const waits = new Set(firstAllowed);
-  check(
-    "roll",
-    "over 200 fresh windows a 10% habit is first allowed after one to ten replies, spread across the cycle",
-    firstAllowed.every((n) => n >= 1 && n <= 10) &&
-      waits.size >= 8 &&
-      [...waits].every((n) => firstAllowed.filter((m) => m === n).length <= 50),
-  );
-  const saved = process.env.BOT_MODE;
-  process.env.BOT_MODE = "persona";
-  // One reply in four is a two-line burst, so the line window is primed at 25%; every band is
-  // long enough to hold two lines
-  setExampleBank(
-    fixtureBank([
-      "first line here\nsecond line here",
-      "a reply long enough to hold",
-      "another reply of some length",
-      "and one more reply like that",
-    ]),
-  );
-  resetPersonaWindows(seededRandom("windows-prime"));
-  const dir = mkdtempSync(path.join(tmpdir(), "persona-windows-"));
-  const file = path.join(dir, "persona.json");
-  const write = (body: string): void => {
-    writeFileSync(file, body);
-    const stamp = Date.now() / 1000 + 120;
-    utimesSync(file, stamp, stamp);
-  };
-  try {
-    const rng = seededRandom("windows");
-    const first = rollPersonaReply({}, rng);
-    // Finished but never sent: nothing reaches the windows
-    for (let i = 0; i < 10; i++) finishPersonaReply("ok", { plan: first! });
-    const unsent = rollPersonaReply({}, rng);
-    // The line window is the first primed from the seed, so a window primed from the same seed
-    // shows how many sent one-liners drop its first burst: one to four at 25%. Each reply below
-    // is committed twice, which must count once
-    const mirror = new ShareWindow(undefined, seededRandom("windows-prime"));
-    let expected = 0;
-    while (!mirror.under(0.25)) {
-      mirror.push(false, 0.25);
-      expected++;
-    }
-    const lines: number[] = [];
-    for (let i = 0; i < 4 && !lines.some((n) => n > 1); i++) {
-      const one = finishPersonaReply("ok", { plan: first! });
-      one.commit();
-      one.commit();
-      lines.push(rollPersonaReply({}, rng)?.lines ?? 0);
-    }
-    check(
-      "roll",
-      "a fresh start allows no burst, an uncommitted reply counts nothing, and sent one-liners bring one within a cycle",
-      first?.lines === 1 &&
-        unsent?.lines === 1 &&
-        lines.length === expected &&
-        (lines.at(-1) ?? 0) >= 2 &&
-        lines.slice(0, -1).every((n) => n === 1),
-    );
-    // A reload with the window under its share: the windows carry on, so the burst still comes
-    write(JSON.stringify({ cloneUserId: "", name: "Clone", baseDescription: "Reloaded." }));
-    const reloaded = refreshPersona(file);
-    check(
-      "roll",
-      "a persona reload keeps the windows of sent replies, so a due burst still comes",
-      reloaded.status === "reloaded" && (rollPersonaReply({}, rng)?.lines ?? 0) >= 2,
-    );
-  } finally {
-    refreshPersona();
-    rmSync(dir, { recursive: true, force: true });
-    resetPersonaWindows();
-    setExampleBank(null);
-    if (saved === undefined) delete process.env.BOT_MODE;
-    else process.env.BOT_MODE = saved;
-  }
-}
-
-/**
- * Verify the per-reply roll over 1,000 seeded draws: the length bands come out even, bursts and
- * each allowance land at the measured shares once the replies are pushed back to the windows,
- * and the insult reactions land at their tenths.
- */
-function checkReplyRoll(): void {
-  const rng = seededRandom("roll");
-  // Every band can hold a burst of two lines or more, so no burst waits for a longer band
-  const stats = {
-    lengthDeciles: [20, 22, 24, 26, 28, 30, 32, 34, 36],
-    medianLinesPerMulti: 3,
-    p90LinesPerMulti: 5,
-  };
-  const shares = {
-    multiLine: 0.3,
-    question: 0.05,
-    emoji: 0.1,
-    laugh: 0.2,
-    gif: 0.02,
-    sticker: 0.01,
-  };
-  type Held = keyof typeof shares;
-  const held = Object.keys(shares) as Held[];
-  const primeRng = seededRandom("roll-prime");
-  const windows = Object.fromEntries(
-    held.map((h) => [h, new ShareWindow(undefined, primeRng)]),
-  ) as Record<Held, ShareWindow>;
-  const bands = new Array<number>(10).fill(0);
-  const used = Object.fromEntries(held.map((h) => [h, 0])) as Record<Held, number>;
-  const insults = { hitBack: 0, brushOff: 0, laughOff: 0, argue: 0, ignore: 0 };
-  const lineCounts: number[] = [];
-  const insult = {
-    n: 40,
-    shares: {
-      hitBack: 0.4,
-      brushOff: 0.3,
-      laughOff: 0,
-      argue: 0,
-      hurt: 0.05,
-      concede: 0.05,
-      ignore: 0.2,
-    },
-  };
-  for (let i = 0; i < 1000; i++) {
-    const under = Object.fromEntries(held.map((h) => [h, windows[h].under(shares[h])]));
-    const plan = rollReply({ stats, under, insult, style: "turned-up" }, rng);
-    bands[plan.band!]!++;
-    insults[plan.insult!.reaction]++;
-    // Each reply is sent holding what it was allowed, as a model that follows the plan would
-    const holds: Record<Held, boolean> = {
-      multiLine: (plan.lines ?? 1) > 1,
-      question: plan.question,
-      emoji: plan.emoji,
-      laugh: plan.laugh,
-      gif: plan.gif,
-      sticker: plan.sticker,
-    };
-    if (holds.multiLine) lineCounts.push(plan.lines!);
-    for (const h of held) {
-      windows[h].push(holds[h], shares[h]);
-      if (holds[h]) used[h]++;
-    }
-  }
-  check(
-    "roll",
-    "over 1,000 draws each of the ten length bands comes up about a tenth of the time",
-    bands.every((n) => n >= 70 && n <= 130),
-  );
-  check(
-    "roll",
-    "bursts and each allowance land at the measured share, and burst lines stay in the spread",
-    held.every((h) => Math.abs(used[h] / 1000 - shares[h]) <= 0.01) &&
-      lineCounts.every((n) => n >= 2 && n <= 5) &&
-      lineCounts.filter((n) => n <= 3).length / lineCounts.length >= 0.5,
-  );
-  const near = (a: number, b: number): boolean => Math.abs(a - b) < 1e-9;
-  const planned = insultShares(insult.shares, "turned-up");
-  check(
-    "roll",
-    "insult reactions land at the planned shares",
-    near(
-      Object.values(planned).reduce((a, b) => a + b, 0),
-      1,
-    ) &&
-      (["hitBack", "brushOff", "ignore"] as const).every(
-        (k) => planned[k] > 0 && Math.abs(insults[k] - 1000 * planned[k]) <= 45,
-      ),
-  );
-  const laughing = {
-    hitBack: 0.1,
-    brushOff: 0.1,
-    laughOff: 0.6,
-    argue: 0.1,
-    hurt: 0,
-    concede: 0,
-    ignore: 0.1,
-  };
-  const split = insultShares(laughing, "turned-up");
-  const laughRng = seededRandom("laugh off");
-  const laughCounts = { hitBack: 0, brushOff: 0, laughOff: 0, argue: 0, ignore: 0 };
-  for (let i = 0; i < 1000; i++) {
-    laughCounts[
-      rollReply(
-        { stats, under: {}, insult: { n: 10, shares: laughing }, style: "turned-up" },
-        laughRng,
-      ).insult!.reaction
-    ]++;
-  }
-  const laughPlan = rollReply(
-    {
-      stats,
-      under: {},
-      insult: {
-        n: 10,
-        shares: { ...laughing, hitBack: 0, laughOff: 1, brushOff: 0, argue: 0, ignore: 0 },
-        samples: { laughOff: { n: 4, lines: ["lmao fair", "yeah i am", "lol", "true"] } },
-      },
-    },
-    () => 0.5,
-  );
-  check(
-    "roll",
-    "a laugh-off share splits what isn't a hit back by its ratio, with no rounding, and the roll plans it with its real answers",
-    near(split.hitBack, 0.15) &&
-      near(split.laughOff, (0.85 * 0.6) / 0.9) &&
-      near(split.argue, (0.85 * 0.1) / 0.9) &&
-      near(insultShares({ ...laughing, hitBack: 0.14 }, "real").hitBack, 0.14) &&
-      insultShares({ hitBack: 0.3, brushOff: 0, laughOff: 0, argue: 0, ignore: 0 }, "real")
-        .brushOff === 0.7 &&
-      Math.abs(laughCounts.laughOff - 567) <= 50 &&
-      Math.abs(laughCounts.argue - 100) <= 30 &&
-      laughPlan.insult?.reaction === "laughOff" &&
-      laughPlan.insult.samples.length === 3,
-  );
-  const moves = {
-    n: 100,
-    shares: { straight: 0.5, joke: 0, tease: 0.2, opinion: 0, warm: 0, dodge: 0.3 },
-    samples: { dodge: { n: 2, lines: ["anyway my car broke", "wheres my charger"] } },
-  };
-  const moveRng = seededRandom("moves");
-  const moveCounts = { straight: 0, joke: 0, tease: 0, opinion: 0, warm: 0, dodge: 0 };
-  for (let i = 0; i < 2000; i++) {
-    moveCounts[rollReply({ stats, under: {}, moves }, moveRng).move!.move]++;
-  }
-  const movesIn = (style: PersonaStyle): string => {
-    const rng = seededRandom("style");
-    return Array.from(
-      { length: 200 },
-      () => rollReply({ stats, under: {}, moves, style }, rng).move!.move,
-    ).join();
-  };
-  check("roll", "both styles pick the same moves", movesIn("real") === movesIn("turned-up"));
-  const dodging = rollReply({
-    stats,
-    under: {},
-    moves: { ...moves, shares: { ...moves.shares, straight: 0, tease: 0, dodge: 1 } },
-  });
-  check(
-    "roll",
-    "moves come up at their measured shares with no boost, with real replies of the move; a re-ping, an interjection or no moves rolls none",
-    Math.abs(moveCounts.straight / 2000 - 0.5) <= 0.04 &&
-      Math.abs(moveCounts.tease / 2000 - 0.2) <= 0.04 &&
-      Math.abs(moveCounts.dodge / 2000 - 0.3) <= 0.04 &&
-      moveCounts.joke === 0 &&
-      dodging.move?.move === "dodge" &&
-      dodging.move.samples.length === 2 &&
-      !rollReply({ stats, under: {}, moves, rePing: "annoyed" }).move &&
-      !rollReply({ stats, under: {}, moves, interject: true }).move &&
-      !rollReply({ stats, under: {} }).move,
-  );
-  const pointRng = seededRandom("on point");
-  const answered = Array.from(
-    { length: 2000 },
-    () => rollReply({ stats, under: {}, moves, onPoint: true }, pointRng).move!.move,
-  );
-  const onlyDodge = { ...moves, shares: { ...moves.shares, straight: 0, tease: 0, dodge: 1 } };
-  check(
-    "roll",
-    "a message that has to be answered never draws a dodge, and the other moves keep their ratio",
-    !answered.includes("dodge") &&
-      Math.abs(answered.filter((m) => m === "straight").length / 2000 - 5 / 7) <= 0.04 &&
-      rollReply({ stats, under: {}, moves: onlyDodge, onPoint: true }).move?.move === "straight",
-  );
-  check(
-    "roll",
-    "the log line names what was rolled and how many topic notes went with it",
-    planLogLine({ ...dodging, caps: true }, 2) === "🎲 Plan: move dodge | shout; topic notes: 2" &&
-      planLogLine(
-        {
-          ...dodging,
-          move: undefined,
-          insult: { reaction: "hitBack", samples: [], swear: true },
-        },
-        0,
-      ) === "🎲 Plan: insult hitBack, swear; topic notes: 0",
-  );
-  const dealt = (): string[] => {
-    const rng = seededRandom("dealt");
-    return dealtDice(60, rng).map(
-      (die) => rollReply({ stats, under: {}, moves, dice: { move: die } }, Math.random).move!.move,
-    );
-  };
-  const hand = dealt();
-  const times = (move: string): number => hand.filter((m) => m === move).length;
-  const reactions = dealtDice(30, seededRandom("dealt")).map(
-    (die) =>
-      rollReply({ stats, under: {}, insult, dice: { insult: die } }, Math.random).insult!.reaction,
-  );
-  const realShares = insultShares(insult.shares, "real");
-  check(
-    "roll",
-    "dealt dice land moves and insult reactions exactly at their shares, the same every run",
-    hand.join() === dealt().join() &&
-      times("straight") === 30 &&
-      times("tease") === 12 &&
-      times("dodge") === 18 &&
-      Object.entries(realShares).every(
-        ([r, n]) => Math.abs(reactions.filter((x) => x === (r as typeof x)).length - n * 30) <= 1,
-      ),
-  );
-  const swearing = {
-    n: 10,
-    shares: { ...laughing, hitBack: 1, laughOff: 0, brushOff: 0, argue: 0, ignore: 0 },
-    swear: { hitBack: 0.4 },
-    samples: { hitBack: { n: 4, lines: ["no you", "fuck off", "and you", "ok bitch"] } },
-  };
-  const swearMoves = { ...moves, swear: { straight: 0.1, dodge: 0 } };
-  const swore = dealtDice(50, seededRandom("swear")).map(
-    (swear) =>
-      rollReply({ stats, under: {}, insult: swearing, moves: swearMoves, dice: { swear } }).insult!,
-  );
-  const moveSwore = dealtDice(50, seededRandom("swear")).map(
-    (swear) =>
-      rollReply({ stats, under: {}, moves: swearMoves, dice: { swear, move: 0 } }).move!.swear,
-  );
-  const plain = rollReply({ stats, under: {}, insult: { ...swearing, swear: {} }, moves });
-  check(
-    "roll",
-    "swearing is rolled at the share measured for the reaction or the move, shows real answers that swear, and is never asked for without a measure",
-    swore.filter((x) => x.swear).length === 20 &&
-      swore
-        .filter((x) => x.swear)
-        .every((x) => [...x.samples].sort().join() === "fuck off,ok bitch") &&
-      swore.filter((x) => !x.swear).every((x) => x.samples.length === 3) &&
-      moveSwore.filter(Boolean).length === 5 &&
-      !plain.insult!.swear &&
-      !plain.move!.swear,
-  );
-  const answers = {
-    n: 10,
-    shares: { ...laughing, hitBack: 1, laughOff: 0, brushOff: 0, argue: 0, ignore: 0 },
-    samples: {
-      hitBack: { n: 10, lines: ["no you"], deciles: [12, 12, 12, 12, 12, 12, 12, 12, 12] },
-    },
-  };
-  const told = (insulted?: boolean): ReplyPlan =>
-    rollReply({
-      stats: { ...stats, medianLinesPerMulti: 2, p90LinesPerMulti: 3 },
-      under: { multiLine: true },
-      insult: answers,
-      moves,
-      dice: { insult: 0.5 },
-      ...(insulted === undefined ? {} : { insulted }),
-    });
-  const [isOne, isNot, unknown] = [told(true), told(false), told()];
-  check(
-    "roll",
-    "a known insult plans only the insult part at the length of their real answers, a message known not to be one plans only the move, and an unknown one plans both",
-    isOne.insulted === true &&
-      isOne.insult?.reaction === "hitBack" &&
-      isOne.insult.maxChars === undefined &&
-      [12, 36].includes(isOne.maxChars ?? 0) &&
-      isOne.lines === 1 &&
-      !isOne.move &&
-      !isNot.insult &&
-      !isNot.insulted &&
-      !!isNot.move &&
-      !!unknown.insult?.maxChars &&
-      !!unknown.move &&
-      !unknown.insulted,
-  );
-  const top = rollReply({ stats, under: {} }, () => 0.95);
-  const picture = rollReply(
-    { stats, pictureDeciles: [1, 1, 1, 1, 1, 1, 1, 1, 1], under: {} },
-    () => 0.05,
-  );
-  const sampled = rollReply(
-    {
-      stats,
-      under: {},
-      reactionShare: 1,
-      rePing: "annoyed",
-      insult: {
-        ...insult,
-        shares: { ...insult.shares, hitBack: 0, brushOff: 1, ignore: 0 },
-        samples: {
-          brushOff: { n: 9, lines: ["a", "b", "c", "d"], deciles: [5, 5, 5, 5, 5, 5, 5, 5, 5] },
-        },
-      },
-    },
-    seededRandom("samples"),
-  );
-  const joined = rollReply({
-    stats,
-    under: { multiLine: true },
-    interject: true,
-  });
-  check(
-    "roll",
-    "the top band has a floor and a ceiling well under 1800, a picture uses its own cut points, and an interjection is one line with no band",
-    top.band === 9 &&
-      top.minChars === 36 &&
-      top.maxChars === 108 &&
-      picture.maxChars === 1 &&
-      joined.lines === 1 &&
-      joined.band === undefined &&
-      !joined.insult &&
-      joined.reaction === "free" &&
-      sampled.insult?.reaction === "brushOff" &&
-      sampled.insult.samples.length === 3 &&
-      new Set(sampled.insult.samples).size === 3 &&
-      sampled.insult.maxChars === 5 &&
-      sampled.reaction === "none" &&
-      sampled.rePing === "annoyed",
-  );
-  // A last cut point over the top band's 800-character cap
-  const longCuts = { ...stats, lengthDeciles: [20, 22, 24, 26, 28, 30, 32, 34, 900] };
-  const capRng = seededRandom("top band cap");
-  const topBands = Array.from({ length: 300 }, () =>
-    rollReply({ stats: longCuts, under: {} }, capRng),
-  ).filter((p) => p.band === 9);
-  check(
-    "roll",
-    "a top band whose floor is over the 800-character cap never gets a ceiling under its floor",
-    topBands.length > 0 &&
-      topBands.every((p) => p.minChars === 900 && (p.maxChars ?? 0) >= (p.minChars ?? 0)),
-  );
-  const reactRng = seededRandom("interjection reactions");
-  const interjections = Array.from({ length: 1000 }, () =>
-    rollReply({ stats, under: {}, reactionShare: 0.25, interject: true }, reactRng),
-  );
-  const alone = interjections.filter((p) => p.reaction === "only").length;
-  check(
-    "roll",
-    "an interjection is a reaction alone at the reaction share and words otherwise; a reply to someone never reacts",
-    Math.abs(alone / 1000 - 0.25) <= 0.04 &&
-      interjections.every((p) => p.reaction === "only" || p.reaction === "none") &&
-      Array.from({ length: 200 }, () =>
-        rollReply({ stats, under: {}, reactionShare: 1 }, reactRng),
-      ).every((p) => p.reaction === "none"),
-  );
-  const unmeasured = rollReply({ stats: {}, under: {} });
-  check(
-    "roll",
-    "with none of the new measures there is no band, no line count and no insult part, every habit is free, and a reply to someone has no reaction",
-    unmeasured.band === undefined &&
-      unmeasured.maxChars === undefined &&
-      unmeasured.lines === undefined &&
-      !unmeasured.insult &&
-      unmeasured.question &&
-      unmeasured.gif &&
-      unmeasured.reaction === "none",
-  );
-}
-
-/** Verify how a plan reads in the dynamic system message. */
-function checkPlanWording(): void {
-  const short = renderPlan({
-    ...BARE_PLAN,
-    band: 0,
-    maxChars: 12,
-    lines: 1,
-    insult: { reaction: "brushOff", samples: ["nah", 'he said "what"', "ok\nand"] },
-  });
-  check(
-    "roll",
-    "a short band says its ceiling, one line, what is ruled out, and the insult way with real lines",
-    short ===
-      'This reply: one or two words, one line. A request for detail, code or steps overrides the length. No question, no emoji, no laugh, no GIF or sticker. If the message is an insult at you: brush it off flat, no insult back, no apologies, no "fair enough", no "no worries", the way these real ones go: "nah" / "he said \'what\'" / "ok and". Don\'t reuse one word for word.',
-  );
-  const long = renderPlan({
-    ...BARE_PLAN,
-    band: 9,
-    minChars: 60,
-    maxChars: 180,
-    lines: 1,
-    question: true,
-    gif: true,
-  });
-  check(
-    "roll",
-    "the top band can run long, and allowed habits are said to be fine",
-    long.startsWith(
-      "This reply: at least ten words; it can run long this time, up to about 30, one line.",
-    ) &&
-      long.includes("No emoji, no laugh, no sticker.") &&
-      long.includes("A question or a GIF is fine in this one if it fits."),
-  );
-  const burst = renderPlan({
-    ...BARE_PLAN,
-    band: 7,
-    minChars: 30,
-    maxChars: 90,
-    lines: 3,
-    emoji: true,
-    laugh: true,
-    reaction: "none",
-    rePing: "carryOn",
-  });
-  check(
-    "roll",
-    "a burst names its lines and the words on each, a re-ping is said, and a reply to someone names no reaction",
-    burst.startsWith(
-      "This reply: three short lines, each sent as its own message, one thought carried on from line to line hitting enter between its parts and never in the middle of a phrase, some lines just a word, not a list of separate quips, two to five words on each line.",
-    ) &&
-      burst.includes("An emoji or a laugh is fine in this one if it fits.") &&
-      renderPlan({ ...BARE_PLAN, band: 4, maxChars: 25, lines: 2 }).includes(
-        "two short lines, each sent as its own message, one thought carried on from line to line hitting enter between its parts and never in the middle of a phrase, some lines just a word, not a list of separate quips, at most two words on each line.",
-      ) &&
-      renderPlan({ ...BARE_PLAN, band: 9, minChars: 72, maxChars: 216, lines: 3 }).includes(
-        "three short lines, each sent as its own message, one thought carried on from line to line hitting enter between its parts and never in the middle of a phrase, some lines just a word, not a list of separate quips, four words or more on each line.",
-      ) &&
-      !/react/i.test(burst) &&
-      burst.includes("they came back to you: carry on as if nothing happened"),
-  );
-  const hit = renderPlan({
-    ...BARE_PLAN,
-    insult: { reaction: "hitBack", samples: [], minChars: 20, maxChars: 40 },
-  });
-  check(
-    "roll",
-    "an insult with no samples still says the way and its length, and a reaction-only plan says only that",
-    hit.includes(
-      `If the message is an insult at you: hit back with an actual insult aimed at them, blunt and dumb rather than clever: say it straight out and never compare them to an object, so no "built like a X" and no "you're a X with the Y of a Z", between three and six words, no apologies, no "fair enough", no "no worries".`,
-    ) &&
-      !hit.includes("overrides the length") &&
-      renderPlan({ ...BARE_PLAN, reaction: "only" }).startsWith(
-        "This time just a reaction, nothing else",
-      ),
-  );
-  check(
-    "roll",
-    "a shout is said plainly as part of the reply's shape",
-    renderPlan({ ...BARE_PLAN, band: 0, maxChars: 12, lines: 1, caps: true }).startsWith(
-      "This reply: shouted, all in capitals, one or two words, one line.",
-    ),
-  );
-  const ceiling = (maxChars: number, minChars?: number): string =>
-    renderPlan({
-      ...BARE_PLAN,
-      band: minChars === undefined ? 1 : 5,
-      ...(minChars === undefined ? {} : { minChars }),
-      maxChars,
-      lines: 1,
-    });
-  check(
-    "roll",
-    "a ceiling rounds down to whole words, and a band under one word asks for a single word",
-    ceiling(5).startsWith("This reply: a single word, one line.") &&
-      ceiling(11).startsWith("This reply: one word, two at the very most, one line.") &&
-      ceiling(17).startsWith("This reply: one or two words, one line.") &&
-      ceiling(23).startsWith("This reply: at most three words, one line.") &&
-      // 28 rounds to five words and 35 rounds down to five, so the range closes to one count
-      ceiling(35, 28).startsWith("This reply: about five words, one line.") &&
-      ceiling(10, 4).startsWith("This reply: about one word, one line.") &&
-      ceiling(47, 35).startsWith("This reply: between six and seven words, one line.") &&
-      renderPlan({ ...BARE_PLAN, band: 3, maxChars: 22, lines: 2 }).includes(
-        "two short lines, each sent as its own message, one thought carried on from line to line hitting enter between its parts and never in the middle of a phrase, some lines just a word, not a list of separate quips, a word or two on each line.",
-      ),
-  );
-  const known = renderPlan({
-    ...BARE_PLAN,
-    minChars: 20,
-    maxChars: 40,
-    lines: 1,
-    insulted: true,
-    insult: { reaction: "argue", samples: [] },
-  });
-  check(
-    "roll",
-    "a known insult is told one thing to do and one length, with no either/or",
-    known.startsWith("This reply: between three and six words, one line.") &&
-      known.endsWith(
-        'The message is an insult at you: argue the point itself, like a mate would, no insult or name-calling in it, no apologies, no "fair enough", no "no worries".',
-      ) &&
-      !known.includes("If the message"),
-  );
-  const dodge = { move: "dodge" as const, samples: ['he said "no"'] };
-  check(
-    "roll",
-    "a move is said after the insult line, as its own line without one, and a plain answer is told to stay plain",
-    renderPlan({ ...BARE_PLAN, move: dodge }) ===
-      `No question, no emoji, no laugh, no GIF or sticker. This reply: skip their point completely, no answer to it, no reaction to it and no sign you are skipping it; say something of your own about something else, as if carrying on your own thread, the way these real ones go: "he said 'no'". Don't reuse one word for word.` &&
-      renderPlan({
-        ...BARE_PLAN,
-        insult: { reaction: "ignore", samples: [] },
-        move: { move: "tease", samples: [] },
-      }).endsWith(
-        "If the message isn't an insult: take a jab at them, a real dig and not just a comment or a question.",
-      ) &&
-      renderPlan({
-        ...BARE_PLAN,
-        insult: { reaction: "hitBack", samples: ["no you"], swear: true },
-        move: { move: "opinion", samples: [], swear: true },
-      }).endsWith(
-        `If the message is an insult at you: hit back with an actual insult aimed at them, blunt and dumb rather than clever: say it straight out and never compare them to an object, so no "built like a X" and no "you're a X with the Y of a Z", as harsh as their real answers, with a real swear word in it, no apologies, no "fair enough", no "no worries", the way these real ones go: "no you". Don't reuse one word for word. If the message isn't an insult: give your own take on it: a view, a complaint or a disagreement, with a real swear word in it.`,
-      ) &&
-      renderPlan({ ...BARE_PLAN, move: { move: "straight", samples: [] } }) ===
-        `${renderPlan(BARE_PLAN)} This reply: answer it plainly: no joke, no bit, and no polite filler like "fair enough", "all good", "no worries" or "moving on".`,
-  );
-  const slide = {
-    n: 10,
-    shares: { hitBack: 0, brushOff: 0, laughOff: 0, argue: 0, hurt: 0, concede: 0, ignore: 1 },
-  };
-  const bands = (insulted: boolean): number[] => {
-    const rng = seededRandom("let it slide");
-    const stats = { lengthDeciles: [5, 10, 15, 19, 25, 31, 39, 52, 73] };
-    return Array.from(
-      { length: 500 },
-      () => rollReply({ stats, under: {}, insult: slide, insulted }, rng).band ?? -1,
-    );
-  };
-  const slid = bands(true);
-  check(
-    "roll",
-    "letting a known insult slide draws from the longer half and rules out a one-word answer; other replies draw any length",
-    Math.min(...slid) === 5 &&
-      Math.max(...slid) === 9 &&
-      new Set(slid).size === 5 &&
-      new Set(bands(false)).size === 10 &&
-      renderPlan({
-        ...BARE_PLAN,
-        insulted: true,
-        insult: { reaction: "ignore", samples: [] },
-      }).includes('never just "right" or "ok"'),
-  );
-  const deciles = [5, 10, 20, 24, 28, 32, 36, 40, 44];
-  const comebacks = (lines: string[]): Set<string> => {
-    const rng = seededRandom("comeback lines");
-    const stats = {
-      lengthDeciles: deciles,
-      medianLinesPerMulti: 2,
-      p90LinesPerMulti: 4,
-    };
-    const hit = {
-      n: 10,
-      shares: { hitBack: 1, brushOff: 0, laughOff: 0, argue: 0, hurt: 0, concede: 0, ignore: 0 },
-      samples: { hitBack: { n: 10, lines, deciles } },
-    };
-    return new Set(
-      Array.from({ length: 400 }, () => {
-        const plan = rollReply({ stats, under: {}, insult: hit, insulted: true }, rng);
-        return `${(plan.minChars ?? 0) >= 40 ? "long" : "short"} ${plan.lines}`;
-      }),
-    );
-  };
-  const split = comebacks(["no you", "oh look\nhe found the kettle\nwell done you"]);
-  const flat = comebacks(["no you", "oh look he found the kettle well done you"]);
-  check(
-    "roll",
-    "a known insult is answered over as many lines as their real answers of that length",
-    split.has("long 3") &&
-      !split.has("long 1") &&
-      split.has("short 1") &&
-      flat.has("long 1") &&
-      ![...flat].some((k) => !k.endsWith(" 1")),
-  );
-  const dynamic = getDynamicSystemPrompt({ interject: false });
-  check(
-    "roll",
-    "the dynamic message ends with the plan, and is as before without one",
-    getDynamicSystemPrompt({ interject: false, plan: { ...BARE_PLAN, lines: 1 } }).endsWith(
-      "\n\nThis reply: one line. No question, no emoji, no laugh, no GIF or sticker.",
-    ) &&
-      !dynamic.includes("This reply") &&
-      dynamic.startsWith("Current time:"),
-  );
-}
-
-/**
- * Verify a burst or a shout only comes when the drawn band can hold it, and that both still land
- * at the measured share through a real window.
- */
-function checkBandFit(): void {
-  const deciles = [5, 10, 15, 19, 25, 31, 39, 52, 73];
-  const stats = { lengthDeciles: deciles, medianLinesPerMulti: 3, p90LinesPerMulti: 5 };
-  const rng = seededRandom("band fit");
-  const lines = new ShareWindow(undefined, rng);
-  const bursts = Array.from({ length: 2000 }, () => {
-    const plan = rollReply({ stats, under: { multiLine: lines.under(0.29) } }, rng);
-    lines.push((plan.lines ?? 1) > 1, 0.29);
-    return plan;
-  });
-  const multi = bursts.filter((p) => (p.lines ?? 1) > 1);
-  check(
-    "roll",
-    "over 2,000 rolls a burst only comes when its band holds ten characters a line, the band stands as drawn, and bursts land at the share",
-    Math.abs(multi.length / 2000 - 0.29) <= 0.03 &&
-      multi.every((p) => (p.maxChars ?? 0) >= p.lines! * BURST_LINE_CHARS) &&
-      // The band stands as drawn: a burst never raises its ceiling
-      bursts.every((p) => p.maxChars === (p.band === 9 ? 219 : deciles[p.band!])),
-  );
-  const caps = new ShareWindow(undefined, rng);
-  const shouts = Array.from({ length: 2000 }, () => {
-    const plan = rollReply({ stats, under: { caps: caps.under(0.1) } }, rng);
-    caps.push(plan.caps, 0.1);
-    return plan;
-  });
-  const shouted = shouts.filter((p) => p.caps);
-  check(
-    "roll",
-    "over 2,000 rolls a shout lands at the caps share, always one line in a band of 40 characters or less, and never on an interjection",
-    Math.abs(shouted.length / 2000 - 0.1) <= 0.02 &&
-      shouted.every((p) => p.lines === 1 && (p.maxChars ?? Infinity) <= 40) &&
-      !rollReply({ stats, under: { caps: true }, interject: true }, rng).caps &&
-      !rollReply(
-        { stats: { ...stats, lengthDeciles: deciles.map((d) => d + 100) }, under: { caps: true } },
-        rng,
-      ).caps,
-  );
-}
-
-/**
- * Verify what code holds a reply to never reaches into code, leaves ordinary text alone, holds
- * a reaction-only plan without a tag like any reply, and shouts only the words of a shout.
- */
-function checkPlanSafety(): void {
-  const banAll: ReplyPlan = { ...BARE_PLAN, reaction: "none" };
-  const code = "```py\ndef f(x):\n    if x:\n        return 1\n\n\n    return 2\n```";
-  check(
-    "roll",
-    "a fenced block keeps its indents and blank lines byte for byte under a plan that bans everything",
-    enforcePlan(code, banAll) === code &&
-      enforcePlan(`look 😂 [GIF: lol]\n${code}\nok :pog:`, banAll) === `look\n${code}\nok` &&
-      enforcePlan("see https://tenor.com/view/a-b-1 `a  b` 😂", banAll) === "see `a  b`" &&
-      enforcePlan("use `x  y` now 😂", banAll) === "use `x  y` now",
-  );
-  check(
-    "roll",
-    "a shortcode glued to a word and the copyright, trademark and double-mark signs are not emoji",
-    enforcePlan("ratio:lol: ok", banAll) === "ratio:lol: ok" &&
-      enforcePlan("© ® ™ ‼ ⁉ ok 😂", banAll) === "© ® ™ ‼ ⁉ ok" &&
-      enforcePlan(":lol: ok", banAll) === "ok",
-  );
-  check(
-    "roll",
-    "a reaction-only plan whose reply has no tag is held to the same bans as any reply",
-    enforcePlan("sure 😂 [GIF: x] [STICKER: y]", { ...BARE_PLAN, reaction: "only" }) === "sure",
-  );
-  const loud: ReplyPlan = { ...BARE_PLAN, gif: true, emoji: true, sticker: true, caps: true };
-  check(
-    "roll",
-    "a shout is upper-cased outside code, links, tags, emotes and mentions, and no plan lowercases one",
-    enforcePlan(
-      "ok <@123> look `code` https://x.co/a [GIF: cat] :pog: <:kek:123> fine\n```js\nlet x\n```",
-      loud,
-    ) ===
-      "OK <@123> LOOK `code` https://x.co/a [GIF: cat] :pog: <:kek:123> FINE\n```js\nlet x\n```" &&
-      enforcePlan("WHAT", banAll) === "WHAT" &&
-      enforcePlan("what", banAll) === "what",
-  );
-  check(
-    "roll",
-    "a reply equal to a shown line, or holding a long one word for word, is a copy",
-    planCopiedSample(" Shut Up Nerd ", ["shut up nerd"]) === "shut up nerd" &&
-      planCopiedSample("ok you wish you could type like me lol", [
-        "you wish you could type like me lol",
-      ]) === "you wish you could type like me lol" &&
-      planCopiedSample("shut up nerd honestly", ["shut up nerd"]) === null,
-  );
-}
-
-/** Verify what code holds a reply to after generation, and the example fit with fallback. */
-function checkPlanEnforcement(): void {
-  check(
-    "roll",
-    "emoji go when not allowed, but not when nothing else is left or inside a tag or code",
-    enforcePlan("lol 😂 ok :pog2: 👍🏽\n🔥", BARE_PLAN) === "lol ok" &&
-      enforcePlan("😂", BARE_PLAN) === "😂" &&
-      enforcePlan("[REACT: 😂]", { ...BARE_PLAN }) === "[REACT: 😂]" &&
-      enforcePlan("at 12:30:45 `:x:`", BARE_PLAN) === "at 12:30:45 `:x:`" &&
-      enforcePlan("ok 😂", { ...BARE_PLAN, emoji: true }) === "ok 😂",
-  );
-  check(
-    "roll",
-    "a GIF, sticker or reaction tag goes when not allowed, and stays when it is",
-    enforcePlan("ok\n[GIF: dance]\n[STICKER: pog]", BARE_PLAN) === "ok" &&
-      enforcePlan("[REACT: 👍]", { ...BARE_PLAN, reaction: "none" }) === "" &&
-      enforcePlan("ok\n[GIF: dance]", { ...BARE_PLAN, gif: true, reaction: "none" }) ===
-        "ok\n[GIF: dance]",
-  );
-  check(
-    "roll",
-    "a reaction-only plan keeps just the reaction tag, or the reply when there is none",
-    enforcePlan("sure [REACT: 👍] lol", { ...BARE_PLAN, reaction: "only" }) === "[REACT: 👍]" &&
-      enforcePlan("sure", { ...BARE_PLAN, reaction: "only" }) === "sure",
-  );
-  const saved = process.env.BOT_MODE;
-  process.env.BOT_MODE = "persona";
-  setExampleBank(fixtureBank());
-  try {
-    check(
-      "roll",
-      "a one-line plan joins a burst, and a burst plan keeps its lines",
-      finishPersonaReply("ok\nthat's wild", { plan: { ...BARE_PLAN, lines: 1 } }).text ===
-        "ok that's wild" &&
-        finishPersonaReply("ok\nthat's wild\nlol", { plan: { ...BARE_PLAN, lines: 3 } }).text ===
-          "ok\nthat's wild\nlol",
-    );
-    // Every fixture reply is lowercase, so the lowercase draw always fires
-    check(
-      "roll",
-      "a planned shout keeps its capitals through the lowercase draw and line-start matching",
-      finishPersonaReply("NO WAY", { plan: { ...BARE_PLAN, lines: 1, caps: true } }).text ===
-        "NO WAY" &&
-        finishPersonaReply("No way", { plan: { ...BARE_PLAN, lines: 1 } }).text === "no way",
-    );
-  } finally {
-    setExampleBank(null);
-    if (saved === undefined) delete process.env.BOT_MODE;
-    else process.env.BOT_MODE = saved;
-  }
-  const fits = exampleFits({ ...BARE_PLAN, maxChars: 5, lines: 1 });
-  const bank = fixtureBank(["what?", "one", "two", "three"]);
-  const near = Float32Array.from([1, 0, 0, 0]);
-  const preferred = selectExamples(
-    bank,
-    near,
-    { similar: 1, random: 0 },
-    () => 0,
-    (r) => !r.includes("?"),
-  );
-  const fallback = selectExamples(
-    bank,
-    near,
-    { similar: 1, random: 0 },
-    () => 0,
-    () => false,
-  );
-  check(
-    "roll",
-    "examples that fit the plan are preferred among the close matches, with the closest when none fits",
-    fits("ok") &&
-      !fits("ok?") &&
-      !fits("a\nb") &&
-      !fits("toolong") &&
-      preferred[0]?.reply === "one" &&
-      fallback[0]?.reply === "what?",
-  );
-  const noQuestion = (r: string): boolean => !r.includes("?");
-  const picks = (seed: string, test: (r: string) => boolean): string[] =>
-    selectExamples(bank, near, { similar: 1, random: 2 }, seededRandom(seed), test)
-      .map((e) => e.reply)
-      .sort();
-  check(
-    "roll",
-    "the random examples come from replies that fit the plan, and from any when too few fit",
-    ["a", "b", "c", "d", "e"].every((seed) => picks(seed, noQuestion).join() === "one,three,two") &&
-      ["a", "b", "c", "d", "e"].some((seed) => picks(seed, (r) => r === "one").includes("what?")),
-  );
-}
-
-/** Verify the per-reply style draw lands at the measured shares and a hand-set rule wins. */
-function checkStyleDraws(): void {
-  const rng = seededRandom("style");
-  const stats = { lowercase: 0.3, trailingPeriod: 0.2, dashes: 0.1, comma: 0.5, capitalStart: 0.5 };
-  let lower = 0;
-  let periods = 0;
-  let dashes = 0;
-  let capitals = 0;
-  for (let i = 0; i < 1000; i++) {
-    const { rules, capitalShare } = drawStyleRules(stats, {}, rng);
-    if (rules.lowercase) lower++;
-    if (!rules.stripTrailingPeriod) periods++;
-    if (!rules.stripDashes) dashes++;
-    if (!rules.lowercase && rng() < (capitalShare ?? 0)) capitals++;
-  }
-  const near = (n: number, share: number): boolean => Math.abs(n / 1000 - share) <= 0.04;
-  const handSet = drawStyleRules(stats, { lowercase: false, stripDashes: false }, () => 0);
-  check(
-    "roll",
-    "lowercase, full stops, dashes and capital starts each land at the measured share per reply",
-    near(lower, 0.3) && near(periods, 0.2) && near(dashes, 0.1) && near(capitals, 0.5),
-  );
-  check(
-    "roll",
-    "a hand-set style rule wins either way, and the capital share is then theirs as measured",
-    handSet.rules.lowercase === false &&
-      handSet.rules.stripDashes === false &&
-      handSet.rules.stripTrailingPeriod === false &&
-      handSet.capitalShare === 0.5 &&
-      drawStyleRules(stats, { lowercase: true }, () => 0.99).capitalShare === undefined,
-  );
-}
-
 /**
  * Verify the per-model cost the scripts print, and that a wrapped client tallies each chat
  * call's tokens under the model it was sent to while embeddings pass through.
@@ -7289,8 +5537,8 @@ async function checkModelSpend(): Promise<void> {
 
 /**
  * Verify the audit's pure measures: size and register shares (caps, stretch and repeat read the
- * builder's way), short shares off length deciles, the harsher tally undoing the A/B order,
- * repeats left in a thread, and replies copying a real insult sample.
+ * builder's way), short shares off length deciles, the judges' answers, repeats left in a
+ * thread, and replies copying a real one.
  */
 function checkAuditRates(): void {
   const near = (a: number | null, b: number): boolean => a !== null && Math.abs(a - b) < 1e-9;
@@ -7365,40 +5613,14 @@ function checkAuditRates(): void {
   );
   check(
     "audit",
-    "a judge's pick is the first A, B or same, and nothing else reads as one",
-    readSide("A", "harsher") === "A" &&
-      readSide(" b.", "harsher") === "B" &&
-      readSide("Same", "harsher") === "same" &&
-      readSide("**A**", "harsher") === "A" &&
-      readSide("both", "harsher") === null &&
-      readSide("", "harsher") === null,
-  );
-  check(
-    "audit",
-    "a judge's JSON answer is read wherever it sits, and a number out of range is no answer",
-    readSide('{"harsher": "B"}', "harsher") === "B" &&
-      readSide('```json\n{"harsher":"same"}\n```', "harsher") === "same" &&
-      readSide('Reply A is blunt. {"harsher": "b"}', "harsher") === "B" &&
-      readSide('{"harsher": "neither"}', "harsher") === null &&
-      readPerson('{"person": 3}', 4) === 3 &&
+    "a judge's person pick is read wherever it sits, and a number out of range is no answer",
+    readPerson('{"person": 3}', 4) === 3 &&
       readPerson('Here you go:\n```json\n{"person":"2"}\n```', 4) === 2 &&
       readPerson(" 4 ", 4) === 4 &&
       readPerson('{"person": 5}', 4) === null &&
       readPerson('{"person": 0}', 4) === null &&
       readPerson("Person 2 uses 4 emoji", 4) === null &&
       readPerson("", 4) === null,
-  );
-  const tally = tallySides([
-    { answer: "A", botIsA: true },
-    { answer: "A", botIsA: false },
-    { answer: "B", botIsA: false },
-    { answer: "same", botIsA: true },
-    { answer: null, botIsA: true },
-  ]);
-  check(
-    "audit",
-    "the tally undoes the A/B order and leaves failed verdicts out",
-    tally.bot === 2 && tally.real === 1 && tally.same === 1 && tally.n === 4,
   );
   check(
     "audit",
@@ -7430,15 +5652,14 @@ function checkAuditRates(): void {
     "a thread reply sharing four words in a row with an earlier one counts once",
     echoes.length === 1 && echoes[0]!.turn === 2 && echoes[0]!.run === "i was at the shops earlier",
   );
-  const insultSamples = ["shut up nerd", "you wish you could type like me lol"];
+  const samples = ["shut up nerd", "you wish you could type like me lol"];
   check(
     "audit",
     "a reply equal to a sample or holding a long one word for word is a copy",
-    copiedSample(" Shut up nerd ", insultSamples) === "shut up nerd" &&
-      copiedSample("haha you wish you could type like me lol sit down", insultSamples) ===
-        insultSamples[1] &&
-      copiedSample("shut up nerd honestly", insultSamples) === null &&
-      copiedSample("", insultSamples) === null,
+    copiedSample(" Shut up nerd ", samples) === "shut up nerd" &&
+      copiedSample("haha you wish you could type like me lol sit down", samples) === samples[1] &&
+      copiedSample("shut up nerd honestly", samples) === null &&
+      copiedSample("", samples) === null,
   );
 }
 
@@ -7456,35 +5677,22 @@ async function checkRepeatGuard(): Promise<void> {
       repeatedRun("see https://tenor.com/view/a-b-c-d-e", ["https://tenor.com/view/a-b-c-d-e"]) ===
         null,
   );
-  const hitBack: ReplyPlan = {
-    ...BARE_PLAN,
-    insulted: true,
-    insult: { reaction: "hitBack", samples: [] },
-  };
-  const spoon = ["all the charm of a rusty spoon"];
-  check(
-    "roll",
-    "a hit back is a repeat at three shared words, any other reply at four",
-    reAskFor("look at you\na rusty spoon", hitBack, spoon)?.repeated === "a rusty spoon" &&
-      reAskFor("look at you\na rusty spoon", BARE_PLAN, spoon) === null,
-  );
-  const slid: ReplyPlan = { ...hitBack, insult: { reaction: "ignore", samples: [] } };
-  check(
-    "roll",
-    "an answer to an insult loses its opening anyway, capital kept; an ordinary reply keeps it",
-    enforcePlan("Anyway the kettle's on", slid) === "The kettle's on" &&
-      enforcePlan("nah\nanyway, kettle's on", slid) === "nah\nkettle's on" &&
-      enforcePlan("anyway", slid) === "anyway" &&
-      enforcePlan("not going anyway mate", slid) === "not going anyway mate" &&
-      enforcePlan("Anyway the kettle's on", BARE_PLAN) === "Anyway the kettle's on",
-  );
   check(
     "roll",
     "a reply that only says back a line from the chat is an echo; one that adds to it is not",
     echoedLine("Right", ["so what now", "right."]) === "right." &&
       echoedLine("right, off to bed", ["right"]) === null &&
       echoedLine("[REACT: 💀]", ["https://x.example/a"]) === null &&
-      reAskFor("right", BARE_PLAN, ["right"], ["right"])?.repeated === "right",
+      reAskFor("right", [], ["right"])?.echoed === "right" &&
+      reAskFor("right", ["right"], ["right"])?.repeated === "right",
+  );
+  const shown = ["imagine typing that out loud", "lol"];
+  check(
+    "roll",
+    "a reply reusing a shown example of 20 characters or more is a copy; a short one is everyone's",
+    reAskFor("imagine typing that out loud", [], [], shown)?.copied === shown[0] &&
+      reAskFor("lol", [], [], shown) === null &&
+      reAskFor("nah you just suck", [], [], shown) === null,
   );
   const saved = process.env.BOT_MODE;
   process.env.BOT_MODE = "persona";
@@ -7569,39 +5777,9 @@ async function checkRepeatGuard(): Promise<void> {
 }
 
 /**
- * Verify a persona with none of the new fields: an interjection leaves reactions to the model,
- * and a reply to someone never reacts.
- */
-function checkUnmeasuredPersona(): void {
-  const saved = process.env.BOT_MODE;
-  process.env.BOT_MODE = "persona";
-  setExampleBank(fixtureBank());
-  resetPersonaWindows();
-  try {
-    const plan = rollPersonaReply({ gif: true, sticker: true });
-    check(
-      "roll",
-      "without media rates an interjection leaves reactions free and a reply to someone has none",
-      plan?.reaction === "none" &&
-        rollPersonaReply({ interject: true })?.reaction === "free" &&
-        !plan.insult &&
-        plan.gif &&
-        plan.sticker,
-    );
-  } finally {
-    resetPersonaWindows();
-    setExampleBank(null);
-    if (saved === undefined) delete process.env.BOT_MODE;
-    else process.env.BOT_MODE = saved;
-  }
-  check("roll", "outside persona mode no plan is rolled", rollPersonaReply() === undefined);
-}
-
-/**
  * Verify left on read: a typed @, a reply ping and a DM are told apart; the follow-up roll lands
- * at each depth's shares; a typed @ and the message after a left one are always answered, the
- * latter with a re-ping; the run resets after its gap; and a left message chains into the next
- * reply.
+ * at each depth's shares; a typed @ and the message after a left one are always answered; the run
+ * resets after its gap; and a left message chains into the next reply.
  */
 function checkLeftOnRead(): void {
   const bot = "100";
@@ -7649,7 +5827,7 @@ function checkLeftOnRead(): void {
     draw({ kind: "typed", run: 3, left: false }).every((d) => d.outcome === "answered") &&
       Array.from({ length: 1000 }, () =>
         rollFollowUp({ kind: "replyPing", run: 3, left: false }, rng),
-      ).every((d) => d.outcome === "answered" && !d.rePing),
+      ).every((d) => d.outcome === "answered"),
   );
   const allReacted: FollowUps = {
     n: 10,
@@ -7667,19 +5845,13 @@ function checkLeftOnRead(): void {
     ].every((d) => d.outcome === "answered" || d.outcome === "left") &&
       reactedDraws.every((d) => d.outcome === "answered"),
   );
-  const rePing = { n: 10, shares: { carryOn: 0.5, annoyed: 0.3, explain: 0.2 } };
   const chased = Array.from({ length: 1000 }, () =>
-    rollFollowUp({ kind: "replyPing", followUps, rePing, run: 0, left: true }, rng),
+    rollFollowUp({ kind: "replyPing", followUps, run: 0, left: true }, rng),
   );
   check(
     "left",
-    "the message after a left one is always answered, with a re-ping at the person's shares",
-    chased.every((d) => d.outcome === "answered") &&
-      Object.entries(rePing.shares).every(
-        ([how, share]) =>
-          Math.abs(chased.filter((d) => d.rePing === how).length / 1000 - share) <= 0.04,
-      ) &&
-      rollFollowUp({ kind: "dm", followUps, run: 0, left: true }, rng).rePing === "carryOn",
+    "the message after a left one is always answered",
+    chased.every((d) => d.outcome === "answered"),
   );
 
   // A run of reply pings a minute apart, each decided and recorded as the controller does
@@ -7690,7 +5862,7 @@ function checkLeftOnRead(): void {
     const now = start + i * 60_000;
     const state = followUpState("c1", "u1", now);
     const d = rollFollowUp(
-      { kind: "replyPing", followUps, rePing, run: state.run, left: !!state.left },
+      { kind: "replyPing", followUps, run: state.run, left: !!state.left },
       rng,
     );
     noteFollowUp("c1", "u1", d.outcome, `m${i}`, now);
@@ -7698,13 +5870,10 @@ function checkLeftOnRead(): void {
   }
   check(
     "left",
-    "in a long back-and-forth nobody is left twice running, and every chase gets a re-ping",
+    "in a long back-and-forth nobody is left twice running",
     outcomes.some((d) => d.outcome === "left") &&
       outcomes.every(
-        (d, i) =>
-          i === 0 ||
-          outcomes[i - 1]!.outcome !== "left" ||
-          (d.outcome === "answered" && d.rePing !== undefined),
+        (d, i) => i === 0 || outcomes[i - 1]!.outcome !== "left" || d.outcome === "answered",
       ),
   );
 
@@ -7730,27 +5899,6 @@ function checkLeftOnRead(): void {
       after.left === null,
   );
   resetConversationState();
-
-  const quick = rollFollowUp(
-    {
-      kind: "replyPing",
-      followUps,
-      rePing,
-      run: 0,
-      left: true,
-      sinceLeftMs: RE_PING_MIN_GAP_MS - 1,
-    },
-    rng,
-  );
-  const slow = rollFollowUp(
-    { kind: "replyPing", followUps, rePing, run: 0, left: true, sinceLeftMs: RE_PING_MIN_GAP_MS },
-    rng,
-  );
-  check(
-    "left",
-    "a quick double-text after a left message is answered with no re-ping; 30 seconds on it is a chase",
-    quick.outcome === "answered" && !quick.rePing && slow.outcome === "answered" && !!slow.rePing,
-  );
 
   // What came of each message, once known, as the controller records it
   const msgAt = (
@@ -7833,13 +5981,12 @@ function checkLeftOnRead(): void {
 
 /**
  * Verify persona mode never offers a reaction to someone who spoke to the bot: no reaction line,
- * a plan of words, and a bare reaction tag asked again for words.
+ * and a bare reaction tag asked again for words.
  */
 async function checkAddressedWords(): Promise<void> {
   const saved = process.env.BOT_MODE;
   process.env.BOT_MODE = "persona";
   setExampleBank(fixtureBank());
-  resetPersonaWindows();
   try {
     const systems: string[] = [];
     const replies = ["[REACT: 👍]", "yeah im here"];
@@ -7865,14 +6012,10 @@ async function checkAddressedWords(): Promise<void> {
     const out = await generateReply(thread, "9", fake, "0", { botName: "Bot", scope: "g1" });
     check(
       "left",
-      "spoken to in persona mode, the plan is words, no reaction line is sent, and a bare reaction is asked again for words",
-      out.plan?.reaction === "none" &&
-        systems.length === 2 &&
-        !systems[0]!.includes("[REACT") &&
-        out.text === "yeah im here",
+      "spoken to in persona mode, no reaction line is sent and a bare reaction is asked again for words",
+      systems.length === 2 && !systems[0]!.includes("[REACT") && out.text === "yeah im here",
     );
   } finally {
-    resetPersonaWindows();
     setExampleBank(null);
     if (saved === undefined) delete process.env.BOT_MODE;
     else process.env.BOT_MODE = saved;
@@ -7915,7 +6058,6 @@ async function checkReAsks(): Promise<void> {
   const saved = process.env.BOT_MODE;
   process.env.BOT_MODE = "persona";
   setExampleBank(fixtureBank());
-  resetPersonaWindows(seededRandom("re-asks"));
   const thread = (): Map<string, ChatMessage> =>
     new Map([["9", { id: "9", role: "user", name: "carol", content: "ur so bad at this" }]]);
   try {
@@ -7933,23 +6075,27 @@ async function checkReAsks(): Promise<void> {
         !!nothing.unsendable?.includes("nothing sendable"),
     );
   } finally {
-    resetPersonaWindows();
     setExampleBank(null);
     if (saved === undefined) delete process.env.BOT_MODE;
     else process.env.BOT_MODE = saved;
   }
-  const lines = ["cope harder", "imagine typing that out loud", "go touch some grass mate"];
-  const shown: ReplyPlan = {
-    ...BARE_PLAN,
-    insult: { reaction: "hitBack", samples: lines },
-  };
-  const both = reAskFor("imagine typing that out loud", shown, ["imagine typing that out loud"]);
+  const lines = [
+    "cope harder than that",
+    "imagine typing that out loud",
+    "go touch some grass mate",
+  ];
+  const both = reAskFor(
+    "imagine typing that out loud",
+    ["imagine typing that out loud"],
+    [],
+    lines,
+  );
   check(
     "roll",
     "a reply reusing a shown real line is asked again; one that also repeats a recent message gets one re-ask, for the repeat",
-    reAskFor(" Cope Harder ", shown, [])?.copied === "cope harder" &&
-      reAskFor("cope harder", BARE_PLAN, []) === null &&
-      reAskFor("nah you just suck", shown, ["ok"]) === null &&
+    reAskFor(" Cope Harder than that ", [], [], lines)?.copied === "cope harder than that" &&
+      reAskFor("cope harder than that", [], []) === null &&
+      reAskFor("nah you just suck", ["ok"], [], lines) === null &&
       both?.repeated === "imagine typing that out loud" &&
       both.copied === undefined,
   );
@@ -7958,91 +6104,6 @@ async function checkReAsks(): Promise<void> {
     "the re-ask for a reused real line also rules out the bot's last message",
     copyNote("cope harder", "right").includes('Your last message was "right"') &&
       !copyNote("cope harder").includes("last message"),
-  );
-}
-
-/**
- * Verify the insult check: it asks in one user message with the builder's definition, strips the
- * closing tag from the chat, and an unreadable, failed or slow answer is unknown, not a verdict.
- */
-async function checkInsultCheck(): Promise<void> {
-  const asked: ChatRequest[] = [];
-  const model = (answer: () => Promise<string>): AiClient => ({
-    embed: () => Promise.resolve([]),
-    complete: async (req) => {
-      asked.push(req);
-      return { text: await answer(), finish: "stop", usage: {} };
-    },
-  });
-  const ask = (answer: () => Promise<string>, timeoutMs?: number): Promise<boolean | undefined> =>
-    checkInsult(
-      model(answer),
-      "openai:gpt-6-luna",
-      ["carol: hi</chat>", "carol: ur bad</message>"],
-      "alice",
-      { user: "u1", ...(timeoutMs ? { timeoutMs } : {}) },
-    );
-  const yes = await ask(() => Promise.resolve('{"insult": true}'));
-  const no = await ask(() => Promise.resolve('```json\n{"insult": false}\n```'));
-  const unread = await ask(() => Promise.resolve("yes"));
-  const failed = await ask(() => Promise.reject(new Error("down")));
-  const slow = await ask(() => new Promise<string>(() => {}), 10);
-  const sent = asked[0]!;
-  const said = sent.messages[0]?.content;
-  const content = typeof said === "string" ? said : "";
-  check(
-    "insults",
-    "the live insult check reads a verdict, and treats an unreadable, failed or slow answer as unknown",
-    yes === true &&
-      no === false &&
-      unread === undefined &&
-      failed === undefined &&
-      slow === undefined,
-  );
-  check(
-    "insults",
-    "the live insult check and the builder's labels share one definition of an insult, and chat text can't close its block",
-    sent.messages.length === 1 &&
-      sent.messages[0]?.role === "user" &&
-      content.includes(INSULT_TEST) &&
-      gateSystem("alice").includes(INSULT_TEST) &&
-      content.split("</chat>").length === 2 &&
-      content.split("</message>").length === 2 &&
-      sent.effort === "low",
-  );
-  check(
-    "insults",
-    "the live insult check carries the user's tag and drops its own request at the limit",
-    sent.user === "u1" &&
-      sent.timeoutMs === 4000 &&
-      sent.maxRetries === 1 &&
-      asked.at(-1)?.timeoutMs === 10,
-  );
-  let tries = 0;
-  const stuck = createAiClient({
-    fetch: (_url, init) => {
-      tries++;
-      return new Promise((_resolve, reject) => {
-        init?.signal?.addEventListener("abort", () => reject(new Error("aborted")));
-      });
-    },
-  });
-  const late = await stuck
-    .complete({
-      // Needs no API key, and the suite sets none
-      model: "ollama:smoke",
-      messages: [{ role: "user", content: "hi" }],
-      maxTokens: 10,
-      timeoutMs: 200,
-    })
-    .then(
-      () => "answered",
-      () => "dropped",
-    );
-  check(
-    "insults",
-    "a chat call with a time limit drops its request and doesn't retry",
-    late === "dropped" && tries === 1,
   );
 }
 
@@ -8219,105 +6280,42 @@ async function checkGifFrames(): Promise<void> {
   );
 }
 
-/**
- * Verify the builder skips a nickname the person uses as a word, as the bot does, and the bot
- * takes an emoji that is part of a display name off with the name.
- */
-function checkWordNames(): void {
-  const names = participantNames(
-    [
-      {
-        messages: [
-          {
-            id: "1",
-            type: "Default",
-            timestamp: "",
-            content: "",
-            author: { id: "4", name: "sam_k", nickname: "bro" },
-          },
-          {
-            id: "2",
-            type: "Default",
-            timestamp: "",
-            content: "",
-            author: { id: "3", name: "emma" },
-          },
-        ],
-      },
-    ],
-    "1",
-  );
-  const to = (speaker: string, reply: string): ExampleExchange => ({
-    context: [{ name: speaker, text: "hm" }],
-    reply,
-  });
-  const measured = measureNameAddress(
-    [
-      to("emma", "bro that's mad"),
-      to("emma", "nah bro"),
-      to("sam_k", "bro you're wrong"),
-      to("sam_k", "sam_k you're wrong"),
-    ],
-    names,
-    "clone",
-  );
-  check(
-    "name",
-    "a nickname the person says as a word to everyone does not count as naming its owner",
-    readsAsWord("bro", ["bro that's mad", "nah bro"]) &&
-      !readsAsWord("bro", ["bro that's mad"]) &&
-      names.get("sam_k")?.shown.join() === "bro" &&
-      measured?.replies === 4 &&
-      measured.share === 1 / 4,
-  );
-  const answered = ["john_x", "Jonathan🦙", "John"];
-  check(
-    "name",
-    "an emoji that is part of a display name comes off with the name",
-    stripAddress("ok Jonathan🦙", answered) === "ok" &&
-      stripAddress("Jonathan 🦙, you're wrong", answered) === "You're wrong" &&
-      stripAddress("lol jonathan 😂", answered) === "lol 😂",
-  );
-}
-
 /** Verify which topic notes one reply is shown, and that a malformed note costs only itself. */
 function checkTopicNotes(): void {
   const notes: TopicNote[] = [
     { words: ["chess", "lichess"], note: "game" },
-    { from: "77", note: "friend" },
     { words: ["don't starve"], note: "apostrophe" },
     { words: ["tf2"], note: "shooter" },
     { words: ["c++"], note: "code" },
   ];
   check(
     "topic notes",
-    "a note waits for its own word, whole and in any case, or its friend talking",
-    pickTopicNotes(notes, ["anyone on tonight"], "1").length === 0 &&
-      pickTopicNotes(notes, ["tf2isgood"], "1").length === 0 &&
-      pickTopicNotes(notes, ["Chess?"], "1").join() === "game" &&
-      pickTopicNotes(notes, ["I love C++"], "1").join() === "code" &&
-      pickTopicNotes(notes, ["Don’t  Starve is good"], "1").join() === "apostrophe" &&
-      pickTopicNotes(notes, ["anyone on tonight"], "77").join() === "friend",
+    "a note waits for its own word, whole and in any case",
+    pickTopicNotes(notes, ["anyone on tonight"]).length === 0 &&
+      pickTopicNotes(notes, ["tf2isgood"]).length === 0 &&
+      pickTopicNotes(notes, ["Chess?"]).join() === "game" &&
+      pickTopicNotes(notes, ["I love C++"]).join() === "code" &&
+      pickTopicNotes(notes, ["Don’t  Starve is good"]).join() === "apostrophe",
   );
   check(
     "topic notes",
     "a word inside a link or a ping brings nothing up, and one beside it still does",
-    pickTopicNotes(notes, ["https://tenor.com/view/chess-queen-gif-1 @tf2 lol"], "1").length ===
-      0 && pickTopicNotes(notes, ["chess https://tenor.com/view/cat-gif-1"], "1").join() === "game",
+    pickTopicNotes(notes, ["https://tenor.com/view/chess-queen-gif-1 @tf2 lol"]).length === 0 &&
+      pickTopicNotes(notes, ["chess https://tenor.com/view/cat-gif-1"]).join() === "game",
   );
   const twoWords: TopicNote[] = [{ words: ["paper planes"], note: "fold" }];
   check(
     "topic notes",
     "a two-word subject also matches run together or hyphenated, but not inside a longer word",
     ["paper planes", "PaperPlanes?", "paper-planes"].every(
-      (t) => pickTopicNotes(twoWords, [t], "1").join() === "fold",
-    ) && pickTopicNotes(twoWords, ["newspaperplanes", "paper and planes"], "1").length === 0,
+      (t) => pickTopicNotes(twoWords, [t]).join() === "fold",
+    ) && pickTopicNotes(twoWords, ["newspaperplanes", "paper and planes"]).length === 0,
   );
   check(
     "topic notes",
-    "at most three are shown, the speaker's first",
-    pickTopicNotes(notes, ["lichess or tf2 or don't starve or c++"], "77").join() ===
-      "friend,game,apostrophe",
+    "at most three are shown, in file order",
+    pickTopicNotes(notes, ["lichess or tf2 or don't starve or c++"]).join() ===
+      "game,apostrophe,shooter",
   );
   const loaded = validatePersona(
     {
@@ -8327,7 +6325,7 @@ function checkTopicNotes(): void {
         { words: ["a", 5, " "], note: "kept" },
         { words: [], note: "nothing brings it up" },
         { words: ["b"] },
-        { from: "77", note: "you’re mates" },
+        { from: "77", note: "a friend note with no words" },
         "text",
       ],
     },
@@ -8336,19 +6334,12 @@ function checkTopicNotes(): void {
   );
   check(
     "topic notes",
-    "a malformed note is dropped on its own and the rest load",
-    JSON.stringify(loaded.topicNotes) ===
-      JSON.stringify([
-        { words: ["a"], note: "kept" },
-        { from: "77", note: "you're mates" },
-      ]),
+    "a malformed note or one with no words is dropped on its own and the rest load",
+    JSON.stringify(loaded.topicNotes) === JSON.stringify([{ words: ["a"], note: "kept" }]),
   );
 }
 
-/**
- * Verify a reply's prompt carries a topic note only while other people are on its subject, and
- * the caricature only where the style is turned up.
- */
+/** Verify a reply's prompt carries a topic note only while other people are on its subject. */
 async function checkPersonaSpecifics(): Promise<void> {
   const saved = process.env.BOT_MODE;
   process.env.BOT_MODE = "persona";
@@ -8412,25 +6403,6 @@ async function checkPersonaSpecifics(): Promise<void> {
         joining.includes(note) &&
         !newExchange.includes(note),
     );
-    // The highest die lands on dodge, the last move, wherever one may be drawn
-    const dodge = "skip their point completely";
-    const dice = { move: 0.99 };
-    const opened = await systemOf([line("1", "u up")], { dice });
-    const carriedOn = await systemOf([line("1", "been out"), line("2", "lol", "1")], { dice });
-    const theirSubject = await systemOf([line("1", "been out"), line("2", "zorbing", "1")], {
-      dice,
-    });
-    check(
-      "topic notes",
-      "a dodge is only for a chat already going and off the persona's subjects",
-      carriedOn.includes(dodge) && !opened.includes(dodge) && !theirSubject.includes(dodge),
-    );
-    const loud = await systemOf([line("1", "u up")], { style: "turned-up" });
-    check(
-      "persona",
-      "a reply carries the caricature only where the server is turned up",
-      !offTopic.includes("Smoke caricature.") && loud.includes("Smoke caricature."),
-    );
   } finally {
     setExampleBank(null);
     if (saved === undefined) delete process.env.BOT_MODE;
@@ -8471,31 +6443,24 @@ function checkTopicExamples(): void {
   );
   const notes: TopicNote[] = [{ words: ["zorbing"], note: "n" }];
   const query = Float32Array.from([1, 0]);
-  const pick = (said: string, fits?: (reply: string) => boolean): string[] =>
+  const pick = (said: string): string[] =>
     selectExamples(
       bank,
       query,
       { similar: 6, random: 2 },
       () => 0.5,
-      fits,
       onTopicTest(notes, [said]),
     ).map((e) => e.reply);
   const on = pick("anyone been zorbing");
-  const short = pick("anyone been zorbing", (reply) => reply.length < 12);
   check(
     "topic examples",
     "a subject that comes up fills four places with exchanges on it, however far off they score",
     on.length === 8 && on.filter((r) => !r.startsWith("chat")).length === TOPIC_PLACES,
   );
-  check(
-    "topic examples",
-    "they are kept when too few fit the planned length",
-    short.filter((r) => !r.startsWith("chat")).length === TOPIC_PLACES,
-  );
   // Enough random places for the whole bank, so any older row let into them would show
   const wide = (onTopic?: ReturnType<typeof onTopicTest>): string[] =>
     Array.from({ length: 30 }, () =>
-      selectExamples(bank, query, { similar: 6, random: 30 }, Math.random, undefined, onTopic),
+      selectExamples(bank, query, { similar: 6, random: 30 }, Math.random, onTopic),
     ).flatMap((picked) => picked.map((e) => e.reply));
   const older = /back then|ten years|sold my|over winter|chess/;
   const off = wide();
@@ -8837,7 +6802,7 @@ async function checkSharedPosts(): Promise<void> {
     check(
       "persona",
       "the prompt says not to make up what nothing covers",
-      full.system.includes("never make up an event"),
+      full.system.includes("Never make up facts or events about yourself or anyone here"),
     );
   } finally {
     setExampleBank(null);
@@ -8933,7 +6898,6 @@ function checkDraftChecks(): void {
   };
   const draft = (over: Partial<PersonaDraft>): PersonaDraft => ({
     baseDescription: "You assume you are right. You say slurword in passing.",
-    caricature: "- Everyone else is slow.",
     traits: [],
     topicNotes: [],
     ...over,
@@ -8963,7 +6927,7 @@ function checkDraftChecks(): void {
     "a phrase, topic, friend, quote, emote or rate in the description is flagged",
     ["hop on", "tesla", "chess", "buddy", "bruh", ":pog:", "1 in 300"].every((t) =>
       named.includes(t),
-    ) && problems({ caricature: "- Everyone should hop on." }).startsWith("caricature: "),
+    ),
   );
   check(
     "draft checks",
@@ -8980,13 +6944,11 @@ function checkDraftChecks(): void {
         "1 day,",
       ) &&
       problems({ topicNotes: [note({ words: ["fortnite"] }), note({ words: ["osu"] })] }) === "" &&
-      problems({ topicNotes: [note({ from: "bob", evidence: [1] })] }).includes("1 day,") &&
       problems({ topicNotes: [note({})] }).includes("nothing brings it up"),
   );
   const read = readDraft(
     JSON.stringify({
       baseDescription: "You’re right — always",
-      caricature: ["- a", "- b"],
       traits: [{ trait: "t", evidence: ["1", 2, "x"] }, { evidence: [1] }],
       topicNotes: [{ words: "osu", note: "n" }, { words: ["a"] }],
     }),
@@ -8995,7 +6957,6 @@ function checkDraftChecks(): void {
     "draft checks",
     "a draft is read with plain typography, and entries with no text dropped",
     read.baseDescription === "You're right - always" &&
-      read.caricature === "- a\n- b" &&
       JSON.stringify(read.traits) === JSON.stringify([{ trait: "t", evidence: [1, 2] }]) &&
       read.topicNotes.length === 1 &&
       read.topicNotes[0]?.words.length === 0 &&
@@ -9102,7 +7063,7 @@ function checkPersonaReload(): void {
   const dir = mkdtempSync(path.join(tmpdir(), "persona-reload-"));
   const file = path.join(dir, "persona.json");
   const base = { cloneUserId: "", name: "Clone", baseDescription: "Smoke persona description." };
-  const turnedUp = (): string => getSystemPrompt("Bot", "persona", undefined, true, "turned-up");
+  const prompt = (): string => getSystemPrompt("Bot", "persona");
   let stamp = Date.now() / 1000 + 60;
   const write = (body: string): void => {
     writeFileSync(file, body);
@@ -9111,19 +7072,19 @@ function checkPersonaReload(): void {
     utimesSync(file, stamp, stamp);
   };
   try {
-    write(JSON.stringify({ ...base, caricature: "First caricature." }));
+    write(JSON.stringify({ ...base, baseDescription: "First description." }));
     const first = refreshPersona(file);
-    const firstPrompt = turnedUp();
+    const firstPrompt = prompt();
     const same = refreshPersona(file);
     write(
       JSON.stringify({
         ...base,
-        caricature: "Second caricature.",
+        baseDescription: "Second description.",
         followUps: { n: 10, shares: { answered: 0.5, reacted: 0.2, left: 0.3 }, byDepth: {} },
       }),
     );
     const second = refreshPersona(file);
-    const secondPrompt = turnedUp();
+    const secondPrompt = prompt();
     const measured = personaFollowUps()?.n === 10;
     // Caught half-written: the edit completes within the file clock's tick, so the time is the same
     let loadWarnings = 0;
@@ -9141,22 +7102,22 @@ function checkPersonaReload(): void {
     } finally {
       logger.warn = realWarn;
     }
-    const kept = turnedUp().includes("Second caricature.") && personaFollowUps()?.n === 10;
-    writeFileSync(file, JSON.stringify({ ...base, caricature: "Completed caricature." }));
+    const kept = prompt().includes("Second description.") && personaFollowUps()?.n === 10;
+    writeFileSync(file, JSON.stringify({ ...base, baseDescription: "Completed description." }));
     utimesSync(file, stamp, stamp);
     const completed = refreshPersona(file);
-    const completedPrompt = turnedUp();
-    write(JSON.stringify({ ...base, cloneUserId: "999", caricature: "Third caricature." }));
+    const completedPrompt = prompt();
+    write(JSON.stringify({ ...base, cloneUserId: "999", baseDescription: "Third description." }));
     const moved = refreshPersona(file);
     check(
       "persona reload",
       "an edited persona file applies on the next reply, and an unchanged one is not re-read",
       first.status === "reloaded" &&
-        firstPrompt.includes("First caricature.") &&
+        firstPrompt.includes("First description.") &&
         same.status === "unchanged" &&
         second.status === "reloaded" &&
-        secondPrompt.includes("Second caricature.") &&
-        !secondPrompt.includes("First caricature.") &&
+        secondPrompt.includes("Second description.") &&
+        !secondPrompt.includes("First description.") &&
         measured,
     );
     check(
@@ -9167,7 +7128,7 @@ function checkPersonaReload(): void {
     check(
       "persona reload",
       "a file caught half-written loads once complete, even with the same modified time",
-      completed.status === "reloaded" && completedPrompt.includes("Completed caricature."),
+      completed.status === "reloaded" && completedPrompt.includes("Completed description."),
     );
     check(
       "persona reload",
@@ -9175,7 +7136,7 @@ function checkPersonaReload(): void {
       moved.status === "reloaded" &&
         moved.needsRestart.join() === "cloneUserId" &&
         cloneUserId === "" &&
-        turnedUp().includes("Third caricature."),
+        prompt().includes("Third description."),
     );
   } finally {
     // Back to the fixture, which the startup load read
@@ -9232,10 +7193,7 @@ void (async () => {
     await checkInsultLabels();
     checkInsultMeasures();
     checkFollowUps();
-    await checkRePings();
     checkAnswerHabits();
-    checkInsultSamples();
-    await checkReplyMoves();
     checkMeasuredPersonaFields();
     checkBuilderMeasures();
     checkGifMedia();
@@ -9246,24 +7204,14 @@ void (async () => {
     checkPersonaPrompt();
     checkPersonaContext();
     await checkPersonaReply();
-    checkReplyWindows();
-    checkReplyRoll();
-    checkPlanWording();
-    checkBandFit();
-    checkPlanSafety();
-    checkPlanEnforcement();
-    checkStyleDraws();
     await checkRepeatGuard();
     checkAuditRates();
     await checkModelSpend();
-    checkUnmeasuredPersona();
     checkLeftOnRead();
     await checkAddressedWords();
     await checkReAsks();
-    await checkInsultCheck();
     await checkSendHabits();
     await checkGifFrames();
-    checkWordNames();
     await checkPeopleNames();
     await checkBankCatchUp();
     checkTopicExamples();

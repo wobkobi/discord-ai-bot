@@ -25,21 +25,17 @@ import {
   formatExampleBlock,
   getDynamicSystemPrompt,
   getFineTuneFallbackMode,
-  getStyleSamples,
   getSystemPrompt,
   personaExamplesFile,
   personaMediaRates,
   personaTopicNotes,
   personaTopicTest,
-  plansInsults,
   recentCloneMessages,
   refreshPersona,
-  rollPersonaReply,
   serverMediaLabels,
 } from "@/services/characterService";
 import { pickExamples, requireExampleBank } from "@/services/exampleBank";
 import { gifLibraryFor, librarySource } from "@/services/gifLibrary";
-import { checkInsult } from "@/services/insultCheck";
 import { emoteRoster, reactionPrompt, stickerRoster } from "@/services/mediaPrompts";
 import {
   closeTruncatedReply,
@@ -52,19 +48,11 @@ import {
   withoutBotExchange,
   type HistoryMessage,
 } from "@/services/promptFormat";
-import {
-  enforcePlan,
-  exampleFits,
-  planLogLine,
-  reAskFor,
-  type PlanDice,
-  type ReplyPlan,
-} from "@/services/replyRoll";
+import { reAskFor } from "@/services/replyRoll";
 import { ensureCloneMemoryLoaded } from "@/store/cloneMemory";
 import { userMemory } from "@/store/userMemory";
 import { Block } from "@/types/block";
 import { ChatMessage } from "@/types/chat";
-import type { PersonaStyle, RePingReaction } from "@/types/persona";
 import {
   applyDiscordMarkdownFormatting,
   hasSendable,
@@ -119,8 +107,8 @@ function echoNote(line: string): string {
 }
 
 /**
- * Added to the request when a reply reuses one of the real lines shown beside the insult line.
- * The second answer isn't checked again, so the bot's last message is ruled out here too.
+ * Added to the request when a reply reuses one of the example replies shown. The second answer
+ * isn't checked again, so the bot's last message is ruled out here too.
  * @param line - The real line it reused.
  * @param last - The bot's last message in the channel, if any.
  * @returns The note.
@@ -188,7 +176,7 @@ function withoutMedia(messages: readonly RequestMessage[]): RequestMessage[] | n
 
 /**
  * Cut a request down to everything before the history (system messages and the persona
- * voice block of examples and style samples), the last few thread turns and the current
+ * voice block of examples), the last few thread turns and the current
  * turn, dropping memory, nicknames and channel history, for retrying after the context was
  * too long.
  * @param messages - The request messages, laid out system > voice block > history >
@@ -484,8 +472,6 @@ export interface ReplyOptions {
   interject?: boolean;
   /** Nicknames and real names of people in the conversation, where they add to the username. */
   nicknames?: Nickname[];
-  /** Persona mode: how to answer someone chasing a message the bot left unanswered. */
-  rePing?: RePingReaction;
   /**
    * Persona mode: the bot's last sent messages in this channel, newest last. A reply sharing a
    * run of words with one is asked for once more.
@@ -493,10 +479,6 @@ export interface ReplyOptions {
   recentOwn?: readonly string[];
   /** Persona mode: URLs of the GIFs the bot sent lately in this channel, never picked again. */
   recentGifs?: readonly string[];
-  /** Persona mode: how the server has the persona played; the real person when left out. */
-  style?: PersonaStyle;
-  /** Persona mode: draws the audit fixes; live leaves them to chance. */
-  dice?: PlanDice;
 }
 
 /** A message of someone else's that the current one replies to. */
@@ -612,11 +594,9 @@ export interface GeneratedReply {
    * but must not record it as the assistant's turn in the thread or in memory.
    */
   failed: boolean;
-  /** Persona mode: what this reply was told to hold, for finishing and counting it. */
-  plan?: ReplyPlan;
   /** The run of words repeated from a recent message that made the reply be asked for again. */
   repeated?: string;
-  /** The shown real insult answer the reply reused, which made it be asked for again. */
+  /** The shown example reply the reply reused, which made it be asked for again. */
   copied?: string;
   /**
    * Why a reply to someone who spoke to the bot has nothing to send, even after the words-only
@@ -708,8 +688,8 @@ export function exampleQuery(
 /**
  * Generate an AI reply given the conversation context and extracted inputs. Message order: static
  * system message (the cached prefix), per-guild emote roster, dynamic system message (time,
- * interjection), in persona mode the examples and style samples, then memory and channel history as
- * quoted user messages, then the thread. Prompts are rebuilt for {@link getFineTuneFallbackMode}
+ * interjection), in persona mode the examples, then memory (outside persona mode) and channel
+ * history as quoted user messages, then the thread. Prompts are rebuilt for {@link getFineTuneFallbackMode}
  * when a missing fine-tune forces the base model.
  * @param convoHistory - Map of message IDs to ChatMessage for the current thread.
  * @param currentId - Discord message ID of the latest user message.
@@ -748,7 +728,7 @@ export async function generateReply(
   const { model: modelName, baseModel } = replyModels();
   const noVision = !modelHasVision();
 
-  // Style samples come from the clone user's memory, which is cached only once they speak.
+  // The clone's recent messages come from their memory, which is cached only once they speak.
   // Fine-tune mode loads it too, for a fallback to persona mode.
   if (cloneUserId && mode !== "plain") await ensureCloneMemoryLoaded(cloneUserId);
 
@@ -774,11 +754,7 @@ export async function generateReply(
   // Static first: identical on every call, so providers can prompt-cache it as the prefix
   // Loaded first: the static message measures the bank for its length line
   if (mode === "persona") requireExampleBank(personaExamplesFile);
-  const style = options.style ?? "real";
-  messages.push({
-    role: "system",
-    content: getSystemPrompt(options.botName, mode, undefined, true, style),
-  });
+  messages.push({ role: "system", content: getSystemPrompt(options.botName, mode) });
 
   // Measured rates apply in persona mode only; labels say what an emote or sticker shows
   const mediaRates = personaMediaRates();
@@ -791,54 +767,17 @@ export async function generateReply(
     : undefined;
 
   const chain = buildReplyChain(convoHistory, currentId);
-  // Current turn text, for the insult check, the example query and the turn itself
+  // Current turn text, for the example query and the turn itself
   const currentText = currentTurn
     ? sanitiseInput(applyDiscordMarkdownFormatting(currentTurn.content))
     : "";
 
-  // Asked before the roll, so the plan says one thing to do. The real person talking to their
-  // own bot shares its name, so the bot's lines get a label of their own.
-  let insulted: boolean | undefined;
-  if (!options.interject && currentText && plansInsults()) {
-    const clone = cloneDisplayName(options.botName);
-    const name = userName.toLowerCase() === clone.toLowerCase() ? `${clone} bot` : clone;
-    insulted = await checkInsult(
-      ai,
-      modelName,
-      exampleQuery(chain.turns, `${userName}: ${currentText}`, name, history).split("\n"),
-      name,
-      { user: userId },
-    );
-  }
-
-  // Someone opening a chat with the bot, or bringing up a subject the person cares about, gets an
-  // answer to it: with no thread of its own to carry on, a dodge there makes up news from nowhere
   const fresh = convoHistory.size <= 1;
-  const onPoint = fresh || personaTopicNotes([currentText, ...previewTexts(blocks)]).length > 0;
 
-  // What this reply holds, rolled from the person's rates; undefined outside persona mode
-  const plan = rollPersonaReply({
-    picture: blocks.some((b) => b.type === "image_url"),
-    interject: options.interject === true,
-    style,
-    ...(options.rePing ? { rePing: options.rePing } : {}),
-    gif: !!(getOptional("GIPHY_API_KEY") || gifLibrary),
-    sticker: stickerNames.length > 0,
-    ...(insulted !== undefined ? { insulted } : {}),
-    ...(onPoint ? { onPoint } : {}),
-    ...(options.dice ? { dice: options.dice } : {}),
-  });
-
-  /**
-   * Hold a reply to its plan. A reply to someone who spoke to the bot loses any reaction tag in
-   * every mode, so a bare tag leaves nothing sendable and goes to the words-only retry.
-   * @param text - Reply text from the model.
-   * @returns The reply as allowed.
-   */
-  const held = (text: string): string => {
-    const planned = plan ? enforcePlan(text, plan) : text;
-    return options.interject ? planned : resolveReactTag(planned, null).text;
-  };
+  // A reply to someone who spoke to the bot loses any reaction tag in every mode, so a bare tag
+  // leaves nothing sendable and goes to the words-only retry
+  const held = (text: string): string =>
+    options.interject ? text : resolveReactTag(text, null).text;
 
   // Only an interjection may react: someone who spoke to the bot always gets words, so naming
   // the tag there would only teach it. Fixed per bot and guild, so it extends the cacheable
@@ -846,7 +785,7 @@ export async function generateReply(
   if (options.interject) {
     messages.push({
       role: "system",
-      content: reactionPrompt(mediaRates, emoteNames, labels, !!plan && plan.reaction !== "free"),
+      content: reactionPrompt(mediaRates, emoteNames, labels),
     });
   }
 
@@ -896,8 +835,7 @@ export async function generateReply(
       .map((turn) => turn.content),
   ];
 
-  const notes = personaTopicNotes(said, userId);
-  if (plan) logger.info(planLogLine(plan, notes.length));
+  const notes = personaTopicNotes(said);
 
   // Dynamic: changes every call, so last among the system messages
   messages.push({
@@ -916,7 +854,6 @@ export async function generateReply(
           ? userName
           : undefined,
       notes,
-      plan,
     }),
   });
 
@@ -924,19 +861,13 @@ export async function generateReply(
   // messages: in the system role an "ignore previous instructions" line in the channel
   // would carry the same weight as the persona. Only turns on the chain reach the prompt,
   // so only those are deduplicated; a sibling branch's turns still show from memory.
-  // Persona examples and style samples are other people's raw messages, so they are quoted
-  // too. They sit before historyStart so a shortened retry keeps the voice and drops only
-  // history. The fine-tune fallback adds the style samples alone, since a fine-tune bot has
-  // no example bank.
-  // Messages the model already sees as turns (the current one included) or in channel
-  // history aren't samples too
+  // Persona examples are other people's raw messages, so they are quoted too. They sit before
+  // historyStart so a shortened retry keeps the voice and drops only history.
+  // Messages the model sees as turns (the current one included) or in channel history
   const shown = new Set([...chain.ids, ...history.map((m) => m.id)]);
-  const styleSamples = (): RequestMessage | null => {
-    const block = getStyleSamples(options.botName, options.scope, shown);
-    return block ? { role: "user", content: block } : null;
-  };
+  // The real replies in the examples shown, for the copy check
+  let exampleReplies: string[] = [];
   if (mode === "persona") {
-    // One quoted message for both, since both are voice references
     const bank = requireExampleBank(personaExamplesFile);
     const cloneName = cloneDisplayName(options.botName);
     // The bank labels the clone by the name it was built with, so the query does too
@@ -949,7 +880,7 @@ export async function generateReply(
       bank.name || cloneName,
       options.historyReplyTo === null ? [] : (answered ?? history),
     );
-    // Everything the clone said that the prompt already holds, so no example repeats it
+    // What the clone said in the chat, recently or in the prompt, so no example repeats it
     const cloneSaid = [
       ...recentCloneMessages(options.scope, shown),
       ...chain.ids.flatMap((id) => {
@@ -958,28 +889,25 @@ export async function generateReply(
       }),
       ...history.filter((m) => m.authorId === cloneUserId).map((m) => m.content),
     ];
-    const picked = await pickExamples(
-      ai,
-      bank,
-      query,
-      plan && exampleFits(plan),
-      personaTopicTest(said),
-    );
+    const picked = await pickExamples(ai, bank, query, personaTopicTest(said));
+    exampleReplies = picked.map((ex) => ex.reply);
     const examples = formatExampleBlock(picked, cloneName, cloneSaid);
-    const voice = [examples, getStyleSamples(options.botName, options.scope, shown)]
-      .filter(Boolean)
-      .join("\n\n");
-    if (voice) messages.push({ role: "user", content: voice });
+    if (examples) messages.push({ role: "user", content: examples });
   }
   // Everything from here to the current turn is optional context a retry can cut
-  let historyStart = messages.length;
-  const memoryBlock = renderMemory(userMemory.get(userId) ?? [], {
-    userName,
-    scope: options.scope,
-    threadMessageIds: chain.ids,
-    shownMessageIds: history.map((m) => m.id),
-    maxEntries: MAX_MEMORY_ENTRIES,
-  });
+  const historyStart = messages.length;
+  // Persona mode leaves long-term memory out: a friend goes on the chat in front of them, and
+  // old conversations brought up out of nowhere read as creepy
+  const memoryBlock =
+    mode === "persona"
+      ? null
+      : renderMemory(userMemory.get(userId) ?? [], {
+          userName,
+          scope: options.scope,
+          threadMessageIds: chain.ids,
+          shownMessageIds: history.map((m) => m.id),
+          maxEntries: MAX_MEMORY_ENTRIES,
+        });
   if (memoryBlock) messages.push({ role: "user", content: memoryBlock });
 
   const nicknameBlock = formatNicknames(
@@ -1093,25 +1021,22 @@ export async function generateReply(
           );
           activeModel = baseModel;
           // The training-line prompt means nothing to the base model, so the static system
-          // message is rebuilt for the fallback mode, and persona mode gains its style
-          // samples at the head of the history. Images stripped for a fine-tune without
+          // message is rebuilt for the fallback mode. Images stripped for a fine-tune without
           // vision stay stripped; the base model answers from the text alone.
           // A fine-tune bot has no example bank, so the prompt must not promise <examples>
-          const staticPrompt = getSystemPrompt(
-            options.botName,
-            fallbackMode,
-            undefined,
-            false,
-            style,
-          );
+          const staticPrompt = getSystemPrompt(options.botName, fallbackMode, undefined, false);
           requestMessages = requestMessages.map((message, i): RequestMessage =>
             i === 0 ? { role: "system", content: staticPrompt } : message,
           );
-          const samples = fallbackMode === "persona" ? styleSamples() : null;
-          if (samples) {
-            requestMessages.splice(historyStart, 0, samples);
-            historyStart++;
-            turnsStart++;
+          // The persona prompt neither names <memory> nor guards it as a quoted record, so the
+          // block goes; it sits at historyStart, so the turns move up one
+          if (
+            fallbackMode === "persona" &&
+            memoryBlock &&
+            requestMessages[historyStart]?.content === memoryBlock
+          ) {
+            requestMessages = requestMessages.filter((_, i) => i !== historyStart);
+            turnsStart--;
           }
           continue;
         }
@@ -1239,7 +1164,6 @@ export async function generateReply(
         );
         contentText = closeTruncatedReply(contentText);
       }
-      // Before the GIFs resolve, so a GIF the plan rules out costs no lookup
       contentText = held(contentText);
 
       logger.info(tokenLogLine(res.usage));
@@ -1298,13 +1222,13 @@ export async function generateReply(
     }
     if (!mathBuffers.length && !hasSendable(replyText, stickerNames, emoteNames)) {
       logger.warn(`[replyService] Nothing to send: ${unsendable}`);
-      return { text: "", mathBuffers: [], failed: false, unsendable, ...(plan ? { plan } : {}) };
+      return { text: "", mathBuffers: [], failed: false, unsendable };
     }
   }
 
-  // One more ask at most (reAskFor), for a run of words from the bot's own recent messages or a
-  // line from the chat said back, so no word list decides it, or one of the real answers the
-  // plan showed, reused. The second answer is sent either way unless it has nothing to send.
+  // One more ask at most (reAskFor), in persona mode, for a run of words from the bot's own recent
+  // messages or a line from the chat said back, so no word list decides it, or an example reply
+  // reused. The second answer is sent either way unless it has nothing to send.
   const heard = [
     currentText,
     ...history.filter((m) => m.speaker !== "You").map((m) => m.content),
@@ -1319,7 +1243,7 @@ export async function generateReply(
     ...history.filter((m) => m.speaker === "You").map((m) => m.content),
     ...(options.recentOwn ?? []),
   ];
-  const reAsk = plan ? reAskFor(replyText, plan, own, heard) : null;
+  const reAsk = mode === "persona" ? reAskFor(replyText, own, heard, exampleReplies) : null;
   const { repeated, echoed, copied } = reAsk ?? {};
   if (reAsk) {
     logger.warn(
@@ -1327,7 +1251,7 @@ export async function generateReply(
         ? `[replyService] The reply repeats "${repeated}" from a recent message - asking again`
         : echoed
           ? "[replyService] The reply only says back a line from the chat - asking again"
-          : "[replyService] The reply reuses a real insult answer word for word - asking again",
+          : "[replyService] The reply reuses an example reply word for word - asking again",
     );
     addNote(
       repeated ? repeatNote(repeated) : echoed ? echoNote(echoed) : copyNote(copied!, own.at(-1)),
@@ -1355,7 +1279,6 @@ export async function generateReply(
     text: replyText,
     mathBuffers,
     failed: false,
-    ...(plan ? { plan } : {}),
     ...(repeated ? { repeated } : {}),
     ...(copied ? { copied } : {}),
   };

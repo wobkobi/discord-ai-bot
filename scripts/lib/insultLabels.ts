@@ -1,43 +1,35 @@
 // scripts/lib/insultLabels.ts
 // Labels how a person reacted to each insult found in an export, in two model passes. The gate
 // pass decides from the lines before and the insult alone whether it really is one, since a
-// relaxed answer makes the line look harmless; the reaction pass then reads the answer. A third
-// pass labels how they answered when chased after leaving someone on read, and a fourth what kind
-// of reply they gave to an ordinary message (the move). Each pass votes three times with the
-// items shuffled, keeps the majority, and caches what it decided; the gate over every candidate
-// line votes once first and asks three times only about the lines it passes.
+// relaxed answer makes the line look harmless; the reaction pass then reads the answer. Each pass
+// votes three times with the items shuffled, keeps the majority, and caches what it decided; the
+// gate over every candidate line votes once first and asks three times only about the lines it
+// passes.
 
 import type { AiClient } from "@/services/ai/client";
-import { INSULT_TEST } from "@/services/insultCheck";
-import {
-  INSULT_REACTIONS,
-  type InsultReaction,
-  RE_PING_REACTIONS,
-  type RePingReaction,
-  REPLY_MOVES,
-  type ReplyMove,
-} from "@/types/persona";
 import type { JSONSchema7 } from "ai";
 import { createHash } from "crypto";
 import { existsSync, readFileSync, writeFileSync } from "fs";
-import type { RePingCase } from "./followUps";
-import type { InsultIncident } from "./insultReactions";
+import { INSULT_REACTIONS, type InsultIncident, type InsultReaction } from "./insultReactions";
 import { closedObject, listOf, oneOf } from "./jsonShape";
-import type { MoveItem } from "./replyMoves";
 import { seededRandom, shuffled } from "./seededRandom";
+
+/**
+ * What counts as an insult in the gate pass. The persona sheet is drafted from the lines this
+ * passes, so the line stays fixed between runs.
+ */
+export const INSULT_TEST =
+  "Rough banter counts; a swear aimed at someone else or at a thing does not.";
 
 /** Labels insults unless --label-model names another; the chat model's setting never applies. */
 export const DEFAULT_LABEL_MODEL = "anthropic:claude-sonnet-5-5";
 /**
- * Bump when the gate or re-ping prompt changes, so their cached labels from the old wording are
- * thrown away. The reaction and move passes have their own, so a change to one of those never
- * pays for the gate again.
+ * Bump when the gate prompt changes, so its cached labels from the old wording are thrown away.
+ * The reaction pass has its own, so a change to it never pays for the gate again.
  */
 export const LABEL_PROMPT_VERSION = 2;
 /** Bump when the reaction prompt or its labels change; empties only the reaction labels. */
 export const REACTION_PROMPT_VERSION = 1;
-/** Bump when the move prompt or its labels change; empties only the move labels. */
-export const MOVE_PROMPT_VERSION = 1;
 /** Items per labelling request. */
 export const LABEL_BATCH = 40;
 /** Votes per pass; an odd count so two of three settle it. */
@@ -109,89 +101,13 @@ export function reactionSystem(name: string): string {
   ].join("\n");
 }
 
-/** How each re-ping reaction reads to the labelling model. */
-export const RE_PING_WORDS: Record<RePingReaction, string> = {
-  carryOn: "carried on as if nothing happened, with no mention of the gap",
-  annoyed: "was annoyed at being chased (told them to wait, calm down or stop pinging)",
-  explain: "explained or apologised for the gap (was busy, didn't see it)",
-};
-
-/**
- * Instructions for the re-ping pass, the same for every batch.
- * @param name - The person's username.
- * @returns The system prompt.
- */
-export function rePingSystem(name: string): string {
-  return [
-    `Each item is a moment from a Discord chat: someone replied to ${name}, ${name} left it unanswered, the same person came back at ${name}, and then ${name} answered. Each item starts with its id.`,
-    `Label how ${name} answered once chased:`,
-    ...RE_PING_REACTIONS.map((r) => `- ${r}: ${RE_PING_WORDS[r]}`),
-    `Reply with a JSON object: {"items": [{"id": "<id>", "label": "<label>"}, ...]}, one entry for every item, each with its id and one of: ${RE_PING_REACTIONS.join(", ")}.`,
-  ].join("\n");
-}
-
-/**
- * One re-ping as the labelling model reads it.
- * @param c - The case.
- * @param name - The person's username.
- * @returns The lines, the silence marked, ending with their answer.
- */
-export function rePingText(c: RePingCase, name: string): string {
-  const silence = `(${name} said nothing to this for ${Math.max(1, Math.round(c.gapMs / 60_000))} minutes)`;
-  return [
-    ...c.before.map((l) => `${l.name}: ${l.text}`),
-    silence,
-    `${c.ping.name}: ${c.ping.text}`,
-    `${name}: ${c.answer}`,
-  ].join("\n");
-}
-
-/** How each move reads to the labelling model, and in the draft evidence. */
-export const MOVE_WORDS: Record<ReplyMove, string> = {
-  straight: 'just answered or reacted to it (a bare "lol", an emoji or "true" counts here)',
-  joke: "joked (absurd, dark or silly, not at the speaker's expense)",
-  tease: "teased the speaker (a jab at them)",
-  opinion: "gave an opinion (a take, a complaint or a disagreement)",
-  warm: "was warm (hyped, kind or backing them up)",
-  dodge: "dodged (ignored the point and said their own thing)",
-};
-
-/**
- * Instructions for the move pass, the same for every batch.
- * @param name - The person's username.
- * @returns The system prompt.
- */
-export function moveSystem(name: string): string {
-  return [
-    `Each item is a moment from a Discord chat: a few lines, the last of them said to ${name}, then what ${name} said next. Each item starts with its id.`,
-    `Label the main thing ${name}'s reply does:`,
-    ...REPLY_MOVES.map((m) => `- ${m}: ${MOVE_WORDS[m]}`),
-    `When a reply does two things, pick the one it does most. A GIF, sticker or picture link is judged by what its link names; when the link says nothing, call it straight.`,
-    `Reply with a JSON object: {"items": [{"id": "<id>", "label": "<label>"}, ...]}, one entry for every item, each with its id and one of: ${REPLY_MOVES.join(", ")}.`,
-  ].join("\n");
-}
-
-/**
- * One ordinary reply as the move pass reads it.
- * @param item - The reply and the lines before it.
- * @param name - The person's username.
- * @returns "name: text" lines, their reply last.
- */
-export function moveText(item: MoveItem, name: string): string {
-  return [...item.context, item.said, { name, text: item.answer }]
-    .map((l) => `${l.name}: ${l.text}`)
-    .join("\n");
-}
-
 /** Which question a pass asks. */
-export type LabelPass = "gate" | "reaction" | "rePing" | "move";
+export type LabelPass = "gate" | "reaction";
 
 /** What each pass answers about one item, beside its id. */
 const PASS_ANSWERS: Record<LabelPass, Record<string, JSONSchema7>> = {
   gate: { insult: { type: "boolean" } },
   reaction: { label: oneOf(INSULT_REACTIONS) },
-  rePing: { label: oneOf(RE_PING_REACTIONS) },
-  move: { label: oneOf(REPLY_MOVES) },
 };
 
 /**
@@ -225,20 +141,14 @@ export interface InsultLabelCache {
   version: 1;
   /** Model that wrote the labels; another model starts a new cache. */
   model: string;
-  /** {@link LABEL_PROMPT_VERSION} the gate and re-ping labels were written under. */
+  /** {@link LABEL_PROMPT_VERSION} the gate labels were written under. */
   promptVersion: number;
   /** {@link REACTION_PROMPT_VERSION} the reaction labels were written under; absent reads as stale. */
   reactionPromptVersion: number;
-  /** {@link MOVE_PROMPT_VERSION} the move labels were written under; absent reads as stale. */
-  movePromptVersion: number;
   /** Gate results: true for an insult, false for not one. */
   gate: Record<string, boolean | null>;
   /** Reaction labels of answered insults. */
   reaction: Record<string, InsultReaction | null>;
-  /** How they answered when chased; a cache file without it reads as empty. */
-  rePing: Record<string, RePingReaction | null>;
-  /** Moves of ordinary replies; a cache file without it reads as empty. */
-  move: Record<string, ReplyMove | null>;
 }
 
 /**
@@ -252,11 +162,8 @@ export function emptyLabelCache(model: string): InsultLabelCache {
     model,
     promptVersion: LABEL_PROMPT_VERSION,
     reactionPromptVersion: REACTION_PROMPT_VERSION,
-    movePromptVersion: MOVE_PROMPT_VERSION,
     gate: {},
     reaction: {},
-    rePing: {},
-    move: {},
   };
 }
 
@@ -265,22 +172,16 @@ export function emptyLabelCache(model: string): InsultLabelCache {
  * model, else each pass whose own prompt version differs.
  * @param data - The cache's model and versions.
  * @param model - Labelling model of this run.
- * @returns The stale passes; the gate and re-ping share one version.
+ * @returns The stale passes.
  */
 function stalePasses(
-  data: Partial<
-    Pick<
-      InsultLabelCache,
-      "model" | "promptVersion" | "reactionPromptVersion" | "movePromptVersion"
-    >
-  >,
+  data: Partial<Pick<InsultLabelCache, "model" | "promptVersion" | "reactionPromptVersion">>,
   model: string,
 ): LabelPass[] {
-  if (data.model !== model) return ["gate", "reaction", "rePing", "move"];
+  if (data.model !== model) return ["gate", "reaction"];
   return [
-    ...(data.promptVersion !== LABEL_PROMPT_VERSION ? (["gate", "rePing"] as const) : []),
+    ...(data.promptVersion !== LABEL_PROMPT_VERSION ? (["gate"] as const) : []),
     ...(data.reactionPromptVersion !== REACTION_PROMPT_VERSION ? (["reaction"] as const) : []),
-    ...(data.movePromptVersion !== MOVE_PROMPT_VERSION ? (["move"] as const) : []),
   ];
 }
 
@@ -306,7 +207,7 @@ export function readLabelCache(
       cause: err,
     });
   }
-  const { gate, reaction, rePing, move } = data;
+  const { gate, reaction } = data;
   if (
     data.version !== 1 ||
     typeof gate !== "object" ||
@@ -334,21 +235,7 @@ export function readLabelCache(
       if (value === null || INSULT_REACTIONS.includes(value)) cache.reaction[key] = value;
     }
   }
-  if (!stale.includes("rePing") && typeof rePing === "object" && rePing) {
-    for (const [key, value] of Object.entries(rePing)) {
-      if (value === null || RE_PING_REACTIONS.includes(value)) cache.rePing[key] = value;
-    }
-  }
-  if (!stale.includes("move") && typeof move === "object" && move) {
-    for (const [key, value] of Object.entries(move)) {
-      if (value === null || REPLY_MOVES.includes(value)) cache.move[key] = value;
-    }
-  }
-  const size =
-    Object.keys(cache.gate).length +
-    Object.keys(cache.reaction).length +
-    Object.keys(cache.rePing).length +
-    Object.keys(cache.move).length;
+  const size = Object.keys(cache.gate).length + Object.keys(cache.reaction).length;
   const lost = stale.filter((pass) => Object.keys(data[pass] ?? {}).length > 0);
   const dropped = lost.length ? `; ${lost.join(", ")} labels from an older prompt dropped` : "";
   return { cache, note: `${size} cached labels${dropped}` };
@@ -677,7 +564,6 @@ function resetStaleCache(cache: InsultLabelCache, model: string): void {
   for (const pass of stale) Object.assign(cache, { [pass]: fresh[pass] });
   cache.promptVersion = fresh.promptVersion;
   cache.reactionPromptVersion = fresh.reactionPromptVersion;
-  cache.movePromptVersion = fresh.movePromptVersion;
 }
 
 /**
@@ -787,163 +673,6 @@ export async function labelInsults(
     return settle(label, "labelled");
   });
   return { labels, status, counts };
-}
-
-/** {@link labelRePings}' result. */
-export interface RePingLabelResult {
-  /** One per case, in order: the label, or null when it had no majority or a call failed. */
-  labels: Array<RePingReaction | null>;
-  counts: PassCounts;
-  /** Whether a call threw after the client's own retries, leaving labels missing. */
-  failed: boolean;
-}
-
-/**
- * Label how the person answered each time they were chased after leaving someone, with the
- * same voting and cache as {@link labelInsults}; the key holds the pass name, so these entries
- * never meet the insult ones.
- * @param cases - The person's {@link RePingCase} list, in order.
- * @param ai - Client.
- * @param options - Person, model, seed and cache.
- * @returns A label per case, the counts to log, and whether a call failed.
- */
-export async function labelRePings(
-  cases: readonly RePingCase[],
-  ai: AiClient,
-  options: InsultLabelOptions,
-): Promise<RePingLabelResult> {
-  const { name, model, seed, cache } = options;
-  if (cache) resetStaleCache(cache, model);
-  const keys = cases.map((c) => itemKey("rePing", name, rePingText(c, name)));
-  const items = new Map<string, string>();
-  cases.forEach((c, i) => items.set(keys[i]!, rePingText(c, name)));
-  const pass = await runPass(
-    {
-      ai,
-      model,
-      pass: "rePing",
-      system: rePingSystem(name),
-      seed,
-      batch: options.batch ?? LABEL_BATCH,
-      read: (e) =>
-        RE_PING_REACTIONS.includes(e.label as RePingReaction)
-          ? (e.label as RePingReaction)
-          : undefined,
-      ...(cache ? { cache: cache.rePing } : {}),
-    },
-    items,
-  );
-  return {
-    labels: keys.map((k) => pass.results.get(k) ?? null),
-    counts: pass.counts,
-    failed: pass.failed,
-  };
-}
-
-/** {@link labelMoves}' result. */
-export interface MoveLabelResult {
-  /** One per item, in order: the move, or null when it had no majority or a call failed. */
-  labels: Array<ReplyMove | null>;
-  counts: PassCounts;
-  /** Whether a call threw after the client's own retries, leaving labels missing. */
-  failed: boolean;
-}
-
-/**
- * Label the move of each ordinary reply, with the same voting and cache as {@link labelInsults}.
- * @param items - The replies, as {@link MoveItem}s.
- * @param ai - Client.
- * @param options - Person, model, seed and cache.
- * @returns A label per item, the counts to log, and whether a call failed.
- */
-export async function labelMoves(
-  items: readonly MoveItem[],
-  ai: AiClient,
-  options: InsultLabelOptions,
-): Promise<MoveLabelResult> {
-  const { name, model, seed, cache } = options;
-  if (cache) resetStaleCache(cache, model);
-  const keys = items.map((it) => itemKey("move", name, moveText(it, name)));
-  const texts = new Map<string, string>();
-  items.forEach((it, i) => texts.set(keys[i]!, moveText(it, name)));
-  const pass = await runPass(
-    {
-      ai,
-      model,
-      pass: "move",
-      system: moveSystem(name),
-      seed,
-      batch: options.batch ?? LABEL_BATCH,
-      read: (e) =>
-        REPLY_MOVES.includes(e.label as ReplyMove) ? (e.label as ReplyMove) : undefined,
-      ...(cache ? { cache: cache.move } : {}),
-    },
-    texts,
-  );
-  return {
-    labels: keys.map((k) => pass.results.get(k) ?? null),
-    counts: pass.counts,
-    failed: pass.failed,
-  };
-}
-
-/** {@link moveAgreement}'s result. */
-export interface MoveAgreement {
-  /** Items both runs labelled. */
-  n: number;
-  /** Share of those the two runs labelled differently. */
-  disagree: number;
-  /** Pairs of moves the runs swapped, either way round, most often first. */
-  pairs: Array<{ a: ReplyMove; b: ReplyMove; count: number }>;
-  /** Counts of both runs together, to price the check. */
-  calls: number;
-  /** Whether a call threw, leaving the comparison partial. */
-  failed: boolean;
-}
-
-/**
- * Label the same replies twice under different seeds, each run with its own empty cache so
- * nothing is read from or written to the real one, and compare the two: a high disagreement
- * says the labels can't be told apart reliably and two of them should merge.
- * @param items - The replies.
- * @param ai - Client.
- * @param options - Person, model and seed; any cache given is ignored.
- * @returns The share that disagreed and the most-confused pairs.
- */
-export async function moveAgreement(
-  items: readonly MoveItem[],
-  ai: AiClient,
-  options: InsultLabelOptions,
-): Promise<MoveAgreement> {
-  const run = (tag: string): Promise<MoveLabelResult> =>
-    labelMoves(items, ai, {
-      ...options,
-      seed: `${options.seed}:${tag}`,
-      cache: emptyLabelCache(options.model),
-    });
-  const first = await run("a");
-  const second = first.failed ? undefined : await run("b");
-  const pairs = new Map<string, { a: ReplyMove; b: ReplyMove; count: number }>();
-  let n = 0;
-  let differ = 0;
-  first.labels.forEach((a, i) => {
-    const b = second?.labels[i];
-    if (!a || !b) return;
-    n++;
-    if (a === b) return;
-    differ++;
-    const [x, y] = REPLY_MOVES.filter((m) => m === a || m === b) as [ReplyMove, ReplyMove];
-    const pair = pairs.get(`${x}/${y}`) ?? { a: x, b: y, count: 0 };
-    pair.count++;
-    pairs.set(`${x}/${y}`, pair);
-  });
-  return {
-    n,
-    disagree: n ? differ / n : 0,
-    pairs: [...pairs.values()].sort((p, q) => q.count - p.count),
-    calls: first.counts.calls + (second?.counts.calls ?? 0),
-    failed: first.failed || !!second?.failed,
-  };
 }
 
 /**

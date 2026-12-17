@@ -6,7 +6,7 @@ import { getOptional } from "@/utils/env";
 
 /**
  * - finetune: FINE_TUNED_MODEL_NAME with the short system prompt it was trained on.
- * - persona: the base model with the persona description and clone style samples.
+ * - persona: the base model with the persona sheet and examples of the clone's real replies.
  * - plain: the base model with neither.
  */
 export type BotMode = "finetune" | "persona" | "plain";
