@@ -13,6 +13,12 @@ import {
 import { toApiFailure, type ApiFailure } from "@/services/ai/failure";
 import { isLocalModel, providerLabel } from "@/services/ai/providers";
 import {
+  createSwearMask,
+  maskMessages,
+  SWEAR_TOKEN_NOTE,
+  unmaskText,
+} from "@/services/ai/slur/slurTokens";
+import {
   cloneDisplayName,
   cloneNameUses,
   cloneUserId,
@@ -129,6 +135,17 @@ export function copyNote(line: string, last?: string): string {
 
 /** One entry of the request's messages array, text-only or multimodal. */
 type RequestMessage = PromptMessage;
+
+/**
+ * Add a note about swear tokens to the first system message, so the model knows how to use them.
+ * @param messages - Masked request messages.
+ * @returns The messages with the note added.
+ */
+function withSwearNote(messages: RequestMessage[]): RequestMessage[] {
+  const [first, ...rest] = messages;
+  if (first?.role !== "system" || typeof first.content !== "string") return messages;
+  return [{ ...first, content: `${first.content}\n\n${SWEAR_TOKEN_NOTE}` }, ...rest];
+}
 
 /**
  * The log line for one completion's token counts. Cache counts show whether the fixed prefix
@@ -1019,7 +1036,7 @@ export async function generateReply(
   // Single completion call, parameterised by model so the fallback can retry explicitly.
   // An expanded request doubles the token cap and uses the model's retry effort (see
   // modelTraits), so less of the budget goes on hidden thinking before any text is written.
-  const requestCompletion = (
+  const requestCompletion = async (
     model: string,
     requestMessages: RequestMessage[],
     expanded: boolean,
@@ -1027,9 +1044,11 @@ export async function generateReply(
     const traits = modelTraits(model);
     const cap = traits.reasoning ? REASONING_MAX_COMPLETION_TOKENS : MAX_COMPLETION_TOKENS;
     const effort = expanded ? traits.retryEffort : traits.defaultEffort;
-    return ai.complete({
+    const mask = model === baseModel ? createSwearMask() : null;
+    const sent = mask ? withSwearNote(maskMessages(requestMessages, mask)) : requestMessages;
+    const res = await ai.complete({
       model,
-      messages: requestMessages,
+      messages: sent,
       maxTokens: expanded ? cap * 2 : cap,
       ...(traits.temperature ? { temperature: 0.8 } : {}),
       ...(effort ? { effort } : {}),
@@ -1040,6 +1059,7 @@ export async function generateReply(
       cachePrefix: true,
       cacheSystemCount: fixedSystemCount,
     });
+    return mask ? { ...res, text: unmaskText(res.text, mask) } : res;
   };
 
   // Switched to the base model for the rest of the reply once the fine-tuned one is missing,
