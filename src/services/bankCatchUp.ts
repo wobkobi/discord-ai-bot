@@ -69,10 +69,14 @@ function snowflakeAt(ms: number): string {
  * @returns The message as the export would have it.
  */
 export function toDceMessage(msg: Message): DceMessage {
-  const mentions = [...msg.mentions.users.values()].map((u) => ({ id: u.id, name: u.username }));
+  const mentions = [...msg.mentions.users.values()].map((u) => ({
+    id: u.id,
+    name: u.username,
+    isBot: u.bot,
+  }));
   for (const [, id] of msg.content.matchAll(/<@!?(\d+)>/g)) {
     const user = id && !mentions.some((m) => m.id === id) ? msg.client.users.cache.get(id) : null;
-    if (user) mentions.push({ id: user.id, name: user.username });
+    if (user) mentions.push({ id: user.id, name: user.username, isBot: user.bot });
   }
   let type = "Other";
   if (msg.type === MessageType.Default) type = "Default";

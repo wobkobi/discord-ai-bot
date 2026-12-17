@@ -13,7 +13,7 @@ export interface DceMessage {
   timestamp: string;
   content: string;
   author: { id: string; name: string; nickname?: string; isBot?: boolean };
-  mentions?: Array<{ id: string; name: string; nickname?: string }>;
+  mentions?: Array<{ id: string; name: string; nickname?: string; isBot?: boolean }>;
   reference?: { messageId?: string | null } | null;
   /** Kept only when the parser is asked for them; see {@link DceExportParser}. */
   attachments?: Array<{ url: string; fileName: string }>;
@@ -264,7 +264,12 @@ function slimMessage(raw: DceMessage, options: DceParserOptions): DceMessage {
       nickname: raw.author.nickname,
       isBot: raw.author.isBot,
     },
-    mentions: raw.mentions?.map((m) => ({ id: m.id, name: m.name, nickname: m.nickname })),
+    mentions: raw.mentions?.map((m) => ({
+      id: m.id,
+      name: m.name,
+      nickname: m.nickname,
+      isBot: m.isBot,
+    })),
     reference: raw.reference?.messageId ? { messageId: raw.reference.messageId } : null,
   };
 }
@@ -409,11 +414,22 @@ export function resolveTarget(exports: DceExport[], who: string): { id: string; 
 }
 
 /**
+ * Whether a message mentions a bot.
+ * @param m - A message.
+ * @returns True when one of its mentions is a bot.
+ */
+function mentionsBot(m: DceMessage): boolean {
+  return m.mentions?.some((u) => u.isBot) ?? false;
+}
+
+/**
  * Build the person's exchanges from one channel. Messages of theirs under `burstGapMs` apart form
  * one reply, joined with newlines. Context is the message the burst replied to, else up to
  * `maxContext` messages from others just before it, within `contextWindowMs` and after their own
- * previous message. Bot messages count only when the burst replies to one; a link bot's repost
- * marked `from @Name` counts as that person's. Empty, link-only or over-limit bursts are dropped.
+ * previous message. Other bot messages are skipped; a link bot's repost marked `from @Name` counts
+ * as that person's. A burst aimed at a bot (replying to one, mentioning one, or answering a
+ * message that mentions one) is dropped: what people say to a bot, test lines included, isn't
+ * how they talk to friends. Empty, link-only or over-limit bursts are dropped too.
  * @param channel - One parsed export file.
  * @param targetId - The person's user ID.
  * @param options - Grouping and filter limits.
@@ -495,7 +511,12 @@ export function buildExchanges(
       .filter(Boolean)
       .join("\n");
     const withoutLinks = reply.replace(URL_RE, "").trim();
+    const toBot =
+      (replied !== undefined && replied.author.isBot) ||
+      burst.some(mentionsBot) ||
+      (answered !== undefined && mentionsBot(answered));
     if (
+      !toBot &&
       withoutLinks.length >= options.minReplyChars &&
       reply.length <= options.maxReplyChars &&
       !first.author.isBot
