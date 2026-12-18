@@ -2452,6 +2452,7 @@ async function checkFineTunedModel(): Promise<void> {
     FINE_TUNED_MODEL_NAME: process.env.FINE_TUNED_MODEL_NAME,
     FINE_TUNED_SUPPORTS_VISION: process.env.FINE_TUNED_SUPPORTS_VISION,
     AI_MODEL: process.env.AI_MODEL,
+    CUSTOM_AI_BASE_URL: process.env.CUSTOM_AI_BASE_URL,
   };
   process.env.BOT_MODE = "finetune";
   process.env.FINE_TUNE_NAME = "Kate";
@@ -2486,6 +2487,41 @@ async function checkFineTunedModel(): Promise<void> {
       "the fallback request swaps the training-line prompt for the base model's",
       systemOf(missing.requests[0]).startsWith(trainingLine) &&
         systemOf(missing.requests[1]).startsWith("You are Clone, hanging out"),
+    );
+
+    // A self-hosted fine-tune on the custom provider
+    process.env.FINE_TUNED_MODEL_NAME = "custom:aidan-persona";
+    process.env.CUSTOM_AI_BASE_URL = "http://127.0.0.1:9/v1";
+    check(
+      "openai",
+      "a provider-prefixed fine-tune name is used as given",
+      replyModels().model === "custom:aidan-persona",
+    );
+    const local = await replyAfterFailures([]);
+    const localBody = local.bodies[0];
+    const localMessages = (localBody?.messages ?? []) as { content: unknown }[];
+    check(
+      "openai",
+      "a self-hosted fine-tune gets flat string content and no memory block",
+      !local.failed &&
+        localBody?.model === "aidan-persona" &&
+        localMessages.every((m) => typeof m.content === "string") &&
+        !JSON.stringify(localMessages).includes("<memory>"),
+    );
+    // The fine-tune request allows one retry, so two connection failures exhaust it
+    const down = await replyAfterFailures([{ network: true }, { network: true }]);
+    check(
+      "openai",
+      "an unreachable self-hosted fine-tune falls back to the base model",
+      !down.failed &&
+        down.bodies.at(-1)?.model === "gpt-4o" &&
+        systemOf(down.requests.at(-1)).startsWith("You are Clone, hanging out"),
+    );
+    const unknownModel = await replyAfterFailures([{ status: 404 }]);
+    check(
+      "openai",
+      "a self-hosted server that doesn't serve the model falls back to the base model",
+      !unknownModel.failed && unknownModel.bodies.at(-1)?.model === "gpt-4o",
     );
   } finally {
     for (const [key, value] of Object.entries(saved)) {
@@ -2634,6 +2670,7 @@ function checkFineTunePrompt(): void {
       "fine-tune prompt opens with the training line, without persona, length rule or guide",
       system.startsWith("You are a chatbot that replies in the style of Kate.\n") &&
         !system.includes("<persona>") &&
+        !system.includes("<memory>") &&
         !system.includes("Length:") &&
         !system.includes("**bold**") &&
         !system.includes("\\[ ... \\]"),

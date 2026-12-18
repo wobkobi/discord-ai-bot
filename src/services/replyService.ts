@@ -11,7 +11,7 @@ import {
   type PromptMessage,
 } from "@/services/ai/client";
 import { toApiFailure, type ApiFailure } from "@/services/ai/failure";
-import { isLocalModel, providerLabel } from "@/services/ai/providers";
+import { isLocalModel, PROVIDER_IDS, providerLabel } from "@/services/ai/providers";
 import {
   createSwearMask,
   maskMessages,
@@ -418,16 +418,39 @@ function extractFormulas(reply: string): { text: string; formulas: string[] } {
 export const DEFAULT_MODEL = "openai:gpt-6-luna";
 
 /**
- * The model replies come from: AI_MODEL, or in fine-tune mode the OpenAI fine-tune.
+ * The model replies come from: AI_MODEL, or in fine-tune mode FINE_TUNED_MODEL_NAME. A name
+ * with a provider prefix (`custom:aidan-persona` on a self-hosted server) is used as given; a
+ * bare name is an OpenAI ft: id.
  * @returns The model string, and the base model the fine-tune falls back to.
  */
 export function replyModels(): { model: string; baseModel: string } {
   const baseModel = getOptional("AI_MODEL", DEFAULT_MODEL);
   if (getBotMode() !== "finetune") return { model: baseModel, baseModel };
-  // Fine-tunes live on OpenAI, so the name is a bare ft: id; a provider prefix written anyway
-  // is dropped rather than doubled into a model that 404s on every reply
-  const fineTune = getRequired("FINE_TUNED_MODEL_NAME").replace(/^openai:/i, "");
-  return { model: `openai:${fineTune}`, baseModel };
+  const fineTune = getRequired("FINE_TUNED_MODEL_NAME").trim();
+  // An ft: id holds colons of its own, so only a known provider counts as a prefix
+  const prefixed = PROVIDER_IDS.some((id) => fineTune.toLowerCase().startsWith(`${id}:`));
+  return { model: prefixed ? fineTune : `openai:${fineTune}`, baseModel };
+}
+
+/**
+ * Per-try timeout for a self-hosted fine-tune. The NAS loads the model on demand (about 9 s
+ * cold) and an 8B model answers a fine-tune prompt in a few seconds more, so anything past
+ * this means the server is down or stuck and the base model should answer instead.
+ */
+const LOCAL_FINE_TUNE_TIMEOUT_MS = 45 * 1000;
+
+/**
+ * Join a text-only content array into one string, parts separated by newlines. A self-hosted
+ * fine-tune was trained on exactly that form (build-training-set.ts flattens the same way), so
+ * sending parts would change the tokens it sees. Content holding an image is left as parts.
+ * @param messages - Request messages.
+ * @returns The messages with text-only arrays flattened.
+ */
+function flattenTextContent(messages: readonly RequestMessage[]): RequestMessage[] {
+  return messages.map((m): RequestMessage => {
+    if (typeof m.content === "string" || !m.content.every((p) => p.type === "text")) return m;
+    return { ...m, content: m.content.map((p) => (p.type === "text" ? p.text : "")).join("\n") };
+  });
 }
 
 /**
@@ -688,9 +711,9 @@ export function exampleQuery(
 /**
  * Generate an AI reply given the conversation context and extracted inputs. Message order: static
  * system message (the cached prefix), per-guild emote roster, dynamic system message (time,
- * interjection), in persona mode the examples, then memory (outside persona mode) and channel
+ * interjection), in persona mode the examples, then memory (plain mode only) and channel
  * history as quoted user messages, then the thread. Prompts are rebuilt for {@link getFineTuneFallbackMode}
- * when a missing fine-tune forces the base model.
+ * when a missing or unreachable fine-tune forces the base model.
  * @param convoHistory - Map of message IDs to ChatMessage for the current thread.
  * @param currentId - Discord message ID of the latest user message.
  * @param ai - Client for the completion and the persona example query.
@@ -897,9 +920,10 @@ export async function generateReply(
   // Everything from here to the current turn is optional context a retry can cut
   const historyStart = messages.length;
   // Persona mode leaves long-term memory out: a friend goes on the chat in front of them, and
-  // old conversations brought up out of nowhere read as creepy
+  // old conversations brought up out of nowhere read as creepy. Fine-tune mode does too, as its
+  // training requests never held a memory block.
   const memoryBlock =
-    mode === "persona"
+    mode !== "plain"
       ? null
       : renderMemory(userMemory.get(userId) ?? [], {
           userName,
@@ -930,7 +954,7 @@ export async function generateReply(
     });
   }
 
-  let turnsStart = messages.length;
+  const turnsStart = messages.length;
   for (const { role, content } of chain.turns) {
     messages.push({ role, content });
   }
@@ -973,10 +997,16 @@ export async function generateReply(
     const cap = traits.reasoning ? REASONING_MAX_COMPLETION_TOKENS : MAX_COMPLETION_TOKENS;
     const effort = expanded ? traits.retryEffort : traits.defaultEffort;
     const mask = model === baseModel ? createSwearMask() : null;
-    const sent = mask ? withSwearNote(maskMessages(requestMessages, mask)) : requestMessages;
+    const masked = mask ? withSwearNote(maskMessages(requestMessages, mask)) : requestMessages;
+    const local = isLocalModel(model);
+    // A self-hosted fine-tune gets a short budget and one retry, so a NAS that is down or stuck
+    // hands over to the base model in under a minute instead of after four ten-minute tries
     const res = await ai.complete({
       model,
-      messages: sent,
+      messages: local ? flattenTextContent(masked) : masked,
+      ...(local && model !== baseModel
+        ? { timeoutMs: LOCAL_FINE_TUNE_TIMEOUT_MS, maxRetries: 1 }
+        : {}),
       maxTokens: expanded ? cap * 2 : cap,
       ...(traits.temperature ? { temperature: 0.8 } : {}),
       ...(effort ? { effort } : {}),
@@ -990,8 +1020,8 @@ export async function generateReply(
     return mask ? { ...res, text: unmaskText(res.text, mask) } : res;
   };
 
-  // Switched to the base model for the rest of the reply once the fine-tuned one is missing,
-  // so a GIF re-roll does not pay for another model_not_found round trip
+  // Switched to the base model for the rest of the reply once the fine-tuned one is missing or
+  // down, so a GIF re-roll does not pay for another failed round trip
   let activeModel = modelName;
   const gifDeadline = Date.now() + GIF_LOOKUP_BUDGET_MS;
 
@@ -1012,12 +1042,26 @@ export async function generateReply(
         res = await requestCompletion(activeModel, requestMessages, expanded);
       } catch (err: unknown) {
         const failure = toApiFailure(err);
+        // A self-hosted fine-tune also falls back when its server can't be reached or fails:
+        // the NAS being off or busy shouldn't cost the reply. A 404 there is a model name the
+        // server doesn't serve.
+        const unreachable =
+          isLocalModel(activeModel) &&
+          (failure.status === 404 ||
+            KNOWN_FAILURES.some(
+              (entry) =>
+                (entry.reason === "network fault" || entry.reason === "provider server error") &&
+                entry.test(failure),
+            ));
         // Fall back to the base model rather than recursing into generateReply, which
         // would re-select the same missing fine-tuned model from env and loop forever
-        if (activeModel !== baseModel && failure.code === "model_not_found") {
+        if (activeModel !== baseModel && (failure.code === "model_not_found" || unreachable)) {
           const fallbackMode = getFineTuneFallbackMode();
+          const why = unreachable
+            ? `unreachable (status=${failure.status || "-"} code=${failure.code || "-"} ${failure.message})`
+            : "not found";
           logger.error(
-            `[replyService] Fine-tuned model not found: ${activeModel} - falling back to ${baseModel} in ${fallbackMode} mode`,
+            `[replyService] Fine-tuned model ${why}: ${activeModel} - falling back to ${baseModel} in ${fallbackMode} mode`,
           );
           activeModel = baseModel;
           // The training-line prompt means nothing to the base model, so the static system
@@ -1028,16 +1072,7 @@ export async function generateReply(
           requestMessages = requestMessages.map((message, i): RequestMessage =>
             i === 0 ? { role: "system", content: staticPrompt } : message,
           );
-          // The persona prompt neither names <memory> nor guards it as a quoted record, so the
-          // block goes; it sits at historyStart, so the turns move up one
-          if (
-            fallbackMode === "persona" &&
-            memoryBlock &&
-            requestMessages[historyStart]?.content === memoryBlock
-          ) {
-            requestMessages = requestMessages.filter((_, i) => i !== historyStart);
-            turnsStart--;
-          }
+          // Fine-tune requests carry no <memory> block, so nothing else needs removing
           continue;
         }
         const reason = KNOWN_FAILURES.find((entry) => entry.test(failure))?.reason;

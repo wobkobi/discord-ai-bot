@@ -25,3 +25,6 @@ logs/
 # Per-bot config is read from data/ in the container, so local copies stay out.
 src/config/*.json
 !src/config/persona.example.json
+
+# Python training tools, run on a PC, never in the bot
+training
