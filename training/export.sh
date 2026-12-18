@@ -13,6 +13,20 @@ py="$work/.venv-convert/Scripts/python.exe"
 quantize="$work/bin/llama-quantize.exe"
 [ -x "$quantize" ] || quantize="$work/bin/llama-quantize"
 mkdir -p "$work/gguf"
+# transformers 5 saves the tokenizer config as a plain PreTrainedTokenizer with from_slow set,
+# which the converter's transformers 4 tries to rebuild from a sentencepiece file Llama 3 doesn't
+# have. The tokenizer itself is the fast one in tokenizer.json, so say so.
+"$py" - "$merged/tokenizer_config.json" <<'PY'
+import json, sys
+path = sys.argv[1]
+with open(path, encoding="utf-8") as f:
+    cfg = json.load(f)
+cfg["tokenizer_class"] = "PreTrainedTokenizerFast"
+for key in ("from_slow", "backend"):
+    cfg.pop(key, None)
+with open(path, "w", encoding="utf-8") as f:
+    json.dump(cfg, f, indent=2, ensure_ascii=False)
+PY
 "$py" "$work/llama.cpp/convert_hf_to_gguf.py" "$merged" --outtype f16 --outfile "$work/gguf/$name-f16.gguf"
 "$quantize" "$work/gguf/$name-f16.gguf" "$work/gguf/$name.gguf" Q4_K_M
 rm "$work/gguf/$name-f16.gguf"

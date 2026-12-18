@@ -42,3 +42,4 @@ Thumbs.db
 codebase.md
 
 __pycache__/
+unsloth_compiled_cache/
