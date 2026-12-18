@@ -146,7 +146,7 @@ import {
   tokenLogLine,
 } from "@/services/replyService";
 import { onTopicTest, pickTopicNotes } from "@/services/topicNotes";
-import { migrateUserMemoryFiles } from "@/store/userMemory";
+import { migrateUserMemoryFiles, userMemory } from "@/store/userMemory";
 import type { Block } from "@/types/block";
 import type { ChatMessage } from "@/types/chat";
 import type { GeneralMemoryEntry } from "@/types/memory";
@@ -2507,7 +2507,14 @@ async function checkFineTunedModel(): Promise<void> {
       "a provider-prefixed fine-tune name is used as given",
       replyModels().model === "custom:alice-persona",
     );
+    // A stored memory for the fixture user, so leaving it out is something the request does
+    const savedMemory = userMemory.get("0");
+    userMemory.set("0", [
+      { timestamp: Date.now() - 86_400_000, role: "user", name: "alice", content: "i own a boat" },
+    ]);
     const local = await replyAfterFailures([]);
+    if (savedMemory === undefined) userMemory.delete("0");
+    else userMemory.set("0", savedMemory);
     const localBody = local.bodies[0];
     const localMessages = (localBody?.messages ?? []) as { role: string; content: unknown }[];
     check(

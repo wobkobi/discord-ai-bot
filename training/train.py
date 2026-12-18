@@ -65,8 +65,8 @@ def main() -> None:
     def render(rows: list[dict]) -> Dataset:
         texts = [tok.apply_chat_template(r["messages"], tokenize=False) for r in rows]
         # A record past MAX_LEN would be cut from the end, which is the reply the loss falls on,
-        # so it is dropped whole instead
-        kept = [t for t in texts if len(tok(t, add_special_tokens=False).input_ids) <= MAX_LEN]
+        # so it is dropped whole instead. One token spare in case the trainer adds a second BOS.
+        kept = [t for t in texts if len(tok(t, add_special_tokens=False).input_ids) < MAX_LEN]
         if len(kept) < len(texts):
             print(f"dropped {len(texts) - len(kept)} records over {MAX_LEN} tokens")
         return Dataset.from_dict({"text": kept})
