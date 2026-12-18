@@ -11,10 +11,7 @@ import {
   type FollowUpDepth,
   type FollowUpOutcome,
   type FollowUps,
-  RE_PING_REACTIONS,
-  RE_PING_WINDOW_MS,
-  type RePingReaction,
-  type Shares,
+  LEFT_WINDOW_MS,
 } from "@/types/persona";
 
 /**
@@ -63,16 +60,10 @@ interface Entry {
 }
 
 /**
- * An entry untouched this long is dropped: the run has long expired, and someone coming back
- * after it is not chasing a message left on read.
+ * An entry untouched this long is dropped: the run has long expired, and a message left on read
+ * that long ago no longer makes the next one answered.
  */
-const STALE_MS = Math.max(FOLLOW_UP_RUN_GAP_MS, RE_PING_WINDOW_MS);
-
-/**
- * Least time between a left message and the next for the next to read as a chase. Quicker, it
- * is a double-text, which the builder merges into the left message instead of measuring.
- */
-export const RE_PING_MIN_GAP_MS = 30_000;
+const STALE_MS = Math.max(FOLLOW_UP_RUN_GAP_MS, LEFT_WINDOW_MS);
 
 /** Most entries kept; past it the least recently touched go first. */
 const MAX_ENTRIES = 5000;
@@ -197,39 +188,15 @@ export function resetConversationState(): void {
   entries.clear();
 }
 
-/**
- * Draw one key at its share. Shares that fall short of 1 leave the rest to the last key.
- * @param shares - Share of each key.
- * @param keys - The keys, in a fixed order so a seeded draw repeats.
- * @param rng - Random source in [0, 1).
- * @returns The key drawn.
- */
-function drawShare<K extends string>(
-  shares: Record<K, number>,
-  keys: readonly K[],
-  rng: () => number,
-): K {
-  let roll = rng();
-  for (const key of keys) {
-    roll -= shares[key];
-    if (roll < 0) return key;
-  }
-  return keys.at(-1)!;
-}
-
 /** What {@link rollFollowUp} draws from. */
 export interface FollowUpInput {
   kind: PingKind;
   /** The person's measured follow-ups; none answers everything. */
   followUps?: FollowUps;
-  /** How they answer a chase; none carries on. */
-  rePing?: Shares<RePingReaction>;
   /** Times in a row the bot has already answered this person. */
   run: number;
   /** Whether the bot left this person's last message unanswered. */
   left: boolean;
-  /** Time from the left message to this one; none counts as long enough to be a chase. */
-  sinceLeftMs?: number;
 }
 
 /** What the bot does with one message. */
@@ -237,19 +204,16 @@ export interface FollowUpDecision {
   outcome: FollowUpAction;
   /** The depth bucket the message falls in. */
   depth: FollowUpDepth;
-  /** How to answer, when the message chases one the bot left. */
-  rePing?: RePingReaction;
 }
 
 /**
  * Decide whether the bot answers a message or leaves it, at the person's measured rates. A reply
  * ping or a DM is left at the "left" share for its depth (the overall one when that bucket has
  * none); a typed @ is always answered. A message straight after a left one is always answered,
- * so nobody is left twice running, with a re-ping drawn from their shares once it comes
- * {@link RE_PING_MIN_GAP_MS} or more after the left one.
+ * so nobody is left twice running.
  * @param input - The message kind, the measured rates and where the person stands.
  * @param rng - Random source in [0, 1), swappable for tests.
- * @returns The outcome, its depth and any re-ping.
+ * @returns The outcome and its depth.
  */
 export function rollFollowUp(
   input: FollowUpInput,
@@ -257,14 +221,7 @@ export function rollFollowUp(
 ): FollowUpDecision {
   const depth = followUpDepth(input.run + 1);
   if (!input.followUps) return { outcome: "answered", depth };
-  if (input.left) {
-    if ((input.sinceLeftMs ?? Infinity) < RE_PING_MIN_GAP_MS) return { outcome: "answered", depth };
-    const rePing = input.rePing
-      ? drawShare(input.rePing.shares, RE_PING_REACTIONS, rng)
-      : "carryOn";
-    return { outcome: "answered", depth, rePing };
-  }
-  if (input.kind === "typed") return { outcome: "answered", depth };
+  if (input.left || input.kind === "typed") return { outcome: "answered", depth };
   const shares = input.followUps.byDepth[depth]?.shares ?? input.followUps.shares;
   return { outcome: rng() < shares.left ? "left" : "answered", depth };
 }

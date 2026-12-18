@@ -6,6 +6,7 @@
 import { GeneralMemoryEntry } from "@/types/memory";
 import type { StyleRules } from "@/types/persona";
 import { INLINE_SENTENCE_BREAK_RE, type TypingStats } from "@/utils/dceExchanges";
+import { mapOutsideCode } from "@/utils/discordHelpers";
 import { DateTime } from "luxon";
 
 /** Longest user message kept in long-term memory, in characters. */
@@ -792,6 +793,73 @@ export function matchCapitalStart(
     last = m.index + m[0].length;
   }
   return out + setLines(text.slice(last), last > 0);
+}
+
+/** Spans emoji stripping leaves alone inside prose: links and bracketed tags such as [REACT: x]. */
+const EMOJI_PROTECTED_RE = /https?:\/\/\S+|\[[^\]\n]*\]/g;
+
+/**
+ * A :shortcode: as the model writes one. It must start with a letter, so a time such as
+ * "12:30:45" is never one, and must not touch a word character on either side, so the colons
+ * in "ratio:lol: ok" are punctuation and not an emote.
+ */
+const SHORTCODE = String.raw`(?<!\w):[A-Za-z_][\w~-]*:(?!\w)`;
+
+/**
+ * An emoji as the model writes it: a pictograph with its skin tone, variation selector and
+ * joined parts, a flag's pair of regional indicators, a live emote tag, or a :shortcode:. The
+ * copyright, registered and trademark signs and the "\u203C" and "\u2049" marks count as pictographs in
+ * Unicode but are typed as punctuation, so they stay.
+ */
+const EMOJI_RE = new RegExp(
+  String.raw`(?![\u00A9\u00AE\u2122\u203C\u2049])\p{Extended_Pictographic}(?:\p{Emoji_Modifier}|\uFE0F|\u200D\p{Extended_Pictographic})*|\p{Regional_Indicator}{2}|<a?:\w+:\d+>|${SHORTCODE}`,
+  "gu",
+);
+
+/**
+ * Apply a transform to the prose of a reply outside the given spans, leaving each span as is.
+ * @param text - Prose, with code already set aside.
+ * @param spans - The spans to leave alone; a global pattern.
+ * @param transform - Rewrites one stretch between spans.
+ * @returns The text with every stretch between spans transformed.
+ */
+function mapOutside(text: string, spans: RegExp, transform: (part: string) => string): string {
+  let out = "";
+  let last = 0;
+  for (const m of text.matchAll(spans)) {
+    out += transform(text.slice(last, m.index)) + m[0];
+    last = m.index + m[0].length;
+  }
+  return out + transform(text.slice(last));
+}
+
+/**
+ * Tidy the gaps a removal left in a stretch of prose: doubled spaces and spaces before a line
+ * break go, and so do runs of blank lines. A space at either end stays, as it may sit against
+ * code or a link.
+ * @param part - The prose after the removal.
+ * @returns The tidied prose.
+ */
+function tidyGaps(part: string): string {
+  return part
+    .replace(/[ \t]{2,}/g, " ")
+    .replace(/[ \t]+(?=\n)/g, "")
+    .replace(/\n{3,}/g, "\n\n");
+}
+
+/**
+ * Strip every emoji from a reply outside code, links and tags, tidying the gaps left in the
+ * prose it touched. Code is never touched, so its indentation and blank lines survive.
+ * @param text - Reply text from the model.
+ * @returns The text without emoji.
+ */
+export function stripEmoji(text: string): string {
+  const strip = (part: string): string => {
+    const stripped = part.replace(EMOJI_RE, "").replace(/\uFE0F|\u200D/g, "");
+    return stripped === part ? part : tidyGaps(stripped);
+  };
+  const out = mapOutsideCode(text, (prose) => mapOutside(prose, EMOJI_PROTECTED_RE, strip));
+  return out === text ? text : out.trim();
 }
 
 /**

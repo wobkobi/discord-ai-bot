@@ -99,18 +99,16 @@ export function gifGuide(rates?: MediaRates): string {
 
 /**
  * The reaction line, sent on an interjection only. Custom reactions the server no longer has are
- * left out, as they can't be added. When the plan decides whether it reacts, no rate is given.
+ * left out, as they can't be added.
  * @param rates - Measured media rates, in persona mode only.
  * @param emoteNames - The server's emote names.
  * @param labels - Emote labels, if loaded.
- * @param planned - True when the plan decides; the last system message then says when to react.
  * @returns The line.
  */
 export function reactionPrompt(
   rates: MediaRates | undefined,
   emoteNames: readonly string[],
   labels?: MediaLabels | null,
-  planned = false,
 ): string {
   if (!rates) return REACTION_PROMPT;
   const rate = rateText(rates.reactions, rates);
@@ -124,9 +122,6 @@ export function reactionPrompt(
     occasionalList(usable, rates, (n) => withLabel(n, labels?.emotes)),
   );
   const usualLine = usual ? ` Your usual reactions: ${usual}.` : "";
-  if (planned) {
-    return `${REACTION_HOW} React only when the last system message says this one is a reaction; otherwise write words.${usualLine}${others}`;
-  }
   const often = rate
     ? `You react in ${rate} of your replies; the rest are words.${usualLine}${others}`
     : `You react rarely or never, so almost every reply is words.${others}`;

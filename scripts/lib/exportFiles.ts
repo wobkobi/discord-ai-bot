@@ -16,6 +16,11 @@ export const DEFAULT_EMBEDDING_MODEL = "openai:text-embedding-3-small";
  * their vectors honour it; each file records the length that came back.
  */
 export const DEFAULT_EMBEDDING_DIMENSIONS = 512;
+/**
+ * Newest exchanges that count as the person now: the builder drafts from and counts phrases over
+ * these, and the audit draws its tests from them.
+ */
+export const RECENT_EXCHANGES = 3000;
 /** Inputs per embeddings request; far under the API's 2048-input and 300k-token caps. */
 const EMBED_BATCH = 256;
 

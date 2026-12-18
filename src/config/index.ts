@@ -1,10 +1,9 @@
 // src/config/index.ts
-// Defines, loads and persists per-guild settings: the reply cooldown, how often and how close
-// together the bot interjects, and the persona style.
+// Defines, loads and persists per-guild settings: the reply cooldown and how often and how close
+// together the bot interjects.
 
 import { DATA_DIR, GUILD_CONFIG_FILE } from "@/config/paths";
 import { GuildConfig, GuildCooldownConfig } from "@/types/guild";
-import { PERSONA_STYLES, type PersonaStyle } from "@/types/persona";
 import { writeFileAtomic } from "@/utils/fileUtils";
 import logger from "@/utils/logger";
 import fs from "fs/promises";
@@ -24,9 +23,6 @@ export const MIN_INTERJECTION_RATE = 25;
 
 /** Default least gap between two interjections in one channel, in minutes. */
 export const defaultInterjectionGapMinutes = 10;
-
-/** Default persona style: the person as they are. */
-export const defaultPersonaStyle: PersonaStyle = "real";
 
 /** Longest gap /settings accepts: one day. */
 export const MAX_INTERJECTION_GAP_MINUTES = 1440;
@@ -52,7 +48,6 @@ export function defaultGuildConfig(): GuildConfig {
     cooldown: { ...defaultCooldownConfig },
     interjectionRate: defaultInterjectionRate,
     interjectionGapMinutes: defaultInterjectionGapMinutes,
-    personaStyle: defaultPersonaStyle,
   };
 }
 
@@ -116,9 +111,6 @@ export function sanitiseGuildConfig(guildId: string, raw: unknown): GuildConfig 
     bad.push("interjectionGapMinutes");
   }
 
-  const style = PERSONA_STYLES.find((s) => s === entry.personaStyle);
-  if (!style && entry.personaStyle !== undefined) bad.push("personaStyle");
-
   const config: GuildConfig = {
     cooldown: {
       useCooldown: pickBool("useCooldown", cd.useCooldown),
@@ -127,7 +119,6 @@ export function sanitiseGuildConfig(guildId: string, raw: unknown): GuildConfig 
     },
     interjectionRate,
     interjectionGapMinutes,
-    personaStyle: style ?? defaultPersonaStyle,
   };
   if (bad.length) {
     logger.warn(

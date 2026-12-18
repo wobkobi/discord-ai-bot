@@ -1,9 +1,8 @@
 {
-  "comment": "Rename this file to persona.json to activate it. Build the real one with scripts/build-persona.ts (see the README); persona mode also needs persona-examples.json beside it. name, examplesFile, caricature and styleRules are optional.",
+  "comment": "Rename this file to persona.json to activate it. Build the real one with scripts/build-persona.ts (see the README); persona mode also needs persona-examples.json beside it. name, examplesFile and styleRules are optional.",
   "cloneUserId": "1234567890",
   "name": "Alice",
   "baseDescription": "Your persona description goes here.",
-  "caricature": "Optional: which of Alice's attitudes to exaggerate. Sent only in servers set to the turned up style (/settings persona); without it both styles play the real Alice.",
   "styleRules": {
     "lowercase": true,
     "stripTrailingPeriod": true,

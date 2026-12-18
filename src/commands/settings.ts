@@ -1,7 +1,6 @@
 // src/commands/settings.ts
-// Slash command to view and change this server's settings: the reply cooldown, how often and how
-// close together the bot interjects, and the persona style. Restricted to the bot owner or
-// server admins.
+// Slash command to view and change this server's settings: the reply cooldown and how often and
+// how close together the bot interjects. Restricted to the bot owner or server admins.
 
 import { getBotMode } from "@/config/botMode";
 import {
@@ -9,7 +8,6 @@ import {
   defaultGuildConfig,
   defaultInterjectionGapMinutes,
   defaultInterjectionRate,
-  defaultPersonaStyle,
   effectiveGuildConfig,
   MAX_INTERJECTION_GAP_MINUTES,
   MIN_INTERJECTION_RATE,
@@ -17,7 +15,6 @@ import {
 } from "@/config/index";
 import { replyModels } from "@/services/replyService";
 import type { GuildConfig } from "@/types/guild";
-import { PERSONA_STYLES, type PersonaStyle } from "@/types/persona";
 import { getOptional } from "@/utils/env";
 import logger from "@/utils/logger";
 import { isOwner } from "@/utils/owner";
@@ -37,9 +34,6 @@ const MAX_COOLDOWN_SECONDS = 86_400;
 
 /** Discord's blurple, for the settings embed. */
 const EMBED_COLOUR = 0x5865f2;
-
-/** Each persona style as the command and the embed word it. */
-const STYLE_WORDS: Record<PersonaStyle, string> = { real: "real", "turned-up": "turned up" };
 
 /**
  * Slash command registration data for /settings. Hidden from non-administrators by default;
@@ -90,17 +84,6 @@ export const data = new SlashCommandBuilder()
   )
   .addSubcommand((sub) =>
     sub
-      .setName("persona")
-      .setDescription("Set how a persona bot plays its person; with no options, shows it")
-      .addStringOption((opt) =>
-        opt
-          .setName("style")
-          .setDescription("The person as they really are, or with their attitude turned up to 11")
-          .addChoices(PERSONA_STYLES.map((s) => ({ name: STYLE_WORDS[s], value: s }))),
-      ),
-  )
-  .addSubcommand((sub) =>
-    sub
       .setName("reset")
       .setDescription("Put settings back to their defaults")
       .addStringOption((opt) =>
@@ -111,7 +94,6 @@ export const data = new SlashCommandBuilder()
             { name: "everything", value: "all" },
             { name: "cooldown", value: "cooldown" },
             { name: "interjection", value: "interjection" },
-            { name: "persona", value: "persona" },
           ),
       ),
   );
@@ -137,14 +119,12 @@ function formatDuration(seconds: number): string {
 export interface SettingsText {
   cooldown: string;
   interjections: string;
-  persona: string;
 }
 
 /**
  * Word a guild's settings for the embed.
  * @param config - The settings to describe.
- * @returns One phrase per setting, such as "2.5 seconds, per user", "1 in 100 per message" and
- *   "real".
+ * @returns One phrase per setting, such as "2.5 seconds, per user" and "1 in 100 per message".
  */
 export function describeSettings(config: GuildConfig): SettingsText {
   const { useCooldown, cooldownTime, perUserCooldown } = config.cooldown;
@@ -160,7 +140,7 @@ export function describeSettings(config: GuildConfig): SettingsText {
       interjections += `, at most one every ${formatDuration(config.interjectionGapMinutes * 60)}`;
     }
   }
-  return { cooldown, interjections, persona: STYLE_WORDS[config.personaStyle] };
+  return { cooldown, interjections };
 }
 
 /**
@@ -177,7 +157,6 @@ export function changeLines(before: GuildConfig, after: GuildConfig): string[] {
   if (was.interjections !== now.interjections) {
     lines.push(`**Interjections:** ${was.interjections} > ${now.interjections}`);
   }
-  if (was.persona !== now.persona) lines.push(`**Persona:** ${was.persona} > ${now.persona}`);
   return lines;
 }
 
@@ -228,10 +207,6 @@ function settingsEmbed(guildName: string, config: GuildConfig, note: string): Em
       {
         name: "Interjections",
         value: `${withDefault(text.interjections, defaults.interjections)}\n*Joining in unmentioned, once ${INTERJECTION_MIN_MESSAGES} messages have passed since a bot last spoke.*`,
-      },
-      {
-        name: "Persona",
-        value: `${withDefault(text.persona, defaults.persona)}\n*How a persona bot plays its person: as they are, or with their attitude turned up.*`,
       },
     )
     .setFooter({ text: runningLine() });
@@ -295,10 +270,6 @@ function requestedChange(
         },
       };
     }
-    case "persona": {
-      const style = PERSONA_STYLES.find((s) => s === options.getString("style"));
-      return style ? { next: { ...current, personaStyle: style } } : undefined;
-    }
     case "reset": {
       const setting = options.getString("setting") ?? "all";
       if (setting === "cooldown") {
@@ -312,9 +283,6 @@ function requestedChange(
             interjectionGapMinutes: defaultInterjectionGapMinutes,
           },
         };
-      }
-      if (setting === "persona") {
-        return { next: { ...current, personaStyle: defaultPersonaStyle } };
       }
       return { next: null };
     }

@@ -125,7 +125,7 @@ async function answer(interaction: ChatInputCommandInteraction): Promise<void> {
   try {
     const { blocks, genericUrls } = await extractInputs(fakeMessage);
 
-    const { text, mathBuffers, failed, plan } = await generateReply(
+    const { text, mathBuffers, failed } = await generateReply(
       convoHistory,
       messageId,
       getAiClient(),
@@ -148,8 +148,7 @@ async function answer(interaction: ChatInputCommandInteraction): Promise<void> {
       : untagged;
     const unstyled = resolved || untagged;
     // An error notice is the bot's voice, not the clone's, so it is never restyled
-    const finished = failed ? null : finishPersonaReply(unstyled, plan ? { plan } : {});
-    const output = finished?.text ?? unstyled;
+    const output = failed ? unstyled : finishPersonaReply(unstyled);
     // editReply fills the deferred reply; anything past Discord's limits follows as more
     // ephemeral messages. Through the channel's send lock, like every other reply there.
     const sent = await inChannelTurn(interaction.channelId, () =>
@@ -165,8 +164,7 @@ async function answer(interaction: ChatInputCommandInteraction): Promise<void> {
       return;
     }
     // An error message is shown but never remembered as something the bot said
-    if (!finished) return;
-    finished.commit();
+    if (failed) return;
     // Both halves of the exchange - the question is the part worth remembering. The "ask"
     // scope keeps private questions out of guild and DM replies.
     await updateUserMemory(userId, {

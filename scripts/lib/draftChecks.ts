@@ -17,10 +17,9 @@ export interface DraftedTrait {
   evidence: number[];
 }
 
-/** A topic note as drafted: `from` is still a username. */
+/** A topic note as drafted, with the exchanges it rests on. */
 export interface DraftedNote {
   words: string[];
-  from?: string;
   note: string;
   evidence: number[];
 }
@@ -28,7 +27,6 @@ export interface DraftedNote {
 /** Everything the drafting model returns. */
 export interface PersonaDraft {
   baseDescription: string;
-  caricature: string;
   traits: DraftedTrait[];
   topicNotes: DraftedNote[];
 }
@@ -40,17 +38,12 @@ export const DRAFT_SCHEMA: JSONSchema7 = closedObject({
   ),
   baseDescription: { type: "string" },
   topicNotes: listOf(
-    closedObject(
-      {
-        from: { type: "string" },
-        words: listOf({ type: "string" }),
-        note: { type: "string" },
-        evidence: listOf({ type: "integer" }),
-      },
-      ["from"],
-    ),
+    closedObject({
+      words: listOf({ type: "string" }),
+      note: { type: "string" },
+      evidence: listOf({ type: "integer" }),
+    }),
   ),
-  caricature: { type: "string" },
 });
 
 /** What a draft is checked against. */
@@ -105,7 +98,7 @@ function thin(times: readonly number[], since: number): string | null {
 
 /**
  * Things a text that is always in the prompt must not name.
- * @param text - The description or the caricature.
+ * @param text - The description.
  * @param draft - The draft it belongs to, for its notes' words.
  * @param evidence - The phrases, friends and allowed words.
  * @returns Each problem, worded for the model.
@@ -132,7 +125,7 @@ function namedIn(text: string, draft: PersonaDraft, evidence: CheckEvidence): st
   return [
     phrases.length ? `uses phrases they repeat: ${quote(phrases)}` : "",
     topics.length ? `names subjects that belong in topicNotes: ${quote(topics)}` : "",
-    friends.length ? `names friends, who belong in topicNotes: ${quote(friends)}` : "",
+    friends.length ? `names friends: ${quote(friends)}` : "",
     quotes.length ? `quotes a line: ${quote(quotes)}` : "",
     emotes.length ? `names emotes: ${emotes.join(", ")}` : "",
     rates.length ? `gives a rate: ${rates.join(", ")}` : "",
@@ -140,9 +133,8 @@ function namedIn(text: string, draft: PersonaDraft, evidence: CheckEvidence): st
 }
 
 /**
- * Check a draft. A trait, or a note about a friend, stands on the exchanges it cites; a note with
- * words stands on the person's own messages holding one, counted here rather than taken from the
- * model. Notes on what they stay out of, or on something from --about, need no messages.
+ * Check a draft. A trait stands on the exchanges it cites; a note stands on the person's own
+ * messages holding one of its words, counted here rather than taken from the model. Notes on what they stay out of, or on something from --about, need no messages.
  * @param draft - The draft.
  * @param evidence - What it is checked against.
  * @returns Every flag, the description's first; empty when it holds up.
@@ -167,18 +159,19 @@ export function checkDraft(draft: PersonaDraft, evidence: CheckEvidence): DraftF
     return own.filter((m) => wanted.some((t) => m.words.includes(t))).map((m) => m.at);
   };
   return [
-    ...(["baseDescription", "caricature"] as const).flatMap((where) =>
-      namedIn(draft[where], draft, evidence).map((problem) => ({ where, problem })),
-    ),
+    ...namedIn(draft.baseDescription, draft, evidence).map((problem) => ({
+      where: "baseDescription",
+      problem,
+    })),
     ...draft.traits.flatMap((t) => {
       const problem = thin(cited(t.evidence), evidence.since);
       return problem ? [{ where: `trait "${t.trait}"`, problem }] : [];
     }),
     ...draft.topicNotes.flatMap((n) => {
-      const where = `note on ${[...(n.from ? [n.from] : []), ...n.words].join(", ") || "nothing"}`;
-      if (!n.from && !n.words.length) return [{ where, problem: "nothing brings it up" }];
+      const where = `note on ${n.words.join(", ") || "nothing"}`;
+      if (!n.words.length) return [{ where, problem: "nothing brings it up" }];
       if (exempt(n)) return [];
-      const problem = thin(n.from ? cited(n.evidence) : saidAt(n.words), evidence.since);
+      const problem = thin(saidAt(n.words), evidence.since);
       return problem ? [{ where, problem }] : [];
     }),
   ];
@@ -212,15 +205,12 @@ export function readDraft(text: string): PersonaDraft {
   if (!baseDescription) throw new Error("The model returned no baseDescription");
   return {
     baseDescription,
-    // Asked for as lines, which some models send as an array
-    caricature: plain(Array.isArray(raw.caricature) ? raw.caricature.join("\n") : raw.caricature),
     traits: list(raw.traits)
       .map((t) => ({ trait: plain(t.trait), evidence: numbers(t.evidence) }))
       .filter((t) => t.trait),
     topicNotes: list(raw.topicNotes)
       .map((n) => ({
         words: Array.isArray(n.words) ? n.words.map(plain).filter(Boolean) : [],
-        ...(plain(n.from) ? { from: plain(n.from) } : {}),
         note: plain(n.note),
         evidence: numbers(n.evidence),
       }))

@@ -2,7 +2,7 @@
 // Compares whole persona reply designs on the same real messages, one person per process:
 //   A - today's reply path (generateReply, then finishPersonaReply), unchanged.
 //   B - the person's real exchanges sent as actual chat turns after a short system message (the
-//       sheet and a few rules), with no plan, word bans or statistics in the prompt.
+//       sheet and a few rules), with no length rule, word bans or statistics in the prompt.
 //   C - B's reply plus three more samples of the same request; a local score trained on the
 //       person's real replies sends the one that reads most like them.
 // Each message is a line aimed at the person that they answered, from the newest part of the
@@ -22,7 +22,6 @@
 
 import type { AiClient, ChatRequest, ChatResult, PromptMessage } from "@/services/ai/client";
 import type { HistoryMessage } from "@/services/promptFormat";
-import type { ReplyPlan } from "@/services/replyRoll";
 import type { ExampleLine } from "@/types/exampleBank";
 import { config } from "dotenv";
 import {
@@ -39,7 +38,6 @@ import path from "path";
 import { parseArgs } from "util";
 import { closedObject } from "./lib/jsonShape";
 import { addTokens, MODEL_PRICES, type TokenCount } from "./lib/modelSpend";
-import type { MoveItem } from "./lib/replyMoves";
 import { seededRandom, shuffled } from "./lib/seededRandom";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
@@ -109,8 +107,6 @@ interface TestMessage {
 /** What one design sent for one test, and what the checks said of it. */
 interface DesignReply {
   text: string;
-  /** A's rolled plan, without the real sample lines. */
-  plan?: string;
   /** C: every candidate and its local score, the sent one first. */
   candidates?: Array<{ text: string; score: number }>;
   /** B and C: the model went on to write someone else's line, which was cut. */
@@ -319,7 +315,13 @@ async function drawTests(
   // merely came after theirs is often someone else's thread, which their next line never answers
   const addressed = (
     e: (typeof exports)[number],
-  ): Array<Omit<MoveItem, "gate"> & { sentAt: number }> => {
+  ): Array<{
+    at: number;
+    sentAt: number;
+    context: ExampleLine[];
+    said: ExampleLine;
+    answer: string;
+  }> => {
     const msgs = timedLines(e);
     const byId = new Map(msgs.map((x) => [x.m.id, x.m]));
     const rawAt = new Map(e.messages.map((m, k) => [m.id, k]));
@@ -714,15 +716,8 @@ async function runPerson(person: string): Promise<void> {
   const { getAiClient, modelTraits, unfence } = await import("@/services/ai/client");
   const { exampleQuery, formatNicknames, generateReply, replyModels } =
     await import("@/services/replyService");
-  const {
-    answeredNameForms,
-    cloneCircle,
-    cloneNameUses,
-    finishPersonaReply,
-    localeRule,
-    personaExamplesFile,
-    resetPersonaWindows,
-  } = await import("@/services/characterService");
+  const { cloneCircle, cloneNameUses, finishPersonaReply, localeRule, personaExamplesFile } =
+    await import("@/services/characterService");
   const { requireExampleBank, selectExamples } = await import("@/services/exampleBank");
   const { loadPeople, namesFor, peopleNamedIn } = await import("@/services/peopleService");
   const {
@@ -773,10 +768,6 @@ async function runPerson(person: string): Promise<void> {
     [...people].map(([id, p]) => [p.username?.toLowerCase(), { id, ...p }]),
   );
   const idOf = (name: string): string => byUsername.get(name.toLowerCase())?.id ?? `u-${name}`;
-  const namesOf = (speaker: string): string[] => {
-    const who = byUsername.get(speaker.toLowerCase());
-    return answeredNameForms(who?.id ?? `u-${speaker}`, speaker, [who?.nickname]);
-  };
   const emoteNames = [
     ...new Set(
       bankRaw.examples.flatMap((e) =>
@@ -838,7 +829,7 @@ async function runPerson(person: string): Promise<void> {
   };
 
   // A: the live path, as the audit drives it
-  const replyA = async (t: TestMessage): Promise<{ text: string; plan?: ReplyPlan }> => {
+  const replyA = async (t: TestMessage): Promise<string> => {
     const convo = new Map<string, import("@/types/chat").ChatMessage>([
       [
         "m0",
@@ -860,15 +851,8 @@ async function runPerson(person: string): Promise<void> {
       nicknames: nicknamesFor(t),
       ...(channelHistory ? { channelHistory, historyMessages } : {}),
       recentOwn: [],
-      style: "real",
     });
-    if (out.failed) return { text: `[failed] ${out.text}` };
-    const finished = finishPersonaReply(out.text, {
-      answeredNames: namesOf(t.said.name),
-      ...(out.plan ? { plan: out.plan } : {}),
-    });
-    finished.commit();
-    return { text: sendable(finished.text), ...(out.plan ? { plan: out.plan } : {}) };
+    return out.failed ? `[failed] ${out.text}` : sendable(finishPersonaReply(out.text));
   };
 
   // B: the sheet and a few rules, then real exchanges as the conversation itself
@@ -1011,10 +995,7 @@ async function runPerson(person: string): Promise<void> {
       ? { text: lines.slice(0, at).join("\n"), cut: true }
       : { text: text.trim(), cut: false };
   };
-  const finishB = (raw: string, t: TestMessage): { text: string; commit: () => void } => {
-    const f = finishPersonaReply(raw, { answeredNames: namesOf(t.said.name) });
-    return { text: sendable(f.text), commit: () => f.commit() };
-  };
+  const finishB = (raw: string): string => sendable(finishPersonaReply(raw));
 
   // The local score: their real replies against earlier rounds' bot replies
   const botReplies = readdirSync(path.join(ROOT, "fine tuning", "audit"))
@@ -1069,8 +1050,7 @@ async function runPerson(person: string): Promise<void> {
     }
   };
 
-  // Each design in its own pass, the habit windows fresh at the start of each, one reply at a time
-  resetPersonaWindows(seededRandom(`${args.seed}:a`));
+  // Each design in its own pass, one reply at a time
   for (const { t, index } of tests) {
     const r = results.get(t.id)!;
     if (r.a) continue;
@@ -1091,17 +1071,9 @@ async function runPerson(person: string): Promise<void> {
     checkLeak(r, "A", req);
     if (args.show && Number(args.show) === index && req)
       writeFileSync(path.join(OUT, `show-${person}-A.json`), JSON.stringify(req, null, 1));
-    r.a = {
-      text: out.text,
-      ...(out.plan
-        ? {
-            plan: `${out.plan.insult?.reaction ?? out.plan.move?.move ?? ""} ${out.plan.lines ?? ""}`.trim(),
-          }
-        : {}),
-    };
+    r.a = { text: out };
   }
   const rawB = new Map<string, string>();
-  resetPersonaWindows(seededRandom(`${args.seed}:b`));
   for (const { t, index } of tests) {
     const r = results.get(t.id)!;
     if (r.b) continue;
@@ -1115,14 +1087,11 @@ async function runPerson(person: string): Promise<void> {
       .catch((err: unknown) => ({ text: `[failed] ${String(err)}` }) as ChatResult);
     const own = ownPart(res.text);
     rawB.set(t.id, own.text);
-    const f = finishB(own.text, t);
-    f.commit();
     r.b = {
-      text: own.text.startsWith("[failed]") ? own.text : f.text,
+      text: own.text.startsWith("[failed]") ? own.text : finishB(own.text),
       ...(own.cut ? { cut: true } : {}),
     };
   }
-  resetPersonaWindows(seededRandom(`${args.seed}:d`));
   for (const { t, index } of tests) {
     const r = results.get(t.id)!;
     if (r.d) continue;
@@ -1135,14 +1104,11 @@ async function runPerson(person: string): Promise<void> {
       .complete(req)
       .catch((err: unknown) => ({ text: `[failed] ${String(err)}` }) as ChatResult);
     const own = ownPart(res.text);
-    const f = finishB(own.text, t);
-    f.commit();
     r.d = {
-      text: own.text.startsWith("[failed]") ? own.text : f.text,
+      text: own.text.startsWith("[failed]") ? own.text : finishB(own.text),
       ...(own.cut ? { cut: true } : {}),
     };
   }
-  resetPersonaWindows(seededRandom(`${args.seed}:c`));
   const cCount = Number(args["c-count"]);
   for (const { t, index, live } of tests) {
     const r = results.get(t.id)!;
@@ -1154,14 +1120,13 @@ async function runPerson(person: string): Promise<void> {
       const res = await ai.complete(req).catch(() => null);
       if (res) raws.push(ownPart(res.text).text);
     }
-    const finished = raws.filter((x) => x && !x.startsWith("[failed]")).map((x) => finishB(x, t));
+    const finished = raws.filter((x) => x && !x.startsWith("[failed]")).map(finishB);
     const scored = finished
-      .map((f) => ({ f, score: score(f.text) }))
+      .map((text) => ({ text, score: score(text) }))
       .sort((x, y) => y.score - x.score);
-    scored[0]?.f.commit();
     r.c = {
-      text: scored[0]?.f.text ?? "",
-      candidates: scored.map((s) => ({ text: s.f.text, score: Number(s.score.toFixed(3)) })),
+      text: scored[0]?.text ?? "",
+      candidates: scored.map((s) => ({ text: s.text, score: Number(s.score.toFixed(3)) })),
     };
   }
 

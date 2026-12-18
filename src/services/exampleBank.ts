@@ -218,13 +218,6 @@ export function setExampleBank(bank: ExampleBank | null): void {
 }
 
 /**
- * Close matches looked at per close example wanted, when a fit test picks among them. Wide
- * enough that a rare shape (a one-word reply, a long one) still finds close matches showing it:
- * with too few, the model copies the examples' usual length over the one the plan asked for.
- */
-const FIT_POOL = 8;
-
-/**
  * Places among the close examples kept for real exchanges on the subject that came up. By
  * closeness and length alone, over a third of one person's messages on their own topics were
  * answered with no example about the topic.
@@ -247,34 +240,15 @@ function scoreRows(matrix: Float32Array, query: Float32Array): number[] {
 }
 
 /**
- * Take the closest rows. With a fit test, the closest {@link FIT_POOL} times as many are looked at
- * and those that fit go first, the closest others filling in when too few fit.
- * @param rows - Rows to choose from, closest first.
- * @param count - How many to take.
- * @param fits - Whether a row fits this reply's plan.
- * @returns Up to `count` rows.
- */
-function takeClosest(
-  rows: readonly number[],
-  count: number,
-  fits?: (row: number) => boolean,
-): number[] {
-  if (!fits) return rows.slice(0, count);
-  const pool = rows.slice(0, count * FIT_POOL);
-  return [...pool.filter(fits), ...pool.filter((row) => !fits(row))].slice(0, count);
-}
-
-/**
- * Pick examples for one reply: the `similar` closest to the query, see {@link takeClosest}, then
- * `random` others that fit when enough do, returned shuffled so the closest match does not
- * always sit last, nearest the reply. With a topic test, up to {@link TOPIC_PLACES} of the close
- * ones are exchanges on that topic, the bank's older ones included. With no usable query vector
+ * Pick examples for one reply: the `similar` closest to the query, then `random` others,
+ * returned shuffled so the closest match does not always sit last, nearest the reply. With a
+ * topic test, up to {@link TOPIC_PLACES} of the close ones are exchanges on that topic, the
+ * bank's older ones included. With no usable query vector
  * (embedding failed, or its length does not match the bank) the rest are random.
  * @param bank - The bank.
  * @param query - Unit-length query vector, or null when embedding failed.
  * @param counts - How many of each kind.
  * @param rng - Random source in [0, 1), swappable for tests.
- * @param fits - Whether an example's reply fits this reply's plan; none takes the closest.
  * @param onTopic - Whether an exchange is on the subject that came up; none keeps no places.
  * @returns The chosen exchanges.
  */
@@ -283,7 +257,6 @@ export function selectExamples(
   query: Float32Array | null,
   counts: ExampleCounts = DEFAULT_EXAMPLE_COUNTS,
   rng: () => number = Math.random,
-  fits?: (reply: string) => boolean,
   onTopic?: (exchange: ExampleExchange) => boolean,
 ): ExampleExchange[] {
   const n = bank.examples.length;
@@ -295,7 +268,6 @@ export function selectExamples(
   }
   // Rows from `n` up are the older topic exchanges, which only the topic places may take
   const all = onTopic && bank.older ? [...bank.examples, ...bank.older.examples] : bank.examples;
-  const fitsRow = fits && ((row: number): boolean => fits(all[row]!.reply));
   const scores = scoring
     ? [
         ...scoreRows(bank.matrix, query),
@@ -309,13 +281,11 @@ export function selectExamples(
   const chosen = new Set<number>();
   if (onTopic) {
     const about = closestFirst.filter((row) => onTopic(all[row]!));
-    for (const row of takeClosest(about, Math.min(TOPIC_PLACES, counts.similar), fitsRow)) {
-      chosen.add(row);
-    }
+    for (const row of about.slice(0, Math.min(TOPIC_PLACES, counts.similar))) chosen.add(row);
   }
   if (scores) {
     const others = closestFirst.filter((row) => row < n && !chosen.has(row));
-    for (const row of takeClosest(others, counts.similar - chosen.size, fitsRow)) chosen.add(row);
+    for (const row of others.slice(0, counts.similar - chosen.size)) chosen.add(row);
   }
 
   // Partial Fisher-Yates over the rows not yet chosen: exact for any bank size
@@ -324,12 +294,10 @@ export function selectExamples(
     unchosen.length,
     scoring ? counts.random : counts.similar + counts.random - chosen.size,
   );
-  const fitting = fitsRow ? unchosen.filter(fitsRow) : unchosen;
-  const rest = fitting.length >= want ? fitting : unchosen;
   for (let i = 0; i < want; i++) {
-    const j = i + Math.floor(rng() * (rest.length - i));
-    [rest[i], rest[j]] = [rest[j]!, rest[i]!];
-    chosen.add(rest[i]!);
+    const j = i + Math.floor(rng() * (unchosen.length - i));
+    [unchosen[i], unchosen[j]] = [unchosen[j]!, unchosen[i]!];
+    chosen.add(unchosen[i]!);
   }
   const rows = [...chosen];
   for (let i = rows.length - 1; i > 0; i--) {
@@ -345,7 +313,6 @@ export function selectExamples(
  * @param ai - Client for the embeddings call.
  * @param bank - The bank; its model and dimensions are used for the query too.
  * @param queryText - Recent conversation, flattened.
- * @param fits - Whether an example's reply fits this reply's plan; see {@link selectExamples}.
  * @param onTopic - Whether an exchange is on the subject that came up; see {@link selectExamples}.
  * @returns The chosen exchanges.
  */
@@ -353,7 +320,6 @@ export async function pickExamples(
   ai: AiClient,
   bank: ExampleBank,
   queryText: string,
-  fits?: (reply: string) => boolean,
   onTopic?: (exchange: ExampleExchange) => boolean,
 ): Promise<ExampleExchange[]> {
   let query: Float32Array | null = null;
@@ -376,5 +342,5 @@ export async function pickExamples(
       logger.warn("[exampleBank] Query embedding failed; using random examples:", err);
     }
   }
-  return selectExamples(bank, query, DEFAULT_EXAMPLE_COUNTS, Math.random, fits, onTopic);
+  return selectExamples(bank, query, DEFAULT_EXAMPLE_COUNTS, Math.random, onTopic);
 }

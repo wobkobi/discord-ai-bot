@@ -3,21 +3,17 @@
 // updates long-term memory, triggers AI reply generation, and persists chat state.
 
 import { getBotMode } from "@/config/botMode";
-import { effectiveGuildConfig } from "@/config/index";
 import type { AiClient } from "@/services/ai/client";
 import { followCloneMessage } from "@/services/bankCatchUp";
 import {
-  answeredNameForms,
   cloneCircle,
   cloneUserId,
   finishPersonaReply,
   personaExamplesFile,
   personaFollowUps,
   personaLineCap,
-  personaRePing,
   personaReplyShare,
   refreshPersona,
-  type FinishedReply,
 } from "@/services/characterService";
 import {
   chainThroughLeft,
@@ -553,7 +549,7 @@ async function doReply(
       settleFollowUp({ channelId, userId: message.author.id, id, at }, followUp, sent);
     }
   }
-  // Spoken to again since, so a later ping from them is not a chase
+  // Spoken to again since, so their next message isn't treated as following one left on read
   if (sent && interject) clearLeft(message.channelId, message.author.id);
 }
 
@@ -757,7 +753,7 @@ export async function readRepliedTo(
  * @param contextKey - Guild ID, or user ID for a DM.
  * @param threadId - Thread the message belongs to.
  * @param cleanContent - Message text with the bot's own mention stripped.
- * @param followUp - Persona mode: a re-ping after a left message, and the message left.
+ * @param followUp - Persona mode: the follow-up roll's decision, and the message left.
  * @returns Whether the bot's reply, or an interjection's reaction, went out.
  */
 async function replyInThread(
@@ -859,7 +855,7 @@ async function replyInThread(
   }
 
   const scope = message.guild ? message.guild.id : "dm";
-  const { text, mathBuffers, failed, plan, unsendable } = await generateReply(
+  const { text, mathBuffers, failed, unsendable } = await generateReply(
     conversation.messages,
     message.id,
     ai,
@@ -879,8 +875,6 @@ async function replyInThread(
       nicknames: await nicknamesOf(message, conversation, client.user!.id, channelHistory),
       recentOwn: recentOwn.get(message.channelId) ?? [],
       recentGifs: recentGifs.get(message.channelId) ?? [],
-      style: effectiveGuildConfig(message.guild?.id ?? null).personaStyle,
-      ...(followUp?.rePing ? { rePing: followUp.rePing } : {}),
     },
   );
 
@@ -927,19 +921,8 @@ async function replyInThread(
     return true;
   }
 
-  // Persona typing habits, applied before anything is stored so history matches what was sent;
-  // the reply is counted toward the persona's rates only once it is sent
-  let commit: FinishedReply["commit"] | undefined;
-  if (!failed) {
-    const answeredNames = answeredNameForms(message.author.id, message.author.username, [
-      message.author.globalName,
-      displayNameOf(message),
-    ]);
-    ({ text: output, commit } = finishPersonaReply(output, {
-      answeredNames,
-      ...(plan ? { plan } : {}),
-    }));
-  }
+  // Persona typing habits, applied before anything is stored so history matches what was sent
+  if (!failed) output = finishPersonaReply(output);
 
   // Only the sent text carries <@id> tags; history and memory keep "@Name", since stored
   // mention tags are stripped from the prompt and the model would lose who was named
@@ -979,7 +962,6 @@ async function replyInThread(
   // Only when it actually went out: a rejected sticker is dropped on send, and noting it
   // anyway would keep a dead name in history for the model to pick again.
   const stickerSent = !!sticker && (sent.at(-1)?.stickers.size ?? 0) > 0;
-  commit?.({ sticker: stickerSent });
   rememberOwn(message.channelId, output);
   rememberGifs(message.channelId, output);
   const recorded = [output, stickerSent ? `[sticker: ${sticker.name}]` : ""]
@@ -1048,8 +1030,8 @@ async function rememberExchange(
 
 /**
  * Keep up with how the clone talks. Every server message of theirs the bot can see becomes a
- * style sample candidate, tagged with its server (so it only shows there) and ID (so a message
- * already in the prompt isn't a sample of itself). In persona mode it also schedules a bank
+ * recent-message candidate, tagged with its server (so it only counts there) and ID (so a message
+ * already in the prompt isn't counted twice). In persona mode it also schedules a bank
  * catch-up, which adds their new replies as examples.
  * @param message - A message from the clone.
  * @param client - Logged-in client, for the catch-up.
@@ -1060,8 +1042,8 @@ function learnFromClone(message: Message, client: Client, ai: AiClient): void {
     message.content.replace(new RegExp(`<@!?${client.user!.id}>`, "g"), "").trim(),
     mentionNamesOf(message),
   );
-  // Server messages only: DM scopes aren't per person, so a DM to the bot could otherwise be a
-  // sample in someone else's DM
+  // Server messages only: DM scopes aren't per person, so a DM to the bot could otherwise be
+  // counted in someone else's DM
   if (text && message.guild) {
     void updateCloneMemory(message.author.id, {
       timestamp: message.createdTimestamp,
@@ -1100,14 +1082,11 @@ function decideFollowUp(message: Message, client: Client): FollowUpPlan | undefi
     );
     const now = Date.now();
     const state = followUpState(message.channelId, message.author.id, now);
-    const rePing = personaRePing();
     const decision = rollFollowUp({
       kind,
       followUps,
-      ...(rePing ? { rePing } : {}),
       run: state.run,
       left: !!state.left,
-      ...(state.left ? { sinceLeftMs: message.createdTimestamp - state.left.at } : {}),
     });
     if (decision.outcome === "left") {
       noteFollowUp(

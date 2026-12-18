@@ -5,25 +5,43 @@
 // smoke test runs it on a fixture.
 
 import type { ExampleLine } from "@/types/exampleBank";
-import {
-  INSULT_REACTIONS,
-  type InsultReaction,
-  type InsultReactions,
-  type ReactionSamples,
-  SAMPLED_REACTIONS,
-  type Shares,
-} from "@/types/persona";
-import {
-  CHAT_TYPES,
-  cleanContent,
-  type DceExport,
-  type DceMessage,
-  deciles,
-  replyHas,
-} from "@/utils/dceExchanges";
+import type { Shares } from "@/types/persona";
+import { CHAT_TYPES, cleanContent, type DceExport, type DceMessage } from "@/utils/dceExchanges";
 
 import { SLUR_RE } from "./edgeStats";
-import { sample, seededRandom } from "./seededRandom";
+
+/**
+ * What the person did when insulted: insulted them back, shrugged it off flat, laughed it off or
+ * played along, argued the point without insulting them, showed it hurt, apologised or agreed,
+ * or ignored it (said nothing, or carried on with something else).
+ */
+export type InsultReaction =
+  "hitBack" | "brushOff" | "laughOff" | "argue" | "hurt" | "concede" | "ignore";
+
+/** Every reaction, in the order they are listed to the models. */
+export const INSULT_REACTIONS: readonly InsultReaction[] = [
+  "hitBack",
+  "brushOff",
+  "laughOff",
+  "argue",
+  "hurt",
+  "concede",
+  "ignore",
+];
+
+/**
+ * Measured reactions to the insults the person answered, for the drafting model to read: one
+ * met with silence is left out, as the shares describe how they answer.
+ */
+export interface InsultReactions extends Shares<InsultReaction> {
+  /**
+   * The same for death wishes ("kys") alone: `n` is the raw count, and the shares are pulled
+   * towards the overall ones by as much as the person's own data says a subset strays.
+   */
+  kys?: Shares<InsultReaction>;
+  /** Of the times they hit back at an insult holding a slur, the share whose answer held one too. */
+  slurBack?: { n: number; share: number };
+}
 
 /** Death wishes, the harshest pushback; measured on their own as well as with the rest. */
 export const KYS_RE = /\b(?:kys|kill (?:your|ur) ?self|go die|neck (?:your|ur) ?self)\b/i;
@@ -40,14 +58,8 @@ const BURST_GAP_MS = 60_000;
 /** Lines kept before the insult, for the classifier to read. */
 export const CONTEXT_LINES = 3;
 
-/** Longest line kept, and the cut for each real answer kept as a sample. */
+/** Longest line kept. */
 export const MAX_TEXT = 300;
-
-/** Most real answers kept per sampled reaction. */
-const MAX_SAMPLES = 30;
-
-/** Fewest answers of a reaction before their length deciles are stored. */
-const SAMPLE_DECILES_MIN = 10;
 
 /** One time someone insulted the person while they were around. */
 export interface InsultIncident {
@@ -407,30 +419,10 @@ export interface MeasuredReactions {
 }
 
 /**
- * Per label, the share of its answers that swear, as {@link replyHas} reads it.
- * @param answers - Each answer with its label; a label of null is skipped.
- * @param keys - Every label, in stored order.
- * @returns The shares rounded to three places, holding only the labels with an answer.
- */
-export function swearShares<K extends string>(
-  answers: ReadonlyArray<{ label: K | null; answer: string }>,
-  keys: readonly K[],
-): Partial<Record<K, number>> {
-  const out: Partial<Record<K, number>> = {};
-  for (const k of keys) {
-    const own = answers.filter((a) => a.label === k);
-    if (!own.length) continue;
-    const share = own.filter((a) => replyHas(a.answer, "swear")).length / own.length;
-    out[k] = Math.round(share * 1000) / 1000;
-  }
-  return out;
-}
-
-/**
  * Measured reactions over the labelled insults the person answered, with death wishes on their
- * own whenever any were labelled. One met with silence is left out, as the bot only rolls a
- * reaction when it is replying. Their shares are pulled towards those of the person's other insults by a weight
- * from {@link priorWeight}, so a handful of death wishes leans on the rest and many stand alone.
+ * own whenever any were labelled. One met with silence is left out. Their shares are pulled
+ * towards those of the person's other insults by a weight from {@link priorWeight}, so a handful
+ * of death wishes leans on the rest and many stand alone.
  * Slur-back counts the times they hit back at an insult holding a slur, and how many of those
  * answers held one too.
  * @param incidents - The insults.
@@ -475,12 +467,8 @@ export function measureReactions(
         share: slurHits.filter((inc) => inc.answer!.search(SLUR_RE) >= 0).length / slurHits.length,
       }
     : undefined;
-  const swear = swearShares(
-    incidents.map((inc, i) => ({ label: labels[i]!, answer: inc.answer ?? "" })),
-    INSULT_REACTIONS,
-  );
   return {
-    reactions: { ...all, ...(kys ? { kys } : {}), ...(slurBack ? { slurBack } : {}), swear },
+    reactions: { ...all, ...(kys ? { kys } : {}), ...(slurBack ? { slurBack } : {}) },
     ...(kysRaw ? { kysRaw } : {}),
     ...(kysPrior && kysRaw ? { kysPrior } : {}),
     ...(kysWeight !== undefined ? { kysWeight } : {}),
@@ -499,77 +487,4 @@ export function roundShares<K extends string>(x: Shares<K>): Shares<K> {
       (Object.keys(x.shares) as K[]).map((k) => [k, Math.round(x.shares[k] * 1000) / 1000]),
     ) as Record<K, number>,
   };
-}
-
-/**
- * Round shares to three places so the draft stays readable. The slur-back share keeps four, as
- * the bot states it as a count (share times n, rounded), which must come back exact.
- * @param r - Measured reactions.
- * @returns The same, rounded.
- */
-export function roundReactions(r: InsultReactions): InsultReactions {
-  const round = roundShares<InsultReaction>;
-  return {
-    ...round(r),
-    ...(r.swear ? { swear: r.swear } : {}),
-    ...(r.samples ? { samples: r.samples } : {}),
-    ...(r.kys ? { kys: round(r.kys) } : {}),
-    ...(r.slurBack
-      ? { slurBack: { n: r.slurBack.n, share: Math.round(r.slurBack.share * 10000) / 10000 } }
-      : {}),
-  };
-}
-
-/**
- * Real answers of one label: up to {@link MAX_SAMPLES} distinct ones, each cut to
- * {@link MAX_TEXT}, picked with a seeded sample so a rerun keeps the same set, plus their length
- * deciles from {@link SAMPLE_DECILES_MIN} answers up.
- * @param answers - Every answer with that label, repeats included.
- * @param seed - Seeds the pick.
- * @returns The samples, or undefined with no answers.
- */
-export function labelSamples(
-  answers: readonly string[],
-  seed: string,
-): ReactionSamples | undefined {
-  if (!answers.length) return undefined;
-  // Dedupe on the cut text, case and spacing ignored, keeping the first spelling met
-  const distinct = new Map<string, string>();
-  for (const a of answers) {
-    const cut = a
-      .slice(0, MAX_TEXT)
-      .replace(/[\uD800-\uDBFF]$/, "")
-      .trim();
-    const key = cut.toLowerCase().replace(/\s+/g, " ");
-    if (cut && !distinct.has(key)) distinct.set(key, cut);
-  }
-  const entry: ReactionSamples = {
-    n: answers.length,
-    lines: sample([...distinct.values()], MAX_SAMPLES, seededRandom(seed)),
-  };
-  if (answers.length >= SAMPLE_DECILES_MIN) entry.deciles = deciles(answers.map((a) => a.length));
-  return entry;
-}
-
-/**
- * Real answers for each sampled reaction ({@link SAMPLED_REACTIONS}), from {@link labelSamples}.
- * @param incidents - The insults.
- * @param labels - One label per incident, null where it was left out.
- * @param seed - Seeds the pick per reaction.
- * @returns Samples per reaction that has any answers, or undefined when none has.
- */
-export function insultSamples(
-  incidents: readonly InsultIncident[],
-  labels: ReadonlyArray<InsultReaction | null>,
-  seed: string,
-): InsultReactions["samples"] {
-  const out: NonNullable<InsultReactions["samples"]> = {};
-  for (const r of SAMPLED_REACTIONS) {
-    const answers = incidents.flatMap((inc, i) =>
-      labels[i] === r && inc.answer !== undefined ? [inc.answer] : [],
-    );
-    const entry = labelSamples(answers, `${seed}:${r}`);
-    if (entry) out[r] = entry;
-  }
-  return Object.keys(out).length ? out : undefined;
 }

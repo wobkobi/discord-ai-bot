@@ -1,6 +1,6 @@
 // src/services/topicNotes.ts
 // Picks which of a persona's topic notes one reply is shown. A model told about a game or a
-// friend brings it up unprompted, so each note waits until the chat is on its subject. The same
+// subject brings it up unprompted, so each note waits until the chat is on its subject. The same
 // words find the real exchanges on that subject. Pure.
 
 import type { ExampleExchange } from "@/types/exampleBank";
@@ -37,22 +37,17 @@ export function mentionTest(words: readonly string[]): (text: string) => boolean
 }
 
 /**
- * The notes the chat has brought up: those about the speaker first, then those whose words
- * appear outside a link or a ping, each in file order. Pass only what other people said: a note
- * the bot's own last reply could bring back would keep itself alive for the rest of the thread.
+ * The notes the chat has brought up: those whose words appear outside a link or a ping, in file
+ * order. Pass only what other people said: a note the bot's own last reply could bring back would
+ * keep itself alive for the rest of the thread.
  * @param notes - The persona's notes.
  * @param said - The message being answered and the lines just before it, the bot's left out.
- * @param speakerId - User ID of the person being answered.
  * @returns Up to {@link MAX_TOPIC_NOTES} note texts.
  */
-export function pickTopicNotes(
-  notes: readonly TopicNote[],
-  said: readonly string[],
-  speakerId?: string,
-): string[] {
-  const aboutSpeaker = notes.filter((n) => n.from !== undefined && n.from === speakerId);
-  const onTopic = notesNamedIn(notes, said).filter((n) => !aboutSpeaker.includes(n));
-  return [...aboutSpeaker, ...onTopic].slice(0, MAX_TOPIC_NOTES).map((n) => n.note);
+export function pickTopicNotes(notes: readonly TopicNote[], said: readonly string[]): string[] {
+  return notesNamedIn(notes, said)
+    .slice(0, MAX_TOPIC_NOTES)
+    .map((n) => n.note);
 }
 
 /**
@@ -63,7 +58,7 @@ export function pickTopicNotes(
  */
 function notesNamedIn(notes: readonly TopicNote[], said: readonly string[]): TopicNote[] {
   const text = said.join("\n");
-  return notes.filter((n) => n.words?.length && mentionTest(n.words)(text));
+  return notes.filter((n) => n.words.length && mentionTest(n.words)(text));
 }
 
 /**
@@ -77,7 +72,7 @@ export function onTopicTest(
   notes: readonly TopicNote[],
   said: readonly string[],
 ): ((exchange: ExampleExchange) => boolean) | undefined {
-  const words = notesNamedIn(notes, said).flatMap((n) => n.words ?? []);
+  const words = notesNamedIn(notes, said).flatMap((n) => n.words);
   if (!words.length) return undefined;
   const test = mentionTest(words);
   return ({ context, reply }) => test(reply) || context.some((line) => test(line.text));
