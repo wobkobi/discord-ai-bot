@@ -12,9 +12,16 @@ import { namesFor, usernameOf } from "@/services/peopleService";
 import {
   applyStyleRules,
   comparableLines,
+  drawStyleRules,
   flattenForMemory,
   formatCurrentTime,
   inlineLabel,
+  matchCapitalStart,
+  matchCommaShare,
+  matchCurlyQuotes,
+  matchLineBreaks,
+  ShareWindow,
+  stripEmoji,
   stripSpeakerLabel,
   stripTag,
   truncateForMemory,
@@ -35,8 +42,8 @@ import {
   type StyleRules,
   type TopicNote,
 } from "@/types/persona";
-import { typingStats, type TypingStats } from "@/utils/dceExchanges";
-import { burstCap } from "@/utils/discordSend";
+import { replyHas, typingStats, type TypingStats } from "@/utils/dceExchanges";
+import { burstCap, joinLines } from "@/utils/discordSend";
 import { getOptional } from "@/utils/env";
 import logger from "@/utils/logger";
 import { existsSync, readFileSync, statSync } from "fs";
@@ -671,20 +678,74 @@ export function personaTopicTest(
   return onTopicTest(persona.topicNotes, said);
 }
 
+/** Habits held to the person's share by a window over the persona's recently finished replies. */
+type WindowedHabit = "multiLine" | "comma" | "emoji";
+
+/** One {@link ShareWindow} per held habit. */
+let windows = freshWindows();
+
+/**
+ * A window per held habit, each not yet primed.
+ * @param rng - Random source in [0, 1) for where each window's primed marks sit.
+ * @returns The windows.
+ */
+function freshWindows(rng: () => number = Math.random): Record<WindowedHabit, ShareWindow> {
+  return {
+    multiLine: new ShareWindow(undefined, rng),
+    comma: new ShareWindow(undefined, rng),
+    emoji: new ShareWindow(undefined, rng),
+  };
+}
+
+/**
+ * Start every window afresh, as a restart does, so tests and audits see a fresh start.
+ * @param rng - Random source in [0, 1) for priming, seeded in tests.
+ */
+export function resetPersonaWindows(rng?: () => number): void {
+  windows = freshWindows(rng);
+}
+
 /**
  * Finish a reply in persona mode: drop a "name:" label the model copied from the examples, then
- * apply the persona's hand-set styleRules ({@link applyStyleRules}). Other modes are unchanged.
+ * hold full stops, dashes, capitals, curly quotes, line breaks, commas and emoji to the person's
+ * measured rates, which the model ignores when only told them. None of it reaches the prompt.
+ * styleRules overrides the drawn style. Other modes are unchanged.
  * @param text - The reply about to be sent.
  * @returns The reply as it should go out.
  */
 export function finishPersonaReply(text: string): string {
   if (getBotMode() !== "persona") return text;
   const labels = [persona.name, cloneUsername(persona.cloneUserId), activeExampleBank()?.name];
-  const out = stripSpeakerLabel(
+  let out = stripSpeakerLabel(
     text,
     labels.filter((n): n is string => !!n),
   );
-  return applyStyleRules(out, persona.styleRules);
+  const stats = activeBankStats();
+  if (!stats) return applyStyleRules(out, persona.styleRules);
+  const { rules, capitalShare } = drawStyleRules(stats, persona.styleRules);
+  // Curly quotes go at the measured rate unless styleRules sets straightQuotes either way
+  if (rules.straightQuotes === undefined) out = matchCurlyQuotes(out, stats.curlyOfQuoted);
+  // Emoji go while the recent replies hold them more often than the person, unless that would
+  // leave nothing
+  if (!windows.emoji.under(stats.emoji)) out = stripEmoji(out) || out;
+  // Before the style rules, so a full stop left at a new line end is stripped with the rest.
+  // Under the window a one-liner may split at their rate; at or over it a burst is joined
+  const under = windows.multiLine.under(stats.multiLine);
+  if (!out.includes("\n")) {
+    if (under) out = matchLineBreaks(out, stats.splitOfMulti);
+  } else if (!under) {
+    out = joinLines(out);
+  }
+  if (!rules.stripCommas && persona.styleRules?.stripCommas === undefined) {
+    out = matchCommaShare(out, stats.comma, windows.comma);
+  }
+  const styled = applyStyleRules(out, rules);
+  const final = capitalShare === undefined ? styled : matchCapitalStart(styled, capitalShare);
+  // Counted here, not after the send: every finished reply is sent straight after
+  windows.multiLine.push(replyHas(final, "multiLine"), stats.multiLine);
+  windows.comma.push(replyHas(final, "comma"), stats.comma);
+  windows.emoji.push(replyHas(final, "emoji"), stats.emoji);
+  return final;
 }
 
 /**
@@ -778,7 +839,48 @@ export function lengthRule(
   stats: Pick<TypingStats, "medianReplyChars" | "p90ReplyChars">,
   cloneName: string,
 ): string {
-  return `Length: half of ${cloneName}'s replies are under ${stats.medianReplyChars} characters and 9 in 10 under ${stats.p90ReplyChars}; go longer only when asked for detail, code or steps, and stay under 1800 characters.`;
+  // Models misjudge a length in characters and run long, but keep to a word count
+  const words = (chars: number): number => Math.max(1, Math.round(chars / 5));
+  return `Length: half of ${cloneName}'s replies are under ${stats.medianReplyChars} characters (about ${words(stats.medianReplyChars)} words) and 9 in 10 under ${stats.p90ReplyChars} (about ${words(stats.p90ReplyChars)} words); go longer only when asked for detail, code or steps, and stay under 1800 characters.`;
+}
+
+/**
+ * How rare a share is, as "1 in N" for the prompt; models follow a count better than a percent.
+ * @param share - A share in (0, 1].
+ * @returns The phrase.
+ */
+function oneIn(share: number): string {
+  return `1 in ${Math.max(2, Math.round(1 / share))}`;
+}
+
+/**
+ * The question, emoji and burst line for persona mode. Left alone, the model ends several times
+ * more of its replies on a question than the person does, adds emoji to many more, and writes a
+ * single line where they send a few short ones. Emoji and line breaks are also held to the
+ * person's share after the reply, but a question can't be taken out afterwards and a one-sentence
+ * reply can't be split.
+ * @param stats - Measured over the clone's real replies.
+ * @param cloneName - Name the clone goes by in the prompt.
+ * @returns The line.
+ */
+export function habitRule(
+  stats: Pick<TypingStats, "question" | "emoji" | "multiLine">,
+  cloneName: string,
+): string {
+  const questions =
+    stats.question >= 0.5
+      ? `${cloneName} asks a question in half their replies or more`
+      : stats.question > 0
+        ? `only about ${oneIn(stats.question)} of ${cloneName}'s replies asks a question`
+        : `${cloneName} almost never asks a question`;
+  const emoji =
+    stats.emoji > 0 ? `about ${oneIn(stats.emoji)} has an emoji` : "they almost never use emoji";
+  // Under 1 in 10 is left out: told about bursts at all, the model writes them too often
+  const bursts =
+    stats.multiLine >= 0.1
+      ? `, and about ${oneIn(stats.multiLine)} goes out as a few short lines, one thought per line`
+      : "";
+  return `Most replies just react or say their bit: ${questions}, ${emoji}${bursts}.`;
 }
 
 /** Measured stats per loaded bank; catch-up swaps in a new bank object, which is measured afresh. */
@@ -989,6 +1091,7 @@ export function getSystemPrompt(
           ? `Length: match how long ${cloneName}'s replies run in the examples; several short lines are fine where they'd send them. Go longer only when asked for detail, code or steps, and stay under 1800 characters.`
           : "Length: 1-3 sentences and under 400 characters by default. Go longer only when asked for detail, code or steps, and stay under 1800 characters.",
     );
+    if (stats) sections.push(habitRule(stats, cloneName));
     if (usePersona && p.mediaRates) {
       sections.push(personaEmoteLine(p.mediaRates, cloneName, serverMediaLabels()));
     }

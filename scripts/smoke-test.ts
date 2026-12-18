@@ -33,6 +33,7 @@ import {
   finishPersonaReply,
   formatExampleBlock,
   getSystemPrompt,
+  habitRule,
   lengthRule,
   localeRule,
   markdownGuide,
@@ -101,19 +102,26 @@ import {
   applyStyleRules,
   botAnswered,
   closeTruncatedReply,
+  drawStyleRules,
   flattenForMemory,
   formatChannelHistoryLine,
   formatCurrentTime,
   type HistoryMessage,
   inlineLabel,
   linkMentions,
+  matchCapitalStart,
+  matchCommaShare,
+  matchCurlyQuotes,
+  matchLineBreaks,
   MEMORY_USER_MAX_CHARS,
   migrateMemoryEntries,
   parseLegacyEntry,
   renderMemory,
   resolveMentions,
   sanitiseInput,
+  ShareWindow,
   snowflakeTime,
+  stripEmoji,
   stripSpeakerLabel,
   truncateForMemory,
   userLabel,
@@ -2715,8 +2723,9 @@ function checkVoiceStats(): void {
   check(
     "voice",
     "the length line gives the median and 9-in-10 lengths and a ceiling",
-    rule.includes("half of Clone's replies are under 24 characters and 9 in 10 under 80") &&
-      rule.includes("stay under 1800 characters"),
+    rule.includes(
+      "half of Clone's replies are under 24 characters (about 5 words) and 9 in 10 under 80 (about 16 words)",
+    ) && rule.includes("stay under 1800 characters"),
   );
 }
 
@@ -3553,6 +3562,103 @@ function checkStyleRules(): void {
     "number ranges keep their en dash; a dash after punctuation or at a line end goes",
     applyStyleRules("2020–2021\nok. — fine\nwait —", { stripDashes: true }) ===
       "2020–2021\nok. fine\nwait",
+  );
+}
+
+/**
+ * Verify the finish-time holds on a persona reply: capitals, curly quotes, commas, line breaks
+ * and emoji kept to the person's measured rates, the share windows behind them, and the one
+ * prompt line on questions, emoji and bursts.
+ */
+function checkReplyHolds(): void {
+  check(
+    "persona",
+    "line starts follow the measured capital rate, leaving links and shouted words alone",
+    matchCapitalStart("yeah\nOk then\nhttps://x.co\nLOL", 1) ===
+      "Yeah\nOk then\nhttps://x.co\nLOL" &&
+      matchCapitalStart("Yeah\nI'm in", 0) === "yeah\ni'm in" &&
+      matchCapitalStart("here\n```js\nconst X = 1\n``` Done\nok", 1) ===
+        "Here\n```js\nconst X = 1\n``` Done\nOk" &&
+      // One draw per reply: a burst is typed on one keyboard
+      matchCapitalStart("obviously\nThe measurements", 0.5, () => 0.9) ===
+        "obviously\nthe measurements",
+  );
+  check(
+    "persona",
+    "curly quotes stay at the measured rate and are straightened otherwise",
+    matchCurlyQuotes("it’s “fine”", 0.4, () => 0.3) === "it’s “fine”" &&
+      matchCurlyQuotes("it’s “fine”", 0.4, () => 0.5) === 'it\'s "fine"' &&
+      matchCurlyQuotes("it's fine", 0, () => 0.9) === "it's fine",
+  );
+  // Each finished reply is pushed as finishPersonaReply does, by what it holds
+  const commas = new ShareWindow(undefined, seededRandom("commas"));
+  const sent = Array.from({ length: 200 }, () => {
+    const out = matchCommaShare("ok, sure, fine", 0.25, commas);
+    commas.push(out.includes(","), 0.25);
+    return out;
+  });
+  check(
+    "persona",
+    "commas are held to the measured share across replies; digit groups and links don't count",
+    Math.abs(sent.filter((r) => r.includes(",")).length - 50) <= 1 &&
+      sent[0] === "ok sure fine" &&
+      matchCommaShare("it cost 1,000", 0, commas) === "it cost 1,000" &&
+      matchCommaShare("see https://x.io/a,b", 0, commas) === "see https://x.io/a,b",
+  );
+  check(
+    "persona",
+    "sentences go on their own lines at the measured rate, never in code or abbreviations",
+    matchLineBreaks("nah. that's wrong! ask him", 0.4, () => 0.3) ===
+      "nah.\nthat's wrong!\nask him" &&
+      matchLineBreaks("nah. that's wrong", 0.4, () => 0.5) === "nah. that's wrong" &&
+      matchLineBreaks("nah\nthat's wrong. ok", 1, () => 0) === "nah\nthat's wrong. ok" &&
+      matchLineBreaks("run `x. y` now. ok", 1, () => 0) === "run `x. y` now. ok" &&
+      matchLineBreaks("e.g. this one... maybe", 1, () => 0) === "e.g. this one... maybe",
+  );
+  // A habit taken whenever it is allowed, over 5,000 replies
+  const settled = (window: ShareWindow, share: number): number => {
+    let taken = 0;
+    for (let i = 0; i < 5000; i++) {
+      const had = window.under(share);
+      if (had) taken++;
+      window.push(had, share);
+    }
+    return taken / 5000;
+  };
+  check(
+    "persona",
+    "a fresh window sits at its share, so a restart brings no burst, and settles there",
+    !new ShareWindow().under(0.3) &&
+      Math.abs(settled(new ShareWindow(undefined, seededRandom("small-share")), 0.023) - 0.023) <
+        0.002 &&
+      Math.abs(settled(new ShareWindow(undefined, seededRandom("mid-share")), 0.29) - 0.29) <
+        0.02 &&
+      settled(new ShareWindow(), 1) === 1,
+  );
+  check(
+    "persona",
+    "emoji go from prose but links, tags and code keep theirs; an emoji-only reply empties",
+    stripEmoji("lol 😂 ok") === "lol ok" &&
+      stripEmoji("see [REACT: 😂] `x 😂`") === "see [REACT: 😂] `x 😂`" &&
+      stripEmoji("12:30:45 fine") === "12:30:45 fine" &&
+      stripEmoji("😂") === "",
+  );
+  const stats = { lowercase: 0, trailingPeriod: 0, dashes: 0, comma: 0.02, capitalStart: 0.5 };
+  const drawn = drawStyleRules(stats, { stripTrailingPeriod: false }, () => 0.5);
+  check(
+    "persona",
+    "the style draw strips at the measured rates, rare commas outright, and a hand-set rule wins",
+    drawn.rules.stripCommas === true &&
+      drawn.rules.stripDashes === true &&
+      drawn.rules.stripTrailingPeriod === false &&
+      drawn.capitalShare === 0.5,
+  );
+  check(
+    "persona",
+    "the habit line gives the rates as counts, and bursts only for someone who sends them",
+    habitRule({ question: 0.05, emoji: 0.1, multiLine: 0.29 }, "Clone") ===
+      "Most replies just react or say their bit: only about 1 in 20 of Clone's replies asks a question, about 1 in 10 has an emoji, and about 1 in 3 goes out as a few short lines, one thought per line." &&
+      !habitRule({ question: 0.6, emoji: 0, multiLine: 0.05 }, "Clone").includes("lines"),
   );
 }
 
@@ -7201,6 +7307,7 @@ void (async () => {
     checkMediaRates();
     await checkExampleBank();
     checkStyleRules();
+    checkReplyHolds();
     checkPersonaPrompt();
     checkPersonaContext();
     await checkPersonaReply();

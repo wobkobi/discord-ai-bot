@@ -5,6 +5,8 @@
 
 import { GeneralMemoryEntry } from "@/types/memory";
 import type { StyleRules } from "@/types/persona";
+import { INLINE_SENTENCE_BREAK_RE, type TypingStats } from "@/utils/dceExchanges";
+import { mapOutsideCode } from "@/utils/discordHelpers";
 import { DateTime } from "luxon";
 
 /** Longest user message kept in long-term memory, in characters. */
@@ -587,6 +589,280 @@ export function stripSpeakerLabel(text: string, names: readonly string[]): strin
 }
 
 /**
+ * Split a one-line, multi-sentence reply into a line per sentence at the person's rate. Someone
+ * who sends thoughts as a burst of short lines gets tidy paragraphs from the model; a reply
+ * already on several lines, or holding code, is left alone.
+ * @param text - The finished reply.
+ * @param share - Of the person's multi-sentence replies, the share split across lines.
+ * @param rng - Random source in [0, 1), swappable for tests.
+ * @returns The text, split or as it was.
+ */
+export function matchLineBreaks(
+  text: string,
+  share: number,
+  rng: () => number = Math.random,
+): string {
+  // search, not test: the pattern is global, and test would carry lastIndex between calls
+  if (text.includes("\n") || text.includes("`") || text.search(INLINE_SENTENCE_BREAK_RE) < 0) {
+    return text;
+  }
+  if (rng() >= share) return text;
+  return text.replace(INLINE_SENTENCE_BREAK_RE, (end) => `${end.trimEnd()}\n`);
+}
+
+/**
+ * Straighten a reply's curly quotes at the rate the person types straight ones. The model curls
+ * every apostrophe once it curls any, while someone switching between phone and desktop curls
+ * only some; a reply with no curly quote is left alone.
+ * @param text - The finished reply.
+ * @param share - Of the person's replies with a quote mark, the share using a curly one.
+ * @param rng - Random source in [0, 1), swappable for tests.
+ * @returns The text, straightened or as it was.
+ */
+export function matchCurlyQuotes(
+  text: string,
+  share: number,
+  rng: () => number = Math.random,
+): string {
+  if (!/[‘’“”]/.test(text) || rng() < share) return text;
+  return text.replace(/[‘’]/g, "'").replace(/[“”]/g, '"');
+}
+
+/** Fewest replies a {@link ShareWindow} remembers. */
+export const SHARE_WINDOW_SIZE = 50;
+
+/** Most replies a {@link ShareWindow} remembers, however small the share. */
+const SHARE_WINDOW_MAX = 1000;
+
+/**
+ * Replies with the habit a {@link ShareWindow} is sized to hold. A window holds a whole number
+ * of them, so a 2% habit in 50 replies sits at one or two: half or double the share. Sized to
+ * about ten, the whole number is within a twentieth of the share.
+ */
+const SHARE_WINDOW_MARKS = 10;
+
+/**
+ * A persona's last sent replies, each marked with whether it had one habit, for holding that
+ * habit to the person's share. Before its first use it is filled as if already at the share, so
+ * a restart brings no burst. The share is read per call, so a changed one takes effect as
+ * replies shift through, the window growing or shrinking to the size the new share calls for.
+ * Only a reply that was really sent is pushed.
+ */
+export class ShareWindow {
+  private readonly marks: boolean[] = [];
+  private primed = false;
+  private size: number;
+
+  /**
+   * Make a window.
+   * @param fixedSize - Replies remembered; none sizes the window to the share on first use.
+   * @param rng - Random source in [0, 1) for where the primed marks sit, swappable for tests.
+   */
+  constructor(
+    private readonly fixedSize?: number,
+    private readonly rng: () => number = Math.random,
+  ) {
+    this.size = fixedSize ?? SHARE_WINDOW_SIZE;
+  }
+
+  /**
+   * Replies with the habit that a run of replies holds at a share: the nearest whole number,
+   * so the held rate lands either side of the share and not always above it.
+   * @param share - The person's share of replies with the habit.
+   * @param of - Replies in the run.
+   * @returns The count.
+   */
+  private target(share: number, of: number): number {
+    return Math.min(of, Math.round(Math.max(0, share) * of));
+  }
+
+  /**
+   * Set the size to the one a share calls for: about {@link SHARE_WINDOW_MARKS} replies with the
+   * habit, within the limits. A fixed size stays, and a share of zero keeps the size it has.
+   * @param share - The person's share of replies with the habit.
+   */
+  private resize(share: number): void {
+    if (this.fixedSize !== undefined || share <= 0) return;
+    const sized = Math.round(SHARE_WINDOW_MARKS / share);
+    this.size = Math.max(SHARE_WINDOW_SIZE, Math.min(SHARE_WINDOW_MAX, sized));
+  }
+
+  /**
+   * Size the window to a share and, on first use only, fill it. The kept marks are spread
+   * evenly from a random offset, so the first one shifts out (and the habit is first allowed)
+   * after a random wait of one reply up to one cycle of 1 / share replies, not the same stretch
+   * each start. Filled to the target exactly, so a fresh window is never under its share.
+   * @param share - The person's share of replies with the habit.
+   */
+  private prime(share: number): void {
+    this.resize(share);
+    if (this.primed) return;
+    this.primed = true;
+    const kept = this.target(share, this.size);
+    const step = kept ? this.size / kept : 0;
+    const offset = this.rng() * step;
+    const at = new Set(Array.from({ length: kept }, (_, j) => Math.floor(offset + j * step)));
+    for (let i = 0; i < this.size; i++) this.marks.push(at.has(i));
+  }
+
+  /**
+   * Whether the replies remembered hold the habit less often than the person does.
+   * @param share - The person's share of replies with the habit.
+   * @returns True while under it.
+   */
+  under(share: number): boolean {
+    this.prime(share);
+    // A window grown by a smaller share holds fewer replies than its size until they are sent,
+    // and is measured over the ones it has
+    const of = Math.min(this.size, this.marks.length);
+    const target = this.target(share, of);
+    // A habit in every reply is always allowed: a full window is never under that share
+    return target === of || this.kept() < target;
+  }
+
+  /**
+   * Remember one sent reply, forgetting the oldest past the window size.
+   * @param had - Whether it had the habit.
+   * @param share - The person's share, for filling the window when this is its first use.
+   */
+  push(had: boolean, share: number): void {
+    this.prime(share);
+    this.marks.push(had);
+    while (this.marks.length > this.size) this.marks.shift();
+  }
+
+  /**
+   * Replies remembered that had the habit, over the newest ones the size covers.
+   * @returns The count.
+   */
+  kept(): number {
+    return this.marks.slice(-this.size).filter(Boolean).length;
+  }
+}
+
+/**
+ * Hold commas to the person's measured share of replies across a run of replies. The model
+ * writes commas in a fixed share of its replies whatever the prompt says, so a random keep
+ * would land at that share times the target; a window instead keeps a reply's commas only while
+ * the replies sent lately are under the target, and strips them otherwise (digit groups, links
+ * and code keep theirs). It cannot add commas, so a bot that uses fewer is left alone. The
+ * window is read, not updated: the reply counts once it is sent.
+ * @param text - The reply, before the style rules.
+ * @param share - Share of the person's real replies with a comma.
+ * @param window - Commas in the persona's recently sent replies.
+ * @returns The reply, with its commas or without.
+ */
+export function matchCommaShare(text: string, share: number, window: ShareWindow): string {
+  const stripped = applyStyleRules(text, { stripCommas: true });
+  return stripped === text || window.under(share) ? text : stripped;
+}
+
+/**
+ * Capitalise each line's first letter at the person's own rate, and lowercase it otherwise.
+ * Told "mostly lowercase", the model writes every line in lowercase, while a phone keyboard
+ * capitalises a third or more of a real person's messages. One draw covers the whole reply, as
+ * a burst is typed on one keyboard: "obviously" over "The measurements..." read as two people. Lines opening with a link, or with
+ * a word in capitals ("LOL", "OMG"), are left alone, and so is fenced code.
+ * @param text - The finished reply.
+ * @param share - Share of the person's real replies that start with a capital.
+ * @param rng - Random source in [0, 1), swappable for tests.
+ * @returns The text with each line's first letter set.
+ */
+export function matchCapitalStart(
+  text: string,
+  share: number,
+  rng: () => number = Math.random,
+): string {
+  const capital = rng() < share;
+  // The lookahead skips a line that opens with a link ("https://...")
+  const setLines = (part: string, midLine: boolean): string =>
+    part.replace(
+      /^([ \t]*)(\p{L})(\p{L}*)(?![\p{L}+.-]*:\/\/)/gmu,
+      (whole, lead: string, first: string, rest: string, at: number) => {
+        // A part that starts right after a closing fence starts mid-line, not at a line start
+        if ((at === 0 && midLine) || (/\p{Lu}/u.test(rest) && rest === rest.toUpperCase())) {
+          return whole;
+        }
+        return lead + (capital ? first.toUpperCase() : first.toLowerCase()) + rest;
+      },
+    );
+  let out = "";
+  let last = 0;
+  for (const m of text.matchAll(FENCED_BLOCK_RE)) {
+    out += setLines(text.slice(last, m.index), last > 0) + m[0];
+    last = m.index + m[0].length;
+  }
+  return out + setLines(text.slice(last), last > 0);
+}
+
+/** Spans emoji stripping leaves alone inside prose: links and bracketed tags such as [REACT: x]. */
+const EMOJI_PROTECTED_RE = /https?:\/\/\S+|\[[^\]\n]*\]/g;
+
+/**
+ * A :shortcode: as the model writes one. It must start with a letter, so a time such as
+ * "12:30:45" is never one, and must not touch a word character on either side, so the colons
+ * in "ratio:lol: ok" are punctuation and not an emote.
+ */
+const SHORTCODE = String.raw`(?<!\w):[A-Za-z_][\w~-]*:(?!\w)`;
+
+/**
+ * An emoji as the model writes it: a pictograph with its skin tone, variation selector and
+ * joined parts, a flag's pair of regional indicators, a live emote tag, or a :shortcode:. The
+ * copyright, registered and trademark signs and the "\u203C" and "\u2049" marks count as pictographs in
+ * Unicode but are typed as punctuation, so they stay.
+ */
+const EMOJI_RE = new RegExp(
+  String.raw`(?![\u00A9\u00AE\u2122\u203C\u2049])\p{Extended_Pictographic}(?:\p{Emoji_Modifier}|\uFE0F|\u200D\p{Extended_Pictographic})*|\p{Regional_Indicator}{2}|<a?:\w+:\d+>|${SHORTCODE}`,
+  "gu",
+);
+
+/**
+ * Apply a transform to the prose of a reply outside the given spans, leaving each span as is.
+ * @param text - Prose, with code already set aside.
+ * @param spans - The spans to leave alone; a global pattern.
+ * @param transform - Rewrites one stretch between spans.
+ * @returns The text with every stretch between spans transformed.
+ */
+function mapOutside(text: string, spans: RegExp, transform: (part: string) => string): string {
+  let out = "";
+  let last = 0;
+  for (const m of text.matchAll(spans)) {
+    out += transform(text.slice(last, m.index)) + m[0];
+    last = m.index + m[0].length;
+  }
+  return out + transform(text.slice(last));
+}
+
+/**
+ * Tidy the gaps a removal left in a stretch of prose: doubled spaces and spaces before a line
+ * break go, and so do runs of blank lines. A space at either end stays, as it may sit against
+ * code or a link.
+ * @param part - The prose after the removal.
+ * @returns The tidied prose.
+ */
+function tidyGaps(part: string): string {
+  return part
+    .replace(/[ \t]{2,}/g, " ")
+    .replace(/[ \t]+(?=\n)/g, "")
+    .replace(/\n{3,}/g, "\n\n");
+}
+
+/**
+ * Strip every emoji from a reply outside code, links and tags, tidying the gaps left in the
+ * prose it touched. Code is never touched, so its indentation and blank lines survive.
+ * @param text - Reply text from the model.
+ * @returns The text without emoji.
+ */
+export function stripEmoji(text: string): string {
+  const strip = (part: string): string => {
+    const stripped = part.replace(EMOJI_RE, "").replace(/\uFE0F|\u200D/g, "");
+    return stripped === part ? part : tidyGaps(stripped);
+  };
+  const out = mapOutsideCode(text, (prose) => mapOutside(prose, EMOJI_PROTECTED_RE, strip));
+  return out === text ? text : out.trim();
+}
+
+/**
  * Spans {@link applyStyleRules} leaves untouched: fenced and inline code, URLs, and Discord
  * tokens such as <:emote:id>.
  */
@@ -635,4 +911,44 @@ export function applyStyleRules(text: string, rules: StyleRules | undefined): st
     new RegExp(`${SLOT_OPEN}(\\d+)${SLOT_CLOSE}`, "g"),
     (_, i: string) => slots[Number(i)] ?? "",
   );
+}
+
+/** The per-reply style draw: rules to apply and the capital-start share for the reply. */
+export interface DrawnStyle {
+  rules: StyleRules;
+  /**
+   * Share for {@link matchCapitalStart}, given the reply was not lowercased; undefined leaves
+   * line starts to the prompt and rules.
+   */
+  capitalShare?: number;
+}
+
+/**
+ * Draw this reply's style at the person's measured rates: lowercase at their lowercase share,
+ * and a trailing full stop or a dash kept at theirs, stripped otherwise. Commas below 3% are
+ * stripped outright. A hand-set rule wins either way. The capital-start share is raised for
+ * replies left un-lowercased, so capitals over all replies still land at theirs.
+ * @param stats - Measured over the person's real replies.
+ * @param handSet - The persona's own styleRules, if any.
+ * @param rng - Random source in [0, 1), swappable for tests.
+ * @returns The rules and the capital-start share.
+ */
+export function drawStyleRules(
+  stats: Pick<TypingStats, "lowercase" | "trailingPeriod" | "dashes" | "comma" | "capitalStart">,
+  handSet: StyleRules = {},
+  rng: () => number = Math.random,
+): DrawnStyle {
+  const drawn: StyleRules = {
+    stripCommas: stats.comma < 0.03,
+    lowercase: rng() < stats.lowercase,
+    stripTrailingPeriod: rng() >= stats.trailingPeriod,
+    stripDashes: rng() >= stats.dashes,
+  };
+  const rules = { ...drawn, ...handSet };
+  if (rules.lowercase) return { rules };
+  // Someone who capitalises almost always or almost never is left to the prompt and rules
+  if (stats.capitalStart <= 0.05 || stats.capitalStart >= 0.95) return { rules };
+  // A lowercase share of 1 always lowercases, so this never divides by zero
+  const lowered = handSet.lowercase === undefined ? stats.lowercase : 0;
+  return { rules, capitalShare: Math.min(1, stats.capitalStart / (1 - lowered)) };
 }

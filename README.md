@@ -136,9 +136,12 @@ server only.
 | `followUps`       | Written by the builder: answered, reacted or left shares when someone replies to them, overall and by depth (`1`, `2`, `3-4`, `5+`)                            |
 | `replyShare`      | Written by the builder: share of their answers sent as a Discord reply                                                                                         |
 
-`styleRules` apply outside code, and only the switches set in the file: nothing is drawn from the
-measured rates. Markdown emphasis, escaped quotes, em dashes and curly quotes in the description are
-cleaned at load with a warning.
+After each reply, code holds full stops, dashes, commas, capitals, curly quotes, line breaks and
+emoji to the person's rates in `typingStats`. The model never sees this step. A switch set in
+`styleRules` overrides the drawn one, and everything outside code is affected. The prompt also gets
+one line with how often they ask a question, use an emoji or send a burst of short lines, since
+those can't be fixed after the fact. Markdown emphasis, escaped quotes, em dashes and curly quotes
+in the description are cleaned at load with a warning.
 
 ---
 

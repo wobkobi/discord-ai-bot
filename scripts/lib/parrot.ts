@@ -70,7 +70,7 @@ export function sheetTerms(
   const text = sheet.baseDescription;
   const words = spaced(text);
   const quotes = countQuotes(text, []).flatMap((q) => q.quote.split(" / "));
-  const triggers = (sheet.topicNotes ?? []).flatMap((n) => n.words);
+  const triggers = (sheet.topicNotes ?? []).flatMap((n) => n.words ?? []);
   const terms = [...quotes, ...triggers, ...properNames(text)].map((t) => phraseWords(t).join(" "));
   const named = habits.map((h) => h.phrase).filter((p) => words.includes(` ${p} `));
   const friends = new Set(people.map((p) => phraseWords(p).join(" ")));
