@@ -1,6 +1,6 @@
 # Merge a saved LoRA adapter (a train.py checkpoint or <dir>/lora) into 16-bit weights that
 # export.sh converts to GGUF. The first merge downloads the full-precision base (~16 GB).
-#   python training/merge.py "fine tuning/train/abuffaloherd/checkpoints/checkpoint-759" "fine tuning/train/abuffaloherd/merged-e1"
+#   python training/merge.py "fine tuning/train/alice/checkpoints/checkpoint-759" "fine tuning/train/alice/merged-e1"
 import sys
 
 from unsloth import FastLanguageModel

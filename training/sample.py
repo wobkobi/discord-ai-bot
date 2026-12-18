@@ -1,7 +1,7 @@
 # Send held-out eval prompts to local llama-servers and write a page with each model's reply
 # beside the real one, for reading epochs or runs against each other.
-#   "fine tuning/train/bin/llama-server.exe" -m "fine tuning/train/gguf/aidan-e1.gguf" --jinja -c 4096 -ngl 99 --port 8101
-#   python training/sample.py --person abuffaloherd e1=8101 e2=8102 [--n 40]
+#   "fine tuning/train/bin/llama-server.exe" -m "fine tuning/train/gguf/alice-e1.gguf" --jinja -c 4096 -ngl 99 --port 8101
+#   python training/sample.py --person alice e1=8101 e2=8102 [--n 40]
 # Two 8B servers at once need about 11 GB of VRAM; on a 10 GB card run one name at a time.
 # Writes <dir>/samples.html. Uses only the standard library, so any Python runs it.
 import argparse

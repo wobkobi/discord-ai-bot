@@ -54,6 +54,11 @@ export interface ChatRequest {
    * (its emote and sticker rosters). Ignored when under 2 or past the system messages.
    */
   cacheSystemCount?: number;
+  /**
+   * Keep several system messages separate on a local server rather than joining them. For a
+   * fine-tune trained on separate system turns, whose template (Llama 3.1's) takes them.
+   */
+  separateSystem?: boolean;
   /** Cap on the whole call, retries included; past it the request is dropped and rejects. */
   timeoutMs?: number;
   maxRetries?: number;
@@ -358,7 +363,7 @@ export function createAiClient(
       // Many local chat templates (Qwen's among them) raise on any system message after the
       // first, so a local server gets them joined; the prefix is unchanged, so its cache holds
       const instructions: SystemModelMessage[] =
-        isLocalModel(req.model) && system.length > 1
+        isLocalModel(req.model) && system.length > 1 && !req.separateSystem
           ? [{ role: "system", content: system.map((m) => m.content).join("\n\n") }]
           : system.map((m, i) => ({
               ...m,

@@ -291,7 +291,7 @@ export const KNOWN_FAILURES: ReadonlyArray<{
     test: (f) =>
       f.code === "context_length_exceeded" ||
       f.code === "string_above_max_length" ||
-      /maximum context length|context window|prompt is too long|exceeds the maximum number of tokens/i.test(
+      /maximum context length|context window|prompt is too long|exceeds the maximum number of tokens|exceeds the available context size/i.test(
         f.message,
       ),
     text: () =>
@@ -419,7 +419,7 @@ export const DEFAULT_MODEL = "openai:gpt-6-luna";
 
 /**
  * The model replies come from: AI_MODEL, or in fine-tune mode FINE_TUNED_MODEL_NAME. A name
- * with a provider prefix (`custom:aidan-persona` on a self-hosted server) is used as given; a
+ * with a provider prefix (`custom:alice-persona` on a self-hosted server) is used as given; a
  * bare name is an OpenAI ft: id.
  * @returns The model string, and the base model the fine-tune falls back to.
  */
@@ -921,9 +921,9 @@ export async function generateReply(
   const historyStart = messages.length;
   // Persona mode leaves long-term memory out: a friend goes on the chat in front of them, and
   // old conversations brought up out of nowhere read as creepy. Fine-tune mode does too, as its
-  // training requests never held a memory block.
+  // training requests never held a memory block; it is still built there for a plain fallback.
   const memoryBlock =
-    mode !== "plain"
+    mode === "persona"
       ? null
       : renderMemory(userMemory.get(userId) ?? [], {
           userName,
@@ -932,7 +932,7 @@ export async function generateReply(
           shownMessageIds: history.map((m) => m.id),
           maxEntries: MAX_MEMORY_ENTRIES,
         });
-  if (memoryBlock) messages.push({ role: "user", content: memoryBlock });
+  if (memoryBlock && mode === "plain") messages.push({ role: "user", content: memoryBlock });
 
   const nicknameBlock = formatNicknames(
     options.nicknames ?? [],
@@ -954,7 +954,7 @@ export async function generateReply(
     });
   }
 
-  const turnsStart = messages.length;
+  let turnsStart = messages.length;
   for (const { role, content } of chain.turns) {
     messages.push({ role, content });
   }
@@ -1000,12 +1000,13 @@ export async function generateReply(
     const masked = mask ? withSwearNote(maskMessages(requestMessages, mask)) : requestMessages;
     const local = isLocalModel(model);
     // A self-hosted fine-tune gets a short budget and one retry, so a NAS that is down or stuck
-    // hands over to the base model in under a minute instead of after four ten-minute tries
+    // hands over to the base model in under a minute instead of after four ten-minute tries. Its
+    // system messages stay separate, as they were in every training record.
     const res = await ai.complete({
       model,
       messages: local ? flattenTextContent(masked) : masked,
       ...(local && model !== baseModel
-        ? { timeoutMs: LOCAL_FINE_TUNE_TIMEOUT_MS, maxRetries: 1 }
+        ? { timeoutMs: LOCAL_FINE_TUNE_TIMEOUT_MS, maxRetries: 1, separateSystem: true }
         : {}),
       maxTokens: expanded ? cap * 2 : cap,
       ...(traits.temperature ? { temperature: 0.8 } : {}),
@@ -1042,17 +1043,18 @@ export async function generateReply(
         res = await requestCompletion(activeModel, requestMessages, expanded);
       } catch (err: unknown) {
         const failure = toApiFailure(err);
+        const reason = KNOWN_FAILURES.find((entry) => entry.test(failure))?.reason;
         // A self-hosted fine-tune also falls back when its server can't be reached or fails:
         // the NAS being off or busy shouldn't cost the reply. A 404 there is a model name the
-        // server doesn't serve.
+        // server doesn't serve; an unclassified status-0 error is the timeout aborting the
+        // retry wait ("Delay was aborted"); a context overflow fits the base model's window.
         const unreachable =
           isLocalModel(activeModel) &&
           (failure.status === 404 ||
-            KNOWN_FAILURES.some(
-              (entry) =>
-                (entry.reason === "network fault" || entry.reason === "provider server error") &&
-                entry.test(failure),
-            ));
+            reason === "network fault" ||
+            reason === "provider server error" ||
+            reason === "context too long" ||
+            (failure.status === 0 && reason === undefined));
         // Fall back to the base model rather than recursing into generateReply, which
         // would re-select the same missing fine-tuned model from env and loop forever
         if (activeModel !== baseModel && (failure.code === "model_not_found" || unreachable)) {
@@ -1072,10 +1074,17 @@ export async function generateReply(
           requestMessages = requestMessages.map((message, i): RequestMessage =>
             i === 0 ? { role: "system", content: staticPrompt } : message,
           );
-          // Fine-tune requests carry no <memory> block, so nothing else needs removing
+          // Fine-tune requests carry no <memory> block; a plain fallback promises one, so it
+          // goes in where history starts and the thread turns shift up by one
+          if (fallbackMode === "plain" && memoryBlock) {
+            requestMessages = requestMessages.toSpliced(historyStart, 0, {
+              role: "user",
+              content: memoryBlock,
+            });
+            turnsStart++;
+          }
           continue;
         }
-        const reason = KNOWN_FAILURES.find((entry) => entry.test(failure))?.reason;
         // An image the provider cannot fetch or parse, a model with no vision, or several
         // large ones over the body limit: the text alone still makes a reply. A text-only
         // model often rejects an image with a 400 in its own words, so an unrecognised 400

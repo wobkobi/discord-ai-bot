@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Turn merged 16-bit weights (from train.py or merge.py) into a Q4_K_M GGUF for llama-swap.
-#   bash training/export.sh "fine tuning/train/abuffaloherd/merged" aidan-persona
+#   bash training/export.sh "fine tuning/train/alice/merged" alice-persona
 # Needs, under "fine tuning/train/": llama.cpp (a clone, for convert_hf_to_gguf.py), bin/ (a
 # llama.cpp release holding llama-quantize) and .venv-convert (see training/requirements-convert.txt).
 # The f16 GGUF is an intermediate (~16 GB) and is deleted after quantising.

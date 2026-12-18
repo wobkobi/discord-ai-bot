@@ -2,8 +2,8 @@
 # scripts/build-training-set.ts. Loss covers only the assistant reply; the prompt (system
 # messages, history, current turn) is context.
 #
-#   python training/train.py --person abuffaloherd
-#   python training/train.py --person abuffaloherd --max-steps 30 --limit 2000   (timing trial)
+#   python training/train.py --person alice
+#   python training/train.py --person alice --max-steps 30 --limit 2000   (timing trial)
 #
 # Reads <dir>/train.jsonl and eval.jsonl; writes <dir>/checkpoints (one per epoch, all kept),
 # <dir>/lora (the adapter) and <dir>/merged (16-bit weights for export.sh). <dir> defaults to
@@ -38,8 +38,8 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--person", required=True)
     ap.add_argument("--dir", help='data and output folder (default "fine tuning/train/<person>")')
-    # One epoch: on the first Aidan run eval loss rose through epoch 2 (3.72, 3.76, 3.80) while
-    # train loss fell, so the second pass mostly memorised his lines
+    # One epoch: on the first full run eval loss rose through epoch 2 (3.72, 3.76, 3.80) while
+    # train loss fell, so the second pass mostly memorised the person's lines
     ap.add_argument("--epochs", type=float, default=1)
     ap.add_argument("--max-steps", type=int, default=-1)
     ap.add_argument("--limit", type=int)
@@ -64,7 +64,12 @@ def main() -> None:
     # GGUF at inference, so training text and live prompts tokenise the same
     def render(rows: list[dict]) -> Dataset:
         texts = [tok.apply_chat_template(r["messages"], tokenize=False) for r in rows]
-        return Dataset.from_dict({"text": texts})
+        # A record past MAX_LEN would be cut from the end, which is the reply the loss falls on,
+        # so it is dropped whole instead
+        kept = [t for t in texts if len(tok(t, add_special_tokens=False).input_ids) <= MAX_LEN]
+        if len(kept) < len(texts):
+            print(f"dropped {len(texts) - len(kept)} records over {MAX_LEN} tokens")
+        return Dataset.from_dict({"text": kept})
 
     train = render(load(os.path.join(out, "train.jsonl"), args.limit))
     evals = render(load(os.path.join(out, "eval.jsonl"), EVAL_RECORDS))
