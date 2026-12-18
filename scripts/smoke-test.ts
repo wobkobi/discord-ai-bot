@@ -146,7 +146,7 @@ import {
   tokenLogLine,
 } from "@/services/replyService";
 import { onTopicTest, pickTopicNotes } from "@/services/topicNotes";
-import { migrateUserMemoryFiles } from "@/store/userMemory";
+import { migrateUserMemoryFiles, userMemory } from "@/store/userMemory";
 import type { Block } from "@/types/block";
 import type { ChatMessage } from "@/types/chat";
 import type { GeneralMemoryEntry } from "@/types/memory";
@@ -1956,8 +1956,9 @@ function fakeAi(handle: (body: Record<string, unknown>) => Response | Promise<Re
  * report what each request carried and what came back.
  * @param failures - Outcomes for the first calls, in order: an entry with a `choice` field is
  *   returned as that completion choice, an empty string as an empty "stop" completion, a
- *   `network` entry as a reset connection, and anything else as an error response with that
- *   `status` and `code`. Later calls reply "hello".
+ *   `network` entry as a reset connection, an `abort` entry as an aborted request, and anything
+ *   else as an error response with that `status`, `code` and `message`. Later calls reply
+ *   "hello".
  * @returns The reply, the messages array of every request made, and every full request body.
  */
 async function replyAfterFailures(failures: unknown[]): Promise<{
@@ -1982,10 +1983,19 @@ async function replyAfterFailures(failures: unknown[]): Promise<{
     if (typeof next === "object" && next !== null && "network" in next) {
       throw new TypeError("fetch failed", { cause: { code: "ECONNRESET" } });
     }
+    if (typeof next === "object" && next !== null && "abort" in next) {
+      throw new DOMException("This operation was aborted", "AbortError");
+    }
     if (next !== undefined && next !== "") {
-      const { status, code } = next as { status: number; code?: string };
+      const { status, code, message } = next as { status: number; code?: string; message?: string };
       return Response.json(
-        { error: { message: "fake failure", type: "invalid_request_error", code: code ?? null } },
+        {
+          error: {
+            message: message ?? "fake failure",
+            type: "invalid_request_error",
+            code: code ?? null,
+          },
+        },
         { status },
       );
     }
@@ -2452,6 +2462,7 @@ async function checkFineTunedModel(): Promise<void> {
     FINE_TUNED_MODEL_NAME: process.env.FINE_TUNED_MODEL_NAME,
     FINE_TUNED_SUPPORTS_VISION: process.env.FINE_TUNED_SUPPORTS_VISION,
     AI_MODEL: process.env.AI_MODEL,
+    CUSTOM_AI_BASE_URL: process.env.CUSTOM_AI_BASE_URL,
   };
   process.env.BOT_MODE = "finetune";
   process.env.FINE_TUNE_NAME = "Kate";
@@ -2486,6 +2497,68 @@ async function checkFineTunedModel(): Promise<void> {
       "the fallback request swaps the training-line prompt for the base model's",
       systemOf(missing.requests[0]).startsWith(trainingLine) &&
         systemOf(missing.requests[1]).startsWith("You are Clone, hanging out"),
+    );
+
+    // A self-hosted fine-tune on the custom provider
+    process.env.FINE_TUNED_MODEL_NAME = "custom:alice-persona";
+    process.env.CUSTOM_AI_BASE_URL = "http://127.0.0.1:9/v1";
+    check(
+      "openai",
+      "a provider-prefixed fine-tune name is used as given",
+      replyModels().model === "custom:alice-persona",
+    );
+    // A stored memory for the fixture user, so leaving it out is something the request does
+    const savedMemory = userMemory.get("0");
+    userMemory.set("0", [
+      { timestamp: Date.now() - 86_400_000, role: "user", name: "alice", content: "i own a boat" },
+    ]);
+    const local = await replyAfterFailures([]);
+    if (savedMemory === undefined) userMemory.delete("0");
+    else userMemory.set("0", savedMemory);
+    const localBody = local.bodies[0];
+    const localMessages = (localBody?.messages ?? []) as { role: string; content: unknown }[];
+    check(
+      "openai",
+      "a self-hosted fine-tune gets flat string content and no memory block",
+      !local.failed &&
+        localBody?.model === "alice-persona" &&
+        localMessages.every((m) => typeof m.content === "string") &&
+        !JSON.stringify(localMessages).includes("<memory>"),
+    );
+    // Training records hold the system messages separately, so the live request must too
+    check(
+      "openai",
+      "a self-hosted fine-tune keeps its system messages separate",
+      localMessages.filter((m) => m.role === "system").length > 1,
+    );
+    // The fine-tune request allows one retry, so two connection failures exhaust it
+    const down = await replyAfterFailures([{ network: true }, { network: true }]);
+    check(
+      "openai",
+      "an unreachable self-hosted fine-tune falls back to the base model",
+      !down.failed &&
+        down.bodies.at(-1)?.model === "gpt-4o" &&
+        systemOf(down.requests.at(-1)).startsWith("You are Clone, hanging out"),
+    );
+    const unknownModel = await replyAfterFailures([{ status: 404 }]);
+    check(
+      "openai",
+      "a self-hosted server that doesn't serve the model falls back to the base model",
+      !unknownModel.failed && unknownModel.bodies.at(-1)?.model === "gpt-4o",
+    );
+    const aborted = await replyAfterFailures([{ abort: true }]);
+    check(
+      "openai",
+      "a self-hosted fine-tune that times out falls back to the base model",
+      !aborted.failed && aborted.bodies.at(-1)?.model === "gpt-4o",
+    );
+    const overflow = await replyAfterFailures([
+      { status: 400, message: "the request exceeds the available context size" },
+    ]);
+    check(
+      "openai",
+      "a self-hosted fine-tune out of context falls back to the base model",
+      !overflow.failed && overflow.bodies.at(-1)?.model === "gpt-4o",
     );
   } finally {
     for (const [key, value] of Object.entries(saved)) {
@@ -2634,6 +2707,7 @@ function checkFineTunePrompt(): void {
       "fine-tune prompt opens with the training line, without persona, length rule or guide",
       system.startsWith("You are a chatbot that replies in the style of Kate.\n") &&
         !system.includes("<persona>") &&
+        !system.includes("<memory>") &&
         !system.includes("Length:") &&
         !system.includes("**bold**") &&
         !system.includes("\\[ ... \\]"),

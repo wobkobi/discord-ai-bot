@@ -1,0 +1,16 @@
+# GGUF conversion for export.sh, in a venv of its own: llama.cpp's converter pins
+# transformers 4.x, which breaks the training venv's transformers 5.x. These match
+# llama.cpp's requirements-convert_hf_to_gguf.txt as of build b13435 (the script uses the
+# clone's own gguf-py ahead of the gguf package).
+#   git clone --depth 1 https://github.com/ggml-org/llama.cpp "fine tuning/train/llama.cpp"
+#   py -3.12 -m venv "fine tuning/train/.venv-convert"
+#   "fine tuning/train/.venv-convert/Scripts/python.exe" -m pip install -r training/requirements-convert.txt
+# llama-quantize (and llama-server for sample.py) come from a llama.cpp release zip
+# (llama-<build>-bin-win-cuda-12.4-x64 plus its cudart zip) unpacked into "fine tuning/train/bin".
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.11.0
+numpy==2.2.6
+sentencepiece==0.2.3
+transformers==4.57.6
+gguf==0.19.0
+protobuf==4.25.9

@@ -17,6 +17,7 @@ src/
 ├─ store/            In-memory + encrypted persistence (user & clone memory)
 ├─ utils/            Helpers (cooldown, file I/O, logging, Discord formatting)
 └─ index.ts          Entry point
+training/            Local fine-tune: train, merge, export to GGUF, sample (Python)
 ```
 
 ---
@@ -67,8 +68,8 @@ image.
 | `BOT_MODE`                   | `finetune`, `persona` or `plain` (default); any other value stops startup         |
 | `AI_MODEL`                   | `provider:model` for `persona` and `plain` (default `openai:gpt-6-luna`)          |
 | `OPENAI_API_KEY`             | OpenAI key (or the chosen provider's own key, below)                              |
-| `FINE_TUNED_MODEL_NAME`      | Model for `finetune`                                                              |
-| `FINE_TUNE_NAME`             | Display name used in fine-tune training (else the bot's name, with a warning)     |
+| `FINE_TUNED_MODEL_NAME`      | Model for `finetune`: `custom:<name>` for a self-hosted one, or a bare OpenAI id  |
+| `FINE_TUNE_NAME`             | Name the training set was built with (else the bot's name, with a warning)        |
 | `FINE_TUNED_SUPPORTS_VISION` | `true` to send images to the fine-tuned model                                     |
 | `BOT_LOCALE`                 | e.g. `en-NZ`: that region's spelling, currency and time zone; the builder uses it |
 | `PERSONA_FILE`               | Persona file, checked before `data/persona.json` then `src/config/persona.json`   |
@@ -110,9 +111,10 @@ provider is known and its key is set.
 
 **Modes**
 
-- `finetune`: `FINE_TUNED_MODEL_NAME` with its training prompt ("You are a chatbot that replies in
-  the style of {name}."). If the model no longer exists it falls back to `persona` (when the persona
-  has a `baseDescription`) or `plain`.
+- `finetune`: `FINE_TUNED_MODEL_NAME` with the short prompt it was trained on ("You are a chatbot
+  that replies in the style of {name}.", no memory). If the model no longer exists, or a self-hosted
+  server is down or takes over 45 s, that reply comes from `AI_MODEL` in `persona` mode (when the
+  persona has a `baseDescription`) or `plain`. See [Local fine-tune](#-local-fine-tune).
 - `persona`: `AI_MODEL` with the persona sheet, about 16 of the person's closest real exchanges and
   a length line from their measured replies. Needs the example bank or the bot stops at startup.
 - `plain`: `AI_MODEL` alone.
@@ -436,6 +438,44 @@ Use `chain` instead of `history` for a reply chain; `expect` is `latest` or `lat
 `baseline`, `no-history`, `no-reply-note`, `no-examples`, `examples-as-you`, `query-last-line`,
 `history-no-you`, `old-header`, `no-fromclone`, `no-own-words` (drops the own-names rule),
 `effort-low`.
+
+---
+
+## 🧠 Local fine-tune
+
+A LoRA on Llama 3.1 8B Instruct, trained on one person's export and served by llama-server (behind
+llama-swap) as `custom:<name>`. Training data comes from the bot itself:
+`scripts/build-training-set.ts` replays `generateReply` in `finetune` mode for every time the person
+answered someone, so the model learns from exactly the request the live bot sends. Any change to
+fine-tune prompt text means building the set again and retraining. Data, venvs, checkpoints and
+GGUFs live in `fine tuning/train/` (gitignored).
+
+1. Build the set (`--no-giphy` for a bot without `GIPHY_API_KEY`). It writes `train.jsonl`,
+   `eval.jsonl` (the newest 5%) and `summary.json`, and prints the name it trained as:
+
+   ```powershell
+   npx tsx --tsconfig scripts/tsconfig.json scripts/build-training-set.ts --person alice --persona-dir <bot>/data/persona --people <bot>/data/people.json
+   ```
+
+2. Set up the two venvs once, as described at the top of `training/requirements.txt` and
+   `training/requirements-convert.txt` (Python 3.12, CUDA GPU with 10 GB or more).
+3. Train (one epoch by default; about 6 h for 12k records on an RTX 3080):
+
+   ```powershell
+   & "fine tuning/train/.venv/Scripts/python.exe" training/train.py --person alice
+   ```
+
+4. Export to Q4_K_M, and optionally compare against another checkpoint (`training/merge.py` turns a
+   checkpoint into weights; `training/sample.py` writes a page of replies to held-out messages):
+
+   ```powershell
+   bash training/export.sh "fine tuning/train/alice/merged" alice-persona
+   ```
+
+5. Copy `fine tuning/train/gguf/alice-persona.gguf` to the llama-swap models folder and point its
+   config at it. Then in the bot's `.env`: `BOT_MODE=finetune`,
+   `FINE_TUNED_MODEL_NAME=custom:alice-persona`, `CUSTOM_AI_BASE_URL=http://<server>:<port>/v1`,
+   `FINE_TUNE_NAME` set to the name step 1 printed, and `AI_MODEL` for the fallback.
 
 ---
 
