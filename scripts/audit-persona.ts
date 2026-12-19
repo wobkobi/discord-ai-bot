@@ -903,7 +903,7 @@ async function runPerson(person: string): Promise<void> {
 
   const people = loadPeople();
   const byUsername = new Map(
-    [...people].map(([id, p]) => [p.username?.toLowerCase(), { id, ...p }]),
+    [...people].map(([id, p]) => [(p.label ?? p.username)?.toLowerCase(), { id, ...p }]),
   );
   const emoteNames = [
     ...new Set(
@@ -997,11 +997,11 @@ async function runPerson(person: string): Promise<void> {
     const { historyMessages, channelHistory } = historyOf(history);
     // Like the controller: the speakers, plus anyone named in the thread or the history
     const named = peopleNamedIn([...turns.map((t) => t.text), channelHistory ?? ""].join("\n"))
-      .map((id) => people.get(id)?.username)
+      .map((id) => people.get(id)?.label ?? people.get(id)?.username)
       .filter((u): u is string => !!u);
     // Then the clone's most-named friends, as the controller adds in persona mode
     const circle = cloneCircle(people)
-      .map((id) => people.get(id)?.username)
+      .map((id) => people.get(id)?.label ?? people.get(id)?.username)
       .filter((u): u is string => !!u);
     const speakers = [
       ...new Set([

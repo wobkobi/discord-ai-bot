@@ -178,4 +178,25 @@ export interface PersonaConfig {
   followUps?: FollowUps;
   /** Share of their answers sent as a Discord reply rather than a plain message. */
   replyShare?: CountedShare;
+  /** How long they take to answer and between the messages of a burst. */
+  pacing?: Pacing;
+}
+
+/** Nine cut points (deciles) of some measured seconds, and how many were measured. */
+export interface MeasuredSeconds {
+  n: number;
+  deciles: number[];
+}
+
+/** One band of {@link Pacing.gaps}: messages up to `upTo` characters, or longer ones for null. */
+export interface PacingBand extends MeasuredSeconds {
+  upTo: number | null;
+}
+
+/** How a person paces their messages, measured from their export. */
+export interface Pacing {
+  /** Seconds before each message that carries on a burst, by its length, shortest band first. */
+  gaps: PacingBand[];
+  /** Seconds from someone else's line to their message straight after it. */
+  answer: MeasuredSeconds;
 }

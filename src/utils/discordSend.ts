@@ -3,6 +3,7 @@
 // 10 attachments) and sends them as a reply followed by follow-ups.
 
 import logger from "@/utils/logger";
+import { MAX_BURST_MS } from "@/utils/pacing";
 import { Message } from "discord.js";
 
 /** Discord's maximum content length for a single message. */
@@ -298,6 +299,8 @@ async function sendWithStickerFallback(
  * @param byLine - Most messages the lines may go out as, pausing before each as if typing it;
  *   false keeps the reply whole.
  * @param typing - Shows the typing indicator; called before each by-line follow-up's pause.
+ * @param gapMs - The pause before a by-line follow-up, from the person's pacing; a short fixed
+ *   pause by length when absent. The pauses of one reply stop at {@link MAX_BURST_MS} in all.
  * @returns Every message sent, in order; empty when there was nothing to send, and short
  *   of the full plan when a follow-up failed.
  */
@@ -309,9 +312,11 @@ export async function sendChunked(
   stickerId?: string,
   byLine: number | false = false,
   typing?: () => Promise<unknown>,
+  gapMs?: (line: string) => number,
 ): Promise<Message[]> {
   const payloads = planPayloads(text, files, stickerId, byLine);
   const sent: Message[] = [];
+  let paused = 0;
   for (const [i, payload] of payloads.entries()) {
     if (i === 0) {
       const msg = await sendWithStickerFallback(first, payload);
@@ -319,12 +324,14 @@ export async function sendChunked(
       continue;
     }
     try {
-      // A typing pause for the line, capped so a burst lands within a few seconds
+      // A typing pause for the line: the person's own pace when known, else a short one by
+      // length; either way a whole burst lands within MAX_BURST_MS
       if (byLine !== false) {
-        // The indicator clears on each sent message; a failure to show it costs nothing
-        await typing?.().catch(() => {});
-        const ms = Math.min(2500, 400 + 30 * (payload.content?.length ?? 0));
-        await new Promise((resolve) => setTimeout(resolve, ms));
+        const line = payload.content ?? "";
+        const wanted = gapMs ? gapMs(line) : Math.min(2500, 400 + 30 * line.length);
+        const ms = Math.max(0, Math.min(wanted, MAX_BURST_MS - paused));
+        paused += ms;
+        await typingPause(ms, typing);
       }
       const msg = await sendWithStickerFallback(rest, payload);
       if (msg) sent.push(msg);
@@ -337,6 +344,22 @@ export async function sendChunked(
     }
   }
   return sent;
+}
+
+/** How often the typing indicator is shown again during a long pause; Discord's lasts ~10 s. */
+const TYPING_REFRESH_MS = 8_000;
+
+/**
+ * Wait while showing the typing indicator, renewing it through a long wait. The indicator
+ * clears on each sent message; a failure to show it costs nothing.
+ * @param ms - How long to wait.
+ * @param typing - Shows the typing indicator.
+ */
+export async function typingPause(ms: number, typing?: () => Promise<unknown>): Promise<void> {
+  for (let left = ms; left > 0; left -= TYPING_REFRESH_MS) {
+    await typing?.().catch(() => {});
+    await new Promise((resolve) => setTimeout(resolve, Math.min(left, TYPING_REFRESH_MS)));
+  }
 }
 
 /** The newest send per channel, so the next one waits its turn. */
@@ -372,6 +395,7 @@ export function inChannelTurn<T>(channelId: string, task: () => Promise<T>): Pro
  * @param stickerId - Sticker to send with the last message, if any.
  * @param byLine - Most messages the lines may go out as; false keeps the reply whole.
  * @param plainIfNewest - Send the first message plain when nothing came after the one answered.
+ * @param gapMs - The pause before each by-line follow-up; see {@link sendChunked}.
  * @returns Every message sent, in order; see {@link sendChunked} for partial failures.
  */
 export function replyChunked(
@@ -381,6 +405,7 @@ export function replyChunked(
   stickerId?: string,
   byLine: number | false = false,
   plainIfNewest = false,
+  gapMs?: (line: string) => number,
 ): Promise<Message[]> {
   const channel = message.channel;
   const reply = (payload: SendPayload): Promise<Message> =>
@@ -390,8 +415,15 @@ export function replyChunked(
   return inChannelTurn(channel.id, () => {
     // Read at send time, inside the turn, so a message that arrived meanwhile is seen
     const first = sendsPlain(plainIfNewest, channel.lastMessageId, message.id) ? plain : reply;
-    return sendChunked(text, files, first, plain, stickerId, byLine, () =>
-      channel.isSendable() ? channel.sendTyping() : Promise.resolve(),
+    return sendChunked(
+      text,
+      files,
+      first,
+      plain,
+      stickerId,
+      byLine,
+      () => (channel.isSendable() ? channel.sendTyping() : Promise.resolve()),
+      gapMs,
     );
   });
 }

@@ -113,6 +113,7 @@ import {
   spendUsd,
   type TokenCount,
 } from "./lib/modelSpend";
+import { measurePacing } from "./lib/pacing";
 import {
   type GroupTopic,
   groupTopics,
@@ -923,6 +924,8 @@ void (async () => {
       }
       console.log(`  each depth pulled towards the overall shares at weight ${weight.toFixed(1)}`);
     }
+    const pacing = measurePacing(exports, target.id);
+    if (!pacing) console.log("Pacing: too few of their messages to measure");
     const replyShare = measureReplyShare(everyReply);
     if (replyShare) {
       console.log(`Sent as a Discord reply: ${pct(replyShare.share)} of ${replyShare.n} answers`);
@@ -1023,6 +1026,7 @@ void (async () => {
       ...(replyShare
         ? { replyShare: { n: replyShare.n, share: Math.round(replyShare.share * 1000) / 1000 } }
         : {}),
+      ...(pacing ? { pacing } : {}),
     };
     const draftFile = path.join(args.out, "persona.draft.json");
     writeFileSync(draftFile, `${JSON.stringify(draft, null, 2)}\n`);

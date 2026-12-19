@@ -765,7 +765,7 @@ async function runPerson(person: string): Promise<void> {
 
   const people = loadPeople();
   const byUsername = new Map(
-    [...people].map(([id, p]) => [p.username?.toLowerCase(), { id, ...p }]),
+    [...people].map(([id, p]) => [(p.label ?? p.username)?.toLowerCase(), { id, ...p }]),
   );
   const idOf = (name: string): string => byUsername.get(name.toLowerCase())?.id ?? `u-${name}`;
   const emoteNames = [
@@ -784,10 +784,10 @@ async function runPerson(person: string): Promise<void> {
    */
   const nicknamesFor = (t: TestMessage): import("@/services/replyService").Nickname[] => {
     const named = peopleNamedIn([t.said.text, ...t.context.map((c) => c.text)].join("\n"))
-      .map((id) => people.get(id)?.username)
+      .map((id) => people.get(id)?.label ?? people.get(id)?.username)
       .filter((u): u is string => !!u);
     const circle = cloneCircle(people)
-      .map((id) => people.get(id)?.username)
+      .map((id) => people.get(id)?.label ?? people.get(id)?.username)
       .filter((u): u is string => !!u);
     return [...new Set([t.said.name, ...named, ...circle])].flatMap((s) => {
       const who = byUsername.get(s.toLowerCase());
