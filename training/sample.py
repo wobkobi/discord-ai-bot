@@ -2,6 +2,9 @@
 # beside the real one, for reading epochs or runs against each other.
 #   "fine tuning/train/bin/llama-server.exe" -m "fine tuning/train/gguf/alice-e1.gguf" --jinja -c 4096 -ngl 99 --port 8101
 #   python training/sample.py --person alice e1=8101 e2=8102 [--n 40]
+# A target can also be a server URL, such as llama-swap on the NAS, with --model naming the model
+# it serves; --temps answers each prompt once per temperature, to compare sampling settings:
+#   python training/sample.py --person alice live=http://nas:8091/v1 --model alice-persona --temps 0.5,0.8
 # Two 8B servers at once need about 11 GB of VRAM; on a 10 GB card run one name at a time.
 # Writes <dir>/samples.html. Uses only the standard library, so any Python runs it.
 import argparse
@@ -14,11 +17,14 @@ import urllib.request
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
-def ask(port: int, messages: list[dict]) -> str:
-    """One chat completion from a llama-server on localhost, at the bot's temperature."""
-    body = json.dumps({"messages": messages, "temperature": 0.8, "max_tokens": 200}).encode()
+def ask(base: str, messages: list[dict], temperature: float, model: str | None) -> str:
+    """One chat completion from an OpenAI-style server at `base` (ending in /v1)."""
+    payload = {"messages": messages, "temperature": temperature, "max_tokens": 200}
+    if model:
+        payload["model"] = model
+    body = json.dumps(payload).encode()
     req = urllib.request.Request(
-        f"http://127.0.0.1:{port}/v1/chat/completions",
+        f"{base}/chat/completions",
         data=body,
         headers={"Content-Type": "application/json"},
     )
@@ -31,9 +37,18 @@ def main() -> None:
     ap.add_argument("--person", required=True)
     ap.add_argument("--dir", help='folder holding eval.jsonl (default "fine tuning/train/<person>")')
     ap.add_argument("--n", type=int, default=40)
-    ap.add_argument("models", nargs="+", help="name=port for each running llama-server")
+    ap.add_argument("--model", help="model name to request, for a server that serves several")
+    ap.add_argument("--temps", default="0.8", help="comma-separated temperatures (default the bot's 0.8)")
+    ap.add_argument("--out", default="samples.html", help="page name, written beside eval.jsonl")
+    ap.add_argument("models", nargs="+", help="name=port of a local llama-server, or name=URL")
     args = ap.parse_args()
-    models = [(m.split("=")[0], int(m.split("=")[1])) for m in args.models]
+    temps = [float(t) for t in args.temps.split(",")]
+    models = []
+    for spec in args.models:
+        name, target = spec.split("=", 1)
+        base = target.rstrip("/") if "://" in target else f"http://127.0.0.1:{int(target)}/v1"
+        for t in temps:
+            models.append((f"{name} t{t}" if len(temps) > 1 else name, base, t))
     work = os.path.abspath(args.dir or os.path.join(ROOT, "fine tuning", "train", args.person))
 
     with open(os.path.join(work, "eval.jsonl"), encoding="utf-8") as f:
@@ -48,9 +63,9 @@ def main() -> None:
         said = prompt[-1]["content"]
         history = next((m["content"] for m in prompt if m["content"].startswith("<channel_history>")), "")
         replies = []
-        for name, port in models:
+        for name, base, temperature in models:
             try:
-                replies.append((name, ask(port, prompt)))
+                replies.append((name, ask(base, prompt, temperature, args.model)))
             except OSError as e:
                 replies.append((name, f"(error: {e})"))
         print(f"[{i + 1}/{len(picks)}] {said[:60]!r}")
@@ -70,7 +85,7 @@ def main() -> None:
         ".said{color:#9cf}th{text-align:left;padding-right:1em;color:#888;vertical-align:top}"
         "pre{white-space:pre-wrap;font-size:12px;color:#999}</style>" + "".join(cards)
     )
-    out = os.path.join(work, "samples.html")
+    out = os.path.join(work, args.out)
     with open(out, "w", encoding="utf-8") as f:
         f.write(page)
     print(f"wrote {out}")
