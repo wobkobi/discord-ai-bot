@@ -12,7 +12,7 @@
 import "./smoke-env";
 
 import { changeLines, describeSettings, data as settingsData } from "@/commands/settings";
-import { modelHasVision, resolveBotMode } from "@/config/botMode";
+import { modelHasVision, promptBotName, resolveBotMode, stickersOffered } from "@/config/botMode";
 import { defaultGuildConfig, guildConfigs, sanitiseGuildConfig } from "@/config/index";
 import { botLocale } from "@/config/locale";
 import { readRepliedTo } from "@/controllers/messageController";
@@ -92,6 +92,7 @@ import {
 } from "@/services/mediaPrompts";
 import {
   flushPeople,
+  labelOf,
   loadPeople,
   notePeople,
   parsePeople,
@@ -123,6 +124,7 @@ import {
   snowflakeTime,
   stripEmoji,
   stripSpeakerLabel,
+  trimRunaways,
   truncateForMemory,
   userLabel,
   withoutBotExchange,
@@ -133,6 +135,7 @@ import {
   reAskFor,
   repeatedRun,
   rollPlainMessage,
+  rollReaction,
 } from "@/services/replyRoll";
 import {
   buildReplyChain,
@@ -145,6 +148,7 @@ import {
   replyModels,
   tokenLogLine,
 } from "@/services/replyService";
+import { historySpeaker } from "@/services/speakers";
 import { onTopicTest, pickTopicNotes } from "@/services/topicNotes";
 import { migrateUserMemoryFiles, userMemory } from "@/store/userMemory";
 import type { Block } from "@/types/block";
@@ -156,6 +160,7 @@ import {
   type FollowUps,
   isMediaHabit,
   type MediaRates,
+  type Pacing,
   type TopicNote,
 } from "@/types/persona";
 import {
@@ -203,6 +208,7 @@ import {
   slugToQuery,
   stripGifReferences,
 } from "@/utils/gifResolver";
+import { answerWaitMs, lineGapMs, MAX_GAP_MS } from "@/utils/pacing";
 import { getInterjectionChance, interjectionGapOpen, noteInterjection } from "@/utils/rateControl";
 import { trimMemory } from "@/utils/trimMemory";
 import { giphyIdFromLink } from "@/utils/urlExtractor/extractGifs";
@@ -2451,6 +2457,148 @@ async function checkDefaultModel(): Promise<void> {
 }
 
 /**
+ * Verify what makes a cloned person's bot act like them: history speakers by user ID, the bot's
+ * trained name, a fine-tune's interjection sent as a plain request, the runaway-loop trimmer,
+ * pacing draws and the reaction roll. The env is set only for the duration of the check.
+ */
+async function checkCloneLikeness(): Promise<void> {
+  const saved = {
+    BOT_MODE: process.env.BOT_MODE,
+    FINE_TUNE_NAME: process.env.FINE_TUNE_NAME,
+    FINE_TUNE_STICKERS: process.env.FINE_TUNE_STICKERS,
+    FINE_TUNED_MODEL_NAME: process.env.FINE_TUNED_MODEL_NAME,
+    AI_MODEL: process.env.AI_MODEL,
+    CUSTOM_AI_BASE_URL: process.env.CUSTOM_AI_BASE_URL,
+  };
+  try {
+    // History speakers: the clone's lines read as "You" only while someone else is answered
+    const ctx = { botId: "b", cloneId: "c", answeringId: "u" };
+    check(
+      "clone",
+      "history labels the bot and the cloned person as You, and anyone else by name",
+      historySpeaker("b", "Bot", ctx) === "You" &&
+        historySpeaker("c", "carol", ctx) === "You" &&
+        historySpeaker("u", "ursula", ctx) === "ursula",
+    );
+    check(
+      "clone",
+      "the cloned person's lines keep their name while they are the one answered",
+      historySpeaker("c", "carol", { ...ctx, answeringId: "c" }) === "carol" &&
+        historySpeaker("c", "carol", { botId: "b", answeringId: "u" }) === "carol",
+    );
+
+    process.env.BOT_MODE = "finetune";
+    process.env.FINE_TUNE_NAME = "Kate";
+    delete process.env.FINE_TUNE_STICKERS;
+    check(
+      "clone",
+      "a fine-tune calls the bot by its trained name and gets no stickers until trained on them",
+      promptBotName("Kate Bot") === "Kate" && !stickersOffered(),
+    );
+    process.env.FINE_TUNE_STICKERS = "true";
+    const stickersOn = stickersOffered();
+    process.env.BOT_MODE = "persona";
+    check(
+      "clone",
+      "FINE_TUNE_STICKERS turns stickers on; other modes keep the display name and stickers",
+      stickersOn && promptBotName("Kate Bot") === "Kate Bot" && stickersOffered(),
+    );
+
+    // An interjection to a self-hosted fine-tune goes out like any other request
+    process.env.BOT_MODE = "finetune";
+    process.env.FINE_TUNED_MODEL_NAME = "custom:alice-persona";
+    process.env.CUSTOM_AI_BASE_URL = "http://127.0.0.1:9/v1";
+    process.env.AI_MODEL = "openai:gpt-4o";
+    const requests: unknown[][] = [];
+    const fake = fakeAi((body) => {
+      requests.push(body.messages as unknown[]);
+      return chatResponse("hello");
+    });
+    const turn = (): Map<string, ChatMessage> =>
+      new Map([["1", { id: "1", role: "user", name: "alice", content: "anyone up" }]]);
+    await generateReply(turn(), "1", fake, "0", { botName: "Kate", scope: "g1", interject: true });
+    const asked = JSON.stringify(requests[0] ?? []);
+    check(
+      "clone",
+      "a fine-tune's interjection has no reaction prompt and no not-addressed line",
+      requests.length === 1 && !asked.includes("[REACT") && !asked.includes("not addressed"),
+    );
+
+    check(
+      "clone",
+      "a runaway word is cut to three and a line said four times to one",
+      trimRunaways(`no ${"blake ".repeat(19)}ok`) === "no blake blake blake ok" &&
+        trimRunaways("lol\nwhat\nlol\nlol\nlol") === "lol\nwhat",
+    );
+    check(
+      "clone",
+      "real repeats stay: a line said twice and a word said three times",
+      trimRunaways("no no no\nyeah\nyeah") === "no no no\nyeah\nyeah",
+    );
+
+    const pacing: Pacing = {
+      gaps: [
+        { upTo: 20, n: 50, deciles: [1, 1, 2, 2, 3, 3, 4, 4, 5] },
+        { upTo: null, n: 50, deciles: [5, 6, 7, 8, 10, 12, 14, 30, 60] },
+      ],
+      answer: { n: 50, deciles: [2, 4, 6, 8, 10, 12, 14, 16, 18] },
+    };
+    const mid = (): number => 0.5;
+    const top = (): number => 0.999_999;
+    check(
+      "clone",
+      "a long line waits longer than a short one, and no line waits past the cap",
+      lineGapMs(pacing, "ok", mid) === 3000 &&
+        lineGapMs(pacing, "x".repeat(80), mid) === 10_000 &&
+        lineGapMs(pacing, "x".repeat(80), top) === MAX_GAP_MS,
+    );
+    check(
+      "clone",
+      "the first message waits the drawn answer time less what has already passed",
+      answerWaitMs(pacing, 4000, mid) === 6000 && answerWaitMs(pacing, 15_000, mid) === 0,
+    );
+    const steps: string[] = [];
+    let sends = 0;
+    const send = (): Promise<Message> => Promise.resolve({ id: String(++sends) } as Message);
+    await sendChunked("one\ntwo three four\nfive", [], send, send, undefined, 5, undefined, (l) => {
+      steps.push(l);
+      return 0;
+    });
+    check(
+      "clone",
+      "each follow-up line of a burst gets its own paced gap",
+      sends === 3 && steps.join("|") === "two three four|five",
+    );
+
+    const rates = {
+      replies: 90,
+      reactions: { uses: 10, days: 5 },
+      reactionEmoji: [
+        { name: "🔥", uses: 3, days: 2 },
+        { name: ":yay:", uses: 7, days: 3 },
+      ],
+    } as unknown as MediaRates;
+    const rolls = (...values: number[]): (() => number) => {
+      let i = 0;
+      return () => values[i++] ?? 0;
+    };
+    check(
+      "clone",
+      "a reaction comes at the person's share of reactions, drawn by how often they used each",
+      rollReaction(rates, rolls(0.05, 0.1)) === "🔥" &&
+        rollReaction(rates, rolls(0.05, 0.5)) === ":yay:" &&
+        rollReaction(rates, rolls(0.2)) === undefined &&
+        rollReaction(undefined) === undefined,
+    );
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
+
+/**
  * Verify the fine-tuned path in {@link generateReply}: the fine-tuned model is requested with
  * sampling settings, images are dropped when it has no vision, and a missing fine-tune falls
  * back to the base model. The env is set only for the duration of the check.
@@ -4136,12 +4284,13 @@ async function checkPeopleUpkeep(): Promise<void> {
     const created = read();
     check(
       "people",
-      "new people are added with username, nickname and empty names, in a new file",
+      "new people are added with a label, username, nickname and empty names, in a new file",
       added === 2 &&
         typeof created.comment === "string" &&
         JSON.stringify(created["111"]) ===
-          JSON.stringify({ username: "sam_99", nickname: "Sammy", names: [] }) &&
-        JSON.stringify(created["222"]) === JSON.stringify({ username: "alex", names: [] }) &&
+          JSON.stringify({ label: "sam_99", username: "sam_99", nickname: "Sammy", names: [] }) &&
+        JSON.stringify(created["222"]) ===
+          JSON.stringify({ label: "alex", username: "alex", names: [] }) &&
         !("bot?" in created),
     );
 
@@ -4153,8 +4302,11 @@ async function checkPeopleUpkeep(): Promise<void> {
     const renamed = read()["111"] ?? {};
     check(
       "people",
-      "a rename updates username and keeps hand-written names, extra fields and the nickname",
+      "a rename updates username and keeps the label, hand-written names, extra fields and the nickname",
       renamed.username === "sam_renamed" &&
+        renamed.label === "sam_99" &&
+        labelOf("111", "sam_renamed", file) === "sam_99" &&
+        labelOf("333", "newcomer", file) === "newcomer" &&
         renamed.nickname === "Sammy" &&
         JSON.stringify(renamed.names) === '["Sam"]' &&
         renamed.note === "keeps this",
@@ -7407,6 +7559,7 @@ void (async () => {
     checkWithoutBotExchange();
     await checkDefaultModel();
     await checkFineTunedModel();
+    await checkCloneLikeness();
     checkPersonaReload();
     checkTopicNotes();
     await checkPersonaSpecifics();

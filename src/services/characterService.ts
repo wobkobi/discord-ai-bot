@@ -1,14 +1,14 @@
 // src/services/characterService.ts
 // Loads persona configuration and builds the static and dynamic system messages for the AI.
 
-import { BotMode, getBotMode } from "@/config/botMode";
+import { BotMode, fineTuneName, getBotMode } from "@/config/botMode";
 import { botLocale } from "@/config/locale";
 import { DATA_DIR } from "@/config/paths";
 import { activeExampleBank, type ExampleBank } from "@/services/exampleBank";
 import { favouriteGifsLine, gifLibraryFor } from "@/services/gifLibrary";
 import { type MediaLabels, mediaLabelsFor } from "@/services/mediaLabels";
 import { gifGuide, personaEmoteLine } from "@/services/mediaPrompts";
-import { namesFor, usernameOf } from "@/services/peopleService";
+import { labelOf, namesFor, usernameOf } from "@/services/peopleService";
 import {
   applyStyleRules,
   comparableLines,
@@ -34,9 +34,11 @@ import {
   FOLLOW_UP_DEPTHS,
   FOLLOW_UP_OUTCOMES,
   type FollowUps,
+  type MeasuredSeconds,
   type MediaCount,
   type MediaRates,
   type MediaUse,
+  type Pacing,
   type PersonaConfig,
   type Shares,
   type StyleRules,
@@ -88,6 +90,7 @@ const KNOWN_PERSONA_KEYS = new Set([
   "typingStats",
   "followUps",
   "replyShare",
+  "pacing",
   "comment",
 ]);
 
@@ -239,6 +242,7 @@ export function validatePersona(
   const measured = {
     followUps: validateFollowUps(record.followUps),
     replyShare: validateCountedShare(record.replyShare),
+    pacing: validatePacing(record.pacing),
   };
   for (const [key, value] of Object.entries(measured)) {
     if (value) Object.assign(persona, { [key]: value });
@@ -418,6 +422,43 @@ function validateFollowUps(raw: unknown): FollowUps | undefined {
     if (shares) byDepth[bucket] = shares;
   }
   return { ...all, byDepth };
+}
+
+/**
+ * Check measured seconds: a positive count and nine ascending, non-negative cut points.
+ * @param raw - The value from the file.
+ * @returns The measurement, or undefined when malformed.
+ */
+function validateSeconds(raw: unknown): MeasuredSeconds | undefined {
+  const r = raw as Partial<MeasuredSeconds> | null;
+  const d = r?.deciles;
+  const ok =
+    Number.isInteger(r?.n) &&
+    r!.n! >= 1 &&
+    Array.isArray(d) &&
+    d.length === 9 &&
+    d.every((s, i) => typeof s === "number" && s >= 0 && (i === 0 || s >= d[i - 1]!));
+  return ok ? { n: r!.n!, deciles: [...d] } : undefined;
+}
+
+/**
+ * Check a `pacing` block: at least one gap band, each with a positive `upTo` or null for the
+ * open band, and the answer delay.
+ * @param raw - The `pacing` value from the file.
+ * @returns The pacing, or undefined when any part is malformed.
+ */
+function validatePacing(raw: unknown): Pacing | undefined {
+  const r = raw as { gaps?: unknown; answer?: unknown } | null;
+  const answer = validateSeconds(r?.answer);
+  if (!answer || !Array.isArray(r?.gaps) || !r.gaps.length) return undefined;
+  const gaps: Pacing["gaps"] = [];
+  for (const band of r.gaps as Array<{ upTo?: unknown }>) {
+    const seconds = validateSeconds(band);
+    const upTo = band?.upTo;
+    if (!seconds || !(upTo === null || (typeof upTo === "number" && upTo > 0))) return undefined;
+    gaps.push({ upTo, ...seconds });
+  }
+  return { gaps, answer };
 }
 
 /**
@@ -623,11 +664,29 @@ export function personaFollowUps(): FollowUps | undefined {
 }
 
 /**
- * The persona's share of answers sent as a Discord reply, in persona mode only.
- * @returns The share, or undefined outside persona mode or when the file has none.
+ * The cloned person's share of answers sent as a Discord reply, in persona and finetune mode:
+ * both send the way the person does.
+ * @returns The share, or undefined in plain mode or when the file has none.
  */
 export function personaReplyShare(): CountedShare | undefined {
-  return getBotMode() === "persona" ? persona.replyShare : undefined;
+  return getBotMode() === "plain" ? undefined : persona.replyShare;
+}
+
+/**
+ * The cloned person's measured media rates for what the bot does without the model (reactions
+ * to an interjection), in persona and finetune mode; {@link personaMediaRates} is the prompt's.
+ * @returns The rates, or undefined in plain mode or when the file has none.
+ */
+export function cloneMediaRates(): MediaRates | undefined {
+  return getBotMode() === "plain" ? undefined : persona.mediaRates;
+}
+
+/**
+ * How the cloned person paces their messages, in persona and finetune mode.
+ * @returns The pacing, or undefined in plain mode or when the file has none.
+ */
+export function personaPacing(): Pacing | undefined {
+  return getBotMode() === "plain" ? undefined : persona.pacing;
 }
 
 /**
@@ -780,28 +839,6 @@ const RECENT_CLONE_KEEP = 5;
  */
 export const FINE_TUNE_SYSTEM_TEMPLATE =
   "You are a chatbot that replies in the style of {display_name}.";
-
-/** Set once the missing FINE_TUNE_NAME warning has been logged. */
-let warnedFineTuneName = false;
-
-/**
- * Name filled into {@link FINE_TUNE_SYSTEM_TEMPLATE}: FINE_TUNE_NAME, or the bot's display
- * name with a one-time warning. It must be the name the training set was built with (the
- * cloned user's username by default).
- * @param botName - The bot's Discord display name.
- * @returns The name to use in the training line.
- */
-function fineTuneName(botName: string): string {
-  const configured = getOptional("FINE_TUNE_NAME").trim();
-  if (configured) return configured;
-  if (!warnedFineTuneName) {
-    warnedFineTuneName = true;
-    logger.warn(
-      `[characterService] FINE_TUNE_NAME is not set; using the bot name "${botName}". Set it to the name the training set was built with.`,
-    );
-  }
-  return botName;
-}
 
 /**
  * The language line for the configured BOT_LOCALE (see {@link botLocale}), worded from the tag so
@@ -971,7 +1008,10 @@ const bankCircles = new WeakMap<ExampleBank, { people: unknown; ids: string[] }>
  * @returns User IDs of people named in at least 5 replies, or [] with no bank loaded.
  */
 export function cloneCircle(
-  people: ReadonlyMap<string, { username?: string; nickname?: string; names: string[] }>,
+  people: ReadonlyMap<
+    string,
+    { label?: string; username?: string; nickname?: string; names: string[] }
+  >,
   limit = 8,
 ): string[] {
   const bank = activeExampleBank();
@@ -982,7 +1022,9 @@ export function cloneCircle(
   for (const [id, p] of people) {
     if (!p.username || id === cloneUserId) continue;
     // Replies naming them in any form, so "@tom ... Thomas" in one reply counts once
-    const patterns = [...new Set([`@${p.username}`, ...p.names])].map(formPattern);
+    const patterns = [...new Set([`@${p.label ?? p.username}`, `@${p.username}`, ...p.names])].map(
+      formPattern,
+    );
     const uses = bank.examples.filter((ex) => patterns.some((re) => re.test(ex.reply))).length;
     if (uses >= 5) counts.push({ id, uses });
   }
@@ -1172,13 +1214,16 @@ export function getDynamicSystemPrompt(options: DynamicPromptOptions): string {
 }
 
 /**
- * The clone's current username. The clone is tracked by ID in the people list, which follows
- * renames; the bank's build-time name stands in until they first post or get mentioned.
+ * The clone's fixed label from the people list, the name every history line and example uses
+ * for them (their username before the label is backfilled); the bank's build-time name stands
+ * in until they are first seen.
  * @param cloneId - The clone's user ID.
- * @returns Their username, or undefined with neither source.
+ * @returns Their label, or undefined with neither source.
  */
 function cloneUsername(cloneId: string): string | undefined {
-  return (cloneId ? usernameOf(cloneId) : undefined) ?? activeExampleBank()?.name;
+  const bankName = activeExampleBank()?.name;
+  if (!cloneId) return bankName;
+  return labelOf(cloneId, usernameOf(cloneId) ?? "") || bankName;
 }
 
 /**

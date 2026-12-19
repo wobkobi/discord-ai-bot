@@ -1,9 +1,11 @@
 // src/utils/dceExchanges.ts
 // Turns DiscordChatExporter JSON exports into example exchanges for one person: what others
 // said, then what that person said back. The builder runs it on exports, and the bot on
-// messages fetched since the export, so both make examples the same way. Pure, so the smoke
-// test runs it on a fixture.
+// messages fetched since the export, so both make examples the same way. People are named by
+// their fixed label from people.json; otherwise it works on plain data, so the smoke test runs
+// it on a fixture.
 
+import { labelOf, loadPeople, type Person } from "@/services/peopleService";
 import type { ExampleExchange, ExampleLine } from "@/types/exampleBank";
 
 /** The parts of a DiscordChatExporter message this reads. */
@@ -197,21 +199,23 @@ function displayName(who: { name: string; nickname?: string }): string {
 }
 
 /**
- * Make message text read the way the bot sees chat: user mentions become "@username", custom emotes
- * become :name: shortcodes, and channel and role tags become "#channel" and "@role". The export
- * writes "@nickname" using today's nicknames; these are swapped for usernames longest first so a
- * nickname that prefixes another can't clip it. A raw <@id> tag not in the mention list becomes
- * "@someone" so a copied tag cannot ping anyone.
+ * Make message text read the way the bot sees chat: user mentions become "@label" (see labelOf in
+ * peopleService, the export's username until the people list has one), custom emotes become
+ * :name: shortcodes, and channel and role tags become "#channel" and "@role". The export writes
+ * "@nickname" using today's nicknames; these are swapped for labels longest first so a nickname
+ * that prefixes another can't clip it. A raw <@id> tag not in the mention list becomes "@someone"
+ * so a copied tag cannot ping anyone.
  * @param message - The exported message.
  * @returns Cleaned, trimmed text.
  */
 export function cleanContent(message: DceMessage): string {
   const mentions = message.mentions ?? [];
-  const names = new Map(mentions.map((m) => [m.id, m.name]));
+  const names = new Map(mentions.map((m) => [m.id, labelOf(m.id, m.name)]));
   let text = message.content;
   for (const m of [...mentions].sort((a, b) => displayName(b).length - displayName(a).length)) {
     const shown = displayName(m);
-    if (shown !== m.name) text = text.split(`@${shown}`).join(`@${m.name}`);
+    const label = names.get(m.id)!;
+    if (shown !== label) text = text.split(`@${shown}`).join(`@${label}`);
   }
   return text
     .replace(/<@!?(\d+)>/g, (_, id: string) => `@${names.get(id) ?? "someone"}`)
@@ -227,9 +231,14 @@ export function cleanContent(message: DceMessage): string {
  * media fields keep only IDs and names.
  * @param raw - One message as exported.
  * @param options - Which optional fields to keep.
+ * @param people - people.json, loaded once per file rather than per message.
  * @returns The slimmed message.
  */
-function slimMessage(raw: DceMessage, options: DceParserOptions): DceMessage {
+function slimMessage(
+  raw: DceMessage,
+  options: DceParserOptions,
+  people: Map<string, Person>,
+): DceMessage {
   const attachments = options.keepAttachments
     ? raw.attachments?.map((a) => ({ url: a.url, fileName: a.fileName }))
     : undefined;
@@ -258,15 +267,16 @@ function slimMessage(raw: DceMessage, options: DceParserOptions): DceMessage {
     type: raw.type,
     timestamp: raw.timestamp,
     content: raw.content,
+    // Named by label from here on, so every reader of an export sees the names the bot uses
     author: {
       id: raw.author.id,
-      name: raw.author.name,
+      name: people.get(raw.author.id)?.label ?? raw.author.name,
       nickname: raw.author.nickname,
       isBot: raw.author.isBot,
     },
     mentions: raw.mentions?.map((m) => ({
       id: m.id,
-      name: m.name,
+      name: people.get(m.id)?.label ?? m.name,
       nickname: m.nickname,
       isBot: m.isBot,
     })),
@@ -283,6 +293,9 @@ function slimMessage(raw: DceMessage, options: DceParserOptions): DceMessage {
  * reactions are dropped unless {@link DceParserOptions} asks for them.
  */
 export class DceExportParser {
+  /** people.json, read once per file so 400k messages don't each check it for changes. */
+  private readonly people = loadPeople();
+
   /**
    * Set what each message keeps.
    * @param options - Which optional fields each message keeps.
@@ -350,7 +363,9 @@ export class DceExportParser {
         if (this.pending !== null && this.depth === 2) {
           const text = this.pending + chunk.slice(start, i + 1);
           this.pending = null;
-          this.messages.push(slimMessage(JSON.parse(text) as DceMessage, this.options));
+          this.messages.push(
+            slimMessage(JSON.parse(text) as DceMessage, this.options, this.people),
+          );
         } else if (this.channelText !== null && this.depth === 1) {
           const raw = JSON.parse(this.channelText + chunk.slice(start, i + 1)) as {
             id?: unknown;

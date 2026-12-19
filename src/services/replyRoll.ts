@@ -1,10 +1,10 @@
 // src/services/replyRoll.ts
 // Persona-mode checks around one reply that never reach the model: whether an answer goes out as
-// a plain message at the person's rate, and whether a reply repeats the bot's own recent words,
-// says back a chat line or copies one of the real examples shown, which earns it one re-ask.
-// Pure, with a swappable rng.
+// a plain message at the person's rate, whether an interjection is a reaction instead, and
+// whether a reply repeats the bot's own recent words, says back a chat line or copies one of the
+// real examples shown, which earns it one re-ask. Pure, with a swappable rng.
 
-import type { CountedShare } from "@/types/persona";
+import type { CountedShare, MediaRates } from "@/types/persona";
 
 /**
  * Whether one answer goes out as a plain channel message instead of a Discord reply, at the
@@ -18,6 +18,30 @@ export function rollPlainMessage(
   rng: () => number = Math.random,
 ): boolean {
   return !!replyShare && rng() >= replyShare.share;
+}
+
+/**
+ * Whether joining in unprompted is a reaction rather than a message, and which: reactions come
+ * at the person's share of reactions among everything they did (replies plus reactions), and
+ * the emoji is drawn by how often they used each. For a model that can't choose a reaction
+ * itself, as a fine-tune never saw one.
+ * @param rates - Their measured media rates; none never reacts.
+ * @param rng - Random source in [0, 1), swappable for tests.
+ * @returns The emoji as their rates name it (":name:" or a standard emoji), or undefined.
+ */
+export function rollReaction(
+  rates: MediaRates | undefined,
+  rng: () => number = Math.random,
+): string | undefined {
+  const used = rates?.reactionEmoji.filter((e) => e.uses > 0) ?? [];
+  const reactions = rates?.reactions.uses ?? 0;
+  if (!rates || !used.length || rng() >= reactions / (reactions + rates.replies)) return undefined;
+  let pick = rng() * used.reduce((sum, e) => sum + e.uses, 0);
+  for (const e of used) {
+    pick -= e.uses;
+    if (pick < 0) return e.name;
+  }
+  return used.at(-1)!.name;
 }
 
 /** Words in a row a reply may share with one of the bot's recent messages before it is a repeat. */

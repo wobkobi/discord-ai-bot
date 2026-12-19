@@ -2,16 +2,18 @@
 // Manages incoming Discord messages: applies rate limits, tracks conversation threads,
 // updates long-term memory, triggers AI reply generation, and persists chat state.
 
-import { getBotMode } from "@/config/botMode";
+import { getBotMode, promptBotName, stickersOffered } from "@/config/botMode";
 import type { AiClient } from "@/services/ai/client";
 import { followCloneMessage } from "@/services/bankCatchUp";
 import {
   cloneCircle,
+  cloneMediaRates,
   cloneUserId,
   finishPersonaReply,
   personaExamplesFile,
   personaFollowUps,
   personaLineCap,
+  personaPacing,
   personaReplyShare,
   refreshPersona,
 } from "@/services/characterService";
@@ -29,6 +31,7 @@ import {
 import { gifLibraryFor, libraryGifsIn } from "@/services/gifLibrary";
 import {
   aboutFor,
+  labelOf,
   loadPeople,
   namesFor,
   notePeople,
@@ -45,12 +48,14 @@ import {
   MEMORY_USER_MAX_CHARS,
   replaceGifUrls,
   resolveMentions,
+  trimRunaways,
   truncateForMemory,
   userLabel,
   type HistoryMessage,
 } from "@/services/promptFormat";
-import { RECENT_OWN_KEEP, rollPlainMessage } from "@/services/replyRoll";
+import { RECENT_OWN_KEEP, rollPlainMessage, rollReaction } from "@/services/replyRoll";
 import { generateReply, type Nickname, type RepliedTo } from "@/services/replyService";
+import { historySpeaker } from "@/services/speakers";
 import { updateCloneMemory } from "@/store/cloneMemory";
 import { updateUserMemory } from "@/store/userMemory";
 import type { Block } from "@/types/block";
@@ -70,9 +75,10 @@ import {
   resolveReactTag,
   resolveStickerTag,
 } from "@/utils/discordHelpers";
-import { replyChunked } from "@/utils/discordSend";
+import { replyChunked, typingPause } from "@/utils/discordSend";
 import { loadConversations, saveConversations } from "@/utils/fileUtils";
 import logger from "@/utils/logger";
+import { answerWaitMs, lineGapMs } from "@/utils/pacing";
 import {
   clampTimeoutMs,
   getCooldownConfig,
@@ -429,8 +435,13 @@ function mentionTargets(
   for (const msg of recent) {
     add(msg.author.id, displayNameOf(msg), msg.author.globalName, msg.author.username);
   }
-  // What friends call each person, so "@Sam" pings the right one too
-  for (const [id, known] of people) for (const name of namesFor(id)) known.add(name);
+  // Their label (the name the model knows them by) and what friends call them, so "@Sam"
+  // pings the right one too
+  for (const [id, known] of people) {
+    const label = loadPeople().get(id)?.label;
+    if (label) known.add(label);
+    for (const name of namesFor(id)) known.add(name);
+  }
   return people;
 }
 
@@ -470,10 +481,13 @@ async function nicknamesOf(
       (await message.client.users.fetch(id).catch(() => null));
     // The people file remembers the last username and nickname seen, for people not cached
     const stored = loadPeople().get(id);
-    const username = user?.username ?? stored?.username;
-    if (!username) continue;
+    const current = user?.username ?? stored?.username;
+    if (!current) continue;
+    // Named by their label, the same name their history lines and turns carry
+    const username = labelOf(id, current);
     let nickname = stored?.nickname;
-    if (member) nickname = member.displayName !== username ? member.displayName : undefined;
+    if (member) nickname = member.displayName !== current ? member.displayName : undefined;
+    if (nickname === username) nickname = undefined;
     const called = namesFor(id);
     const about = aboutFor(id);
     if (nickname || called.length || about) out.push({ username, nickname, called, about });
@@ -497,16 +511,17 @@ function peopleSeenIn(message: Message): Sighting[] {
 }
 
 /**
- * Relabel a thread's turns with each speaker's current username, so a turn saved before
- * someone renamed doesn't read as a second person. Speakers not in the user cache keep the
- * stored label.
+ * Relabel a thread's turns with each speaker's label, so a turn saved before the people list
+ * had one doesn't read as a second person. Speakers with no label and not in the user cache
+ * keep the stored name.
  * @param conversation - The thread about to be sent.
  * @param client - Client whose user cache holds current usernames.
  */
 function refreshSpeakerLabels(conversation: ConversationContext, client: Client): void {
   for (const turn of conversation.messages.values()) {
-    const current = turn.userId ? client.users.cache.get(turn.userId)?.username : undefined;
-    if (current) turn.displayName = current;
+    if (!turn.userId) continue;
+    const current = client.users.cache.get(turn.userId)?.username ?? turn.displayName;
+    if (current) turn.displayName = labelOf(turn.userId, current);
   }
 }
 
@@ -569,8 +584,12 @@ async function replyWorkflow(
   interject: boolean,
   followUp?: FollowUpPlan,
 ): Promise<boolean> {
+  // A fine-tune saw a ping of the person it was trained on as "@name" in every record, so the
+  // ping stays in under that name; other modes drop it, as the prompt already says who is asked
+  const finetune = getBotMode() === "finetune";
+  const botPing = finetune ? `@${promptBotName(client.user!.displayName)}` : "";
   const cleanContent = message.content
-    .replace(new RegExp(`<@!?${client.user!.id}>`, "g"), "")
+    .replace(new RegExp(`<@!?${client.user!.id}>`, "g"), botPing)
     .trim();
   const left = followUp?.outcome === "left";
 
@@ -599,9 +618,11 @@ async function replyWorkflow(
   await ensureContextLoaded(contextKey);
 
   const convIds = idMaps.get(contextKey)!;
+  // A fine-tune was trained on one turn after fresh channel history, never on a long thread, so
+  // in finetune mode every message starts its own; earlier replies show up in the history
   const replyToId = message.reference?.messageId;
   const threadId =
-    replyToId && convIds.has(replyToId)
+    !finetune && replyToId && convIds.has(replyToId)
       ? convIds.get(replyToId)!
       : `${message.channel.id}-${message.id}`;
 
@@ -732,7 +753,12 @@ export async function readRepliedTo(
     const { blocks } = await extractInputs(original);
     return {
       id: original.id,
-      speaker: userLabel(RELAYED_NAME_RE.test(sharer) ? sharer : original.author.username),
+      authorId: original.author.id,
+      speaker: userLabel(
+        RELAYED_NAME_RE.test(sharer)
+          ? sharer
+          : labelOf(original.author.id, original.author.username),
+      ),
       text: (relay ? relay[2]! : content).trim().slice(0, REPLIED_TO_MAX_CHARS).toWellFormed(),
       blocks: await withLivePictures(original, blocks),
     };
@@ -767,7 +793,14 @@ async function replyInThread(
   followUp?: FollowUpPlan,
 ): Promise<boolean> {
   const userId = message.author.id;
-  const botName = client.user!.displayName;
+  const finetune = getBotMode() === "finetune";
+  const botName = promptBotName(client.user!.displayName);
+  // The cloned person's lines read as "You" in finetune mode, as in its training records
+  const speakers = {
+    botId: client.user!.id,
+    ...(finetune && cloneUserId ? { cloneId: cloneUserId } : {}),
+    answeringId: userId,
+  };
   const { conversation, convIds, aliases, userChat, promptContent } = recordUserTurn(
     message,
     client,
@@ -790,7 +823,7 @@ async function replyInThread(
         .sort((a, b) => b.createdTimestamp - a.createdTimestamp);
       const lines: HistoryMessage[] = [];
       for (const msg of newestFirst) {
-        const speaker = msg.author.id === client.user!.id ? "You" : userLabel(msg.author.username);
+        const speaker = historySpeaker(msg.author.id, msg.author.username, speakers);
         const content = resolveMentions(msg.content, mentionNamesOf(msg));
         const line = formatChannelHistoryLine({
           timestamp: msg.createdTimestamp,
@@ -836,10 +869,15 @@ async function replyInThread(
     }
   }
 
-  const [{ blocks, genericUrls }, repliedTo] = await Promise.all([
+  const [{ blocks, genericUrls }, readReply] = await Promise.all([
     extractInputs(message),
     readRepliedTo(message, client.user!.id),
   ]);
+  // A fine-tune never saw a quoted reply to its own person: in training that line only shows in
+  // the history, which the reply note points at. Judged by the fetched author, since
+  // repliedUser is missing when the reply doesn't ping
+  const repliedTo =
+    finetune && cloneUserId && readReply?.authorId === cloneUserId ? undefined : readReply;
 
   if (conversation.messages.size >= MESSAGE_LIMIT) {
     // Reset the thread but keep the message being answered - clearing it too would
@@ -855,6 +893,13 @@ async function replyInThread(
   }
 
   const scope = message.guild ? message.guild.id : "dm";
+  // A fine-tune never learnt to choose a reaction, so its joining in is sometimes one at the
+  // person's measured rate, drawn here instead of by the model
+  if (finetune && interject) {
+    const emoji = rollReaction(cloneMediaRates());
+    const rolled = emoji ? resolveReactTag(`[REACT: ${emoji}]`, message.guild).reaction : undefined;
+    if (rolled) return reactInstead(message, rolled, userChat.displayName, promptContent, scope);
+  }
   const { text, mathBuffers, failed, unsendable } = await generateReply(
     conversation.messages,
     message.id,
@@ -870,7 +915,7 @@ async function replyInThread(
       genericUrls,
       ...(repliedTo ? { repliedTo } : {}),
       emoteNames: message.guild ? guildEmoteNames(message.guild) : [],
-      stickerNames: message.guild ? guildStickerNames(message.guild) : [],
+      stickerNames: message.guild && stickersOffered() ? guildStickerNames(message.guild) : [],
       interject,
       nicknames: await nicknamesOf(message, conversation, client.user!.id, channelHistory),
       recentOwn: recentOwn.get(message.channelId) ?? [],
@@ -902,27 +947,14 @@ async function replyInThread(
   // offered one; replyService strips the tag from a reply to someone who spoke to the bot.
   const reaction = interject ? reactionAlone(tagged, output, !!sticker) : undefined;
 
-  // With no sent message there is no thread turn to key a reaction on, so memory alone
-  // records it; the entry has no message ID, so the renderer always shows it and the model
-  // knows it reacted. A failed react (missing permission, emote deleted, message gone) leaves
-  // the interjection silent, as nobody asked for it.
-  if (reaction) {
-    try {
-      await message.react(reaction.id);
-    } catch (err) {
-      logger.warn(`[messageController] Could not react ${reaction.label} to ${message.id}:`, err);
-      return false;
-    }
-    logger.info(`👍 Reacted ${reaction.label} to ${message.id} without a reply`);
-    await rememberExchange(message, userChat.displayName, promptContent, scope, {
-      timestamp: Date.now(),
-      content: `[reacted: ${reaction.label}]`,
-    });
-    return true;
-  }
+  if (reaction) return reactInstead(message, reaction, userChat.displayName, promptContent, scope);
 
-  // Persona typing habits, applied before anything is stored so history matches what was sent
-  if (!failed) output = finishPersonaReply(output);
+  // Persona typing habits, and a fine-tune's runaway loops cut (outside code, where repeated
+  // lines are real), applied before anything is stored so history matches what was sent
+  if (!failed) {
+    output = finishPersonaReply(output);
+    if (finetune) output = mapOutsideCode(output, trimRunaways);
+  }
 
   // Only the sent text carries <@id> tags; history and memory keep "@Name", since stored
   // mention tags are stripped from the prompt and the model would lose who was named
@@ -931,16 +963,26 @@ async function replyInThread(
   // keeps each person to one ping per reply
   const linked = new Set<string>();
   const linkedOutput = mapOutsideCode(output, (prose) => linkMentions(prose, people, linked));
-  // A persona's lines go out as separate messages, the way the real person sends a burst, and
-  // some answers go out plain rather than as a Discord reply, at the person's rate
-  const persona = !failed && getBotMode() === "persona";
+  // A cloned person's lines (persona or fine-tune) go out as separate messages at their own
+  // pace, the way they send a burst, after about as long as they take to answer; some answers
+  // go out plain rather than as a Discord reply, at their rate
+  const clone = !failed && getBotMode() !== "plain";
+  const pacing = clone ? personaPacing() : undefined;
+  if (pacing) {
+    const wait = answerWaitMs(pacing, Date.now() - message.createdTimestamp);
+    const channel = message.channel;
+    await typingPause(wait, () =>
+      channel.isSendable() ? channel.sendTyping() : Promise.resolve(),
+    );
+  }
   const sent = await replyChunked(
     message,
     linkedOutput,
     attachments,
     sticker?.id,
-    persona ? personaLineCap() : false,
-    persona && rollPlainMessage(personaReplyShare()),
+    clone ? personaLineCap() : false,
+    clone && rollPlainMessage(personaReplyShare()),
+    pacing ? (line) => lineGapMs(pacing, line) : undefined,
   );
   const [first] = sent;
   if (!first) {
@@ -984,6 +1026,41 @@ async function replyInThread(
     timestamp: first.createdTimestamp,
     messageId: first.id,
     content: replaceGifUrls(recorded),
+  });
+  return true;
+}
+
+/**
+ * React to a message in place of a reply. With no sent message there is no thread turn to key
+ * the reaction on, so memory alone records it; the entry has no message ID, so the renderer
+ * always shows it and the model knows it reacted. A failed react (missing permission, emote
+ * deleted, message gone) leaves the interjection silent, as nobody asked for it.
+ * @param message - Message reacted to.
+ * @param reaction - The resolved reaction.
+ * @param reaction.id - What `message.react` takes.
+ * @param reaction.label - How it reads in text.
+ * @param displayName - Author's display name, labelling their half in memory.
+ * @param promptContent - The author's text as the model saw it.
+ * @param scope - Guild ID or "dm".
+ * @returns Whether the reaction went on.
+ */
+async function reactInstead(
+  message: Message,
+  reaction: { id: string; label: string },
+  displayName: string | undefined,
+  promptContent: string,
+  scope: string,
+): Promise<boolean> {
+  try {
+    await message.react(reaction.id);
+  } catch (err) {
+    logger.warn(`[messageController] Could not react ${reaction.label} to ${message.id}:`, err);
+    return false;
+  }
+  logger.info(`👍 Reacted ${reaction.label} to ${message.id} without a reply`);
+  await rememberExchange(message, displayName, promptContent, scope, {
+    timestamp: Date.now(),
+    content: `[reacted: ${reaction.label}]`,
   });
   return true;
 }

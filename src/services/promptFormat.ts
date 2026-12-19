@@ -569,6 +569,44 @@ export function closeTruncatedReply(text: string): string {
   return fences % 2 === 1 ? `${text}\n\`\`\`\n…` : `${text}…`;
 }
 
+/** A word this many times in a row is a model stuck in a loop, not a person. */
+const RUNAWAY_WORD_RUN = 8;
+/** What is left of such a run: a few repeats, which real people do type. */
+const RUNAWAY_WORD_KEEP = 3;
+/** A line said this many times in one reply is a loop; real repeats stop well short of it. */
+const RUNAWAY_LINE_COUNT = 4;
+
+/**
+ * Cut the loops a small local model falls into ("blake blake blake ..." nineteen times, one line
+ * over and over) while keeping the repeats real people type. A word repeated
+ * {@link RUNAWAY_WORD_RUN}+ times in a row (case-insensitive) is cut to
+ * {@link RUNAWAY_WORD_KEEP}; a line said {@link RUNAWAY_LINE_COUNT}+ times keeps only its first.
+ * @param text - The reply.
+ * @returns The reply without runaway repeats.
+ */
+export function trimRunaways(text: string): string {
+  // (\S+) then 7+ more of the same token, each after whitespace; the backreference is
+  // case-insensitive under the i flag
+  const words = text.replace(
+    new RegExp(`(?<!\\S)(\\S+)(?:[ \\t]+\\1){${RUNAWAY_WORD_RUN - 1},}(?!\\S)`, "gi"),
+    (_run, word: string) => Array<string>(RUNAWAY_WORD_KEEP).fill(word).join(" "),
+  );
+  const lines = words.split("\n");
+  const key = (line: string): string => line.trim().toLowerCase();
+  const counts = new Map<string, number>();
+  for (const line of lines) if (key(line)) counts.set(key(line), (counts.get(key(line)) ?? 0) + 1);
+  const seen = new Set<string>();
+  return lines
+    .filter((line) => {
+      const k = key(line);
+      if (!k || (counts.get(k) ?? 0) < RUNAWAY_LINE_COUNT) return true;
+      if (seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    })
+    .join("\n");
+}
+
 /**
  * Remove a speaker label the model put on its own lines ("tom_w: yeah"). Examples and
  * history show every line as "Name: text", and models copy the shape however often they are

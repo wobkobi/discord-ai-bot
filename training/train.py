@@ -17,7 +17,8 @@ from unsloth import FastLanguageModel  # must import before transformers/trl
 from unsloth.chat_templates import train_on_responses_only
 
 from datasets import Dataset
-from trl import SFTConfig, SFTTrainer
+# trl exports these lazily, which Pylance reads as private
+from trl import SFTConfig, SFTTrainer  # pyright: ignore[reportPrivateImportUsage]
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BASE = "unsloth/Meta-Llama-3.1-8B-Instruct-bnb-4bit"
@@ -91,7 +92,8 @@ def main() -> None:
             max_steps=args.max_steps,
             learning_rate=args.lr,
             lr_scheduler_type="cosine",
-            warmup_ratio=0.03,
+            # A float under 1 is a share of all steps (transformers 5 dropped warmup_ratio)
+            warmup_steps=0.03,
             logging_steps=10,
             eval_strategy="steps",
             eval_steps=400,

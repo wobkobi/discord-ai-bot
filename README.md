@@ -71,6 +71,7 @@ image.
 | `FINE_TUNED_MODEL_NAME`      | Model for `finetune`: `custom:<name>` for a self-hosted one, or a bare OpenAI id  |
 | `FINE_TUNE_NAME`             | Name the training set was built with (else the bot's name, with a warning)        |
 | `FINE_TUNED_SUPPORTS_VISION` | `true` to send images to the fine-tuned model                                     |
+| `FINE_TUNE_STICKERS`         | `true` once the fine-tune was trained on a set with stickers (offers the roster)  |
 | `BOT_LOCALE`                 | e.g. `en-NZ`: that region's spelling, currency and time zone; the builder uses it |
 | `PERSONA_FILE`               | Persona file, checked before `data/persona.json` then `src/config/persona.json`   |
 | `USE_MARKDOWN_GUIDE`         | `false` drops the built-in Discord formatting guide from the prompt               |
@@ -230,7 +231,13 @@ The builder also measures, from who replied to whom, timing and reactions alone:
 does when someone replies to them within 20 seconds of their own last message, so they were still
 there to see it (`followUps`: answered within 5 minutes, reacted only, or left, by how many times in
 a row they had already answered that person, each depth pulled towards the overall shares), and how
-often they answer with a Discord reply (`replyShare`). The draft has no `styleRules`.
+often they answer with a Discord reply (`replyShare`), and how they pace their messages (`pacing`:
+the gap before each line that carries on a burst, by its length, and how soon they answer someone).
+The draft has no `styleRules`. To add `pacing` to an existing persona without rebuilding it:
+
+```powershell
+npx tsx --tsconfig scripts/tsconfig.json scripts/add-pacing.ts --persona <bot>/data/persona/persona.json --write
+```
 
 ### How the bot uses them
 
@@ -241,6 +248,12 @@ from those; code does not plan the reply. A burst is capped at the person's 90th
 (2 to 10, else 5). Each reply is sent as a Discord reply as often as `replyShare` says, else as a
 plain message, but only plain while the message it answers is still the newest in the channel. The
 last 5 library GIFs sent in a channel are not picked again.
+
+Persona and finetune mode both send a reply's lines as separate messages, the way the person sends a
+burst. With `pacing`, the first waits about as long as the person takes to answer (less the time the
+model already took, at most 20 s) and each later line waits a gap drawn from theirs for a line that
+long (at most 20 s a line and 45 s a burst), with the typing indicator up; without it, lines go out
+a second or two apart.
 
 Spoken to (a typed @, a Discord reply to the bot or a DM), the bot answers in words in every mode:
 it is never offered a reaction, and a reply that comes back as only a reaction is asked again for
@@ -270,13 +283,16 @@ restart.
 
 ### People and names
 
-`data/people.json` maps user IDs to people. The bot fills in `username` and `nickname`; you add
-`names` (what friends call them, which the bot can ping by) and optionally `about` (who they are to
-the group, written to this bot). The bot rereads the file on change.
+`data/people.json` maps user IDs to people. `label` is the one name the model knows them by in every
+mode (speaker labels, @mentions, turn names): the bot sets it the first time it sees someone and
+never changes it, so a rename doesn't make them a stranger. The bot keeps `username` and `nickname`
+current; you add `names` (what friends call them, which the bot can ping by) and optionally `about`
+(who they are to the group, written to this bot). The bot rereads the file on change.
 
 ```json
 {
   "123456789012345678": {
+    "label": "sam_99",
     "username": "sam_99",
     "nickname": "Sammy",
     "names": ["Sam"],
@@ -475,7 +491,21 @@ GGUFs live in `fine tuning/train/` (gitignored).
 5. Copy `fine tuning/train/gguf/alice-persona.gguf` to the llama-swap models folder and point its
    config at it. Then in the bot's `.env`: `BOT_MODE=finetune`,
    `FINE_TUNED_MODEL_NAME=custom:alice-persona`, `CUSTOM_AI_BASE_URL=http://<server>:<port>/v1`,
-   `FINE_TUNE_NAME` set to the name step 1 printed, and `AI_MODEL` for the fallback.
+   `FINE_TUNE_NAME` set to the name step 1 printed, and `AI_MODEL` for the fallback. A set built
+   with stickers (the default; `summary.json` says so) also needs `FINE_TUNE_STICKERS=true`.
+6. Before the bot first runs with labels, give everyone in the exports the name the set used, so a
+   rename never changes what the model sees (existing labels are kept):
+
+   ```powershell
+   npx tsx --tsconfig scripts/tsconfig.json scripts/seed-people-labels.ts --people <bot>/data/people.json --write
+   ```
+
+In finetune mode the bot sends the request shape the set was built with: every message is a fresh
+one-turn request with freshly fetched channel history, the person's own lines read as "You", a ping
+of the bot reads as `@<FINE_TUNE_NAME>`, emotes are listed by bare name, and joining in unprompted
+is an ordinary request (or, at the person's measured rate, one of their usual reactions). Runaway
+loops (a word 8+ times in a row, a line 4+ times) are cut before sending; llama-server's
+`--dry-multiplier 0.8` helps prevent them.
 
 ---
 

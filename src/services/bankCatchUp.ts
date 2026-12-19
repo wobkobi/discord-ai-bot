@@ -11,7 +11,7 @@ import {
   parseExampleBank,
   setExampleBank,
 } from "@/services/exampleBank";
-import { notePeople, PEOPLE_FILE, sightingOf } from "@/services/peopleService";
+import { labelOf, notePeople, PEOPLE_FILE, sightingOf } from "@/services/peopleService";
 import type { BankSource, ExampleBankFile, StoredExample } from "@/types/exampleBank";
 import {
   buildExchanges,
@@ -62,21 +62,22 @@ function snowflakeAt(ms: number): string {
 
 /**
  * Put a fetched message in the export's shape, so {@link buildExchanges} treats live and
- * exported messages alike. Mentions carry usernames, so cleaning turns raw <@id> tags into
- * "@username" as the export's do; a tag Discord left out of the mention list is looked up in
- * the user cache.
+ * exported messages alike. People carry their labels (see labelOf in peopleService), so cleaning
+ * turns raw <@id> tags into "@label" as the export's do; a tag Discord left out of the mention
+ * list is looked up in the user cache.
  * @param msg - A fetched message.
  * @returns The message as the export would have it.
  */
 export function toDceMessage(msg: Message): DceMessage {
   const mentions = [...msg.mentions.users.values()].map((u) => ({
     id: u.id,
-    name: u.username,
+    name: labelOf(u.id, u.username),
     isBot: u.bot,
   }));
   for (const [, id] of msg.content.matchAll(/<@!?(\d+)>/g)) {
     const user = id && !mentions.some((m) => m.id === id) ? msg.client.users.cache.get(id) : null;
-    if (user) mentions.push({ id: user.id, name: user.username, isBot: user.bot });
+    if (user)
+      mentions.push({ id: user.id, name: labelOf(user.id, user.username), isBot: user.bot });
   }
   let type = "Other";
   if (msg.type === MessageType.Default) type = "Default";
@@ -88,7 +89,7 @@ export function toDceMessage(msg: Message): DceMessage {
     content: msg.content,
     author: {
       id: msg.author.id,
-      name: msg.author.username,
+      name: labelOf(msg.author.id, msg.author.username),
       nickname: msg.member?.displayName,
       isBot: msg.author.bot,
     },

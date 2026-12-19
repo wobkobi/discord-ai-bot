@@ -4,7 +4,7 @@
 import { trackReply } from "@/controllers/messageController";
 import { getAiClient } from "@/services/ai/client";
 import { finishPersonaReply } from "@/services/characterService";
-import { namesFor, notePeople } from "@/services/peopleService";
+import { labelOf, namesFor, notePeople } from "@/services/peopleService";
 import {
   MEMORY_REPLY_MAX_CHARS,
   MEMORY_USER_MAX_CHARS,
@@ -105,6 +105,9 @@ async function answer(interaction: ChatInputCommandInteraction): Promise<void> {
     },
   ]);
 
+  // The model knows them by their label, which a rename never changes
+  const label = labelOf(userId, speaker);
+
   // The interaction ID is a real snowflake, so memory rendering can read its time like any
   // message ID; the question rides in the history so it gets the same speaker label
   const messageId = interaction.id;
@@ -114,8 +117,8 @@ async function answer(interaction: ChatInputCommandInteraction): Promise<void> {
       {
         id: messageId,
         role: "user",
-        name: apiSafeName(interaction.user.username),
-        displayName: speaker,
+        name: apiSafeName(label),
+        displayName: label,
         userId,
         content: question,
       },

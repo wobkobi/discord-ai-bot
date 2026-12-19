@@ -10,10 +10,13 @@
 //     --persona-dir <folder with persona.json> --people <people.json>
 //     [--export "fine tuning/data"] [--out "fine tuning/train/<person>"] [--name "Alice"]
 //     [--holdout 0.05] [--tz Pacific/Auckland] [--limit N] [--show N] [--no-giphy]
+//     [--no-stickers]
 // Writes train.jsonl and eval.jsonl (the newest records, held out), and summary.json.
 // The live bot's prompt has a GIF section whenever it has GIPHY_API_KEY, so the set includes it
-// too; pass --no-giphy for a bot that runs without one. Any change to fine-tune prompt text in
-// the bot means building the set again and retraining.
+// too; pass --no-giphy for a bot that runs without one. Stickers they sent become
+// [STICKER: name] and every record lists the stickers, so a bot running a model trained on this
+// set needs FINE_TUNE_STICKERS=true; --no-stickers builds a set without them. Any change to
+// fine-tune prompt text in the bot means building the set again and retraining.
 
 import type { AiClient } from "@/services/ai/client";
 import type { HistoryMessage } from "@/services/promptFormat";
@@ -43,6 +46,8 @@ const MIN_ANSWER_CHARS = 2;
 const MAX_ANSWER_CHARS = 600;
 /** Emote names listed in the roster: the export's most used, as a stand-in for the guild's. */
 const EMOTE_ROSTER = 200;
+/** Sticker names listed in the roster, the same way (the bot caps its own roster at 60). */
+const STICKER_ROSTER = 60;
 
 const { values: args } = parseArgs({
   options: {
@@ -57,6 +62,7 @@ const { values: args } = parseArgs({
     limit: { type: "string" },
     show: { type: "string" },
     "no-giphy": { type: "boolean", default: false },
+    "no-stickers": { type: "boolean", default: false },
   },
 });
 
@@ -111,9 +117,14 @@ const { CHAT_TYPES, cleanContent, resolveTarget } = await import("@/utils/dceExc
 const { generateReply } = await import("@/services/replyService");
 const { botAnswered, formatChannelHistoryLine, keepChannelHistory } =
   await import("@/services/promptFormat");
-const { loadPeople, namesFor, peopleNamedIn } = await import("@/services/peopleService");
+const { labelOf, loadPeople, namesFor, peopleNamedIn } = await import("@/services/peopleService");
+const { historySpeaker } = await import("@/services/speakers");
 
-const exports = await readExports(path.resolve(args.export), { keepAttachments: true });
+const withStickers = !args["no-stickers"];
+const exports = await readExports(path.resolve(args.export), {
+  keepAttachments: true,
+  keepMedia: withStickers,
+});
 const target = resolveTarget(exports, person);
 console.log(`Target: ${target.name} (${target.id}), trained as "${process.env.FINE_TUNE_NAME}"`);
 
@@ -173,10 +184,13 @@ for (const e of exports) {
       .map((m) => cleanContent(m))
       .filter(Boolean)
       .join("\n");
-    if (raw.replace(URL_RE, "").trim().length < MIN_ANSWER_CHARS) continue;
+    // The first sticker of the burst, written the way the bot sends one: its own last line
+    const sticker = withStickers ? burst.flatMap((m) => m.stickers ?? [])[0]?.name : undefined;
+    if (!sticker && raw.replace(URL_RE, "").trim().length < MIN_ANSWER_CHARS) continue;
     if (raw.length > MAX_ANSWER_CHARS) continue;
-    const answer = asBotWrites(raw);
-    if (answer.length < MIN_ANSWER_CHARS) continue;
+    const words = asBotWrites(raw);
+    const answer = sticker ? `${words}\n[STICKER: ${sticker}]`.trim() : words;
+    if (!sticker && answer.length < MIN_ANSWER_CHARS) continue;
 
     // A reply-button answer answers the line it points at; otherwise the line just before
     const refIdx = first.reference?.messageId ? indexOf.get(first.reference.messageId) : undefined;
@@ -219,6 +233,15 @@ const emoteNames = [...emoteCounts]
   .sort((a, b) => b[1] - a[1])
   .slice(0, EMOTE_ROSTER)
   .map(([n]) => n);
+// The guild's sticker list isn't in the export either; the most sent stand in the same way
+const stickerCounts = new Map<string, number>();
+for (const m of withStickers ? exports.flatMap((e) => e.messages) : []) {
+  for (const s of m.stickers ?? []) stickerCounts.set(s.name, (stickerCounts.get(s.name) ?? 0) + 1);
+}
+const stickerNames = [...stickerCounts]
+  .sort((a, b) => b[1] - a[1])
+  .slice(0, STICKER_ROSTER)
+  .map(([n]) => n);
 
 const people = loadPeople();
 /**
@@ -237,11 +260,12 @@ function nicknamesFor(said: DceMessage, historyText: string): Nickname[] {
   for (const id of ids) {
     const stored = people.get(id);
     if (!stored?.username) continue;
+    // Named by their label, as the controller does
+    const username = labelOf(id, stored.username);
+    const nickname = stored.nickname === username ? undefined : stored.nickname;
     const called = namesFor(id);
     const about = stored.about;
-    if (stored.nickname || called.length || about) {
-      out.push({ username: stored.username, nickname: stored.nickname, called, about });
-    }
+    if (nickname || called.length || about) out.push({ username, nickname, called, about });
   }
   return out;
 }
@@ -259,7 +283,8 @@ function historyOf(mo: Moment): {
 } {
   const lines: HistoryMessage[] = [];
   for (const m of mo.before) {
-    const speaker = m.author.id === target.id ? "You" : m.author.name;
+    // The person trained on stands where the bot does live
+    const speaker = historySpeaker(m.author.id, m.author.name, { botId: target.id });
     const content = cleanContent(m);
     const line = formatChannelHistoryLine({
       timestamp: at(m),
@@ -329,7 +354,7 @@ const ai: AiClient = {
 const records: Array<{ record: TrainRecord; at: number }> = [];
 const realNow = Date.now;
 for (const mo of chosen) {
-  const speaker = mo.said.author.name;
+  const speaker = labelOf(mo.said.author.id, mo.said.author.name);
   const convo = new Map<string, ChatMessage>([
     [
       mo.said.id,
@@ -348,7 +373,7 @@ for (const mo of chosen) {
     mo.replyTarget && mo.replyTarget.author.id !== target.id
       ? {
           id: mo.replyTarget.id,
-          speaker: mo.replyTarget.author.name,
+          speaker: labelOf(mo.replyTarget.author.id, mo.replyTarget.author.name),
           text: cleanContent(mo.replyTarget).slice(0, REPLIED_TO_MAX_CHARS),
           blocks: [],
         }
@@ -362,6 +387,7 @@ for (const mo of chosen) {
       botName: process.env.FINE_TUNE_NAME,
       scope: "train",
       emoteNames,
+      stickerNames,
       nicknames: nicknamesFor(mo.said, history.channelHistory ?? ""),
       ...history,
       ...(repliedTo ? { repliedTo } : {}),
@@ -397,6 +423,10 @@ const summary = {
   person: target.name,
   userId: target.id,
   trainedAs: process.env.FINE_TUNE_NAME,
+  // A model trained on a set with stickers needs FINE_TUNE_STICKERS=true on its bot
+  stickers: withStickers,
+  withSticker: records.filter((r) => r.record.messages.at(-1)!.content.includes("[STICKER:"))
+    .length,
   moments: moments.length,
   train: train.length,
   eval: evalSet.length,

@@ -507,6 +507,8 @@ export interface ReplyOptions {
 /** A message of someone else's that the current one replies to. */
 export interface RepliedTo {
   id: string;
+  /** User ID of whoever posted it; the relaying bot's for a relayed message. */
+  authorId?: string;
   /** Username of whoever posted it. */
   speaker: string;
   /** Its text, mentions resolved; empty when it is only a picture. */
@@ -779,9 +781,10 @@ export async function generateReply(
   if (mode === "persona") requireExampleBank(personaExamplesFile);
   messages.push({ role: "system", content: getSystemPrompt(options.botName, mode) });
 
-  // Measured rates apply in persona mode only; labels say what an emote or sticker shows
+  // Measured rates apply in persona mode only; labels say what an emote or sticker shows, left
+  // out for a fine-tune, whose training rosters listed bare names
   const mediaRates = personaMediaRates();
-  const labels = serverMediaLabels();
+  const labels = mode === "finetune" ? null : serverMediaLabels();
 
   // Persona mode posts GIFs the person really sent before searching Giphy
   const gifLibrary = mode === "persona" ? gifLibraryFor(personaExamplesFile) : null;
@@ -797,15 +800,18 @@ export async function generateReply(
 
   const fresh = convoHistory.size <= 1;
 
+  // A fine-tune's training records hold people joining in unprompted but never an interjection
+  // prompt, so its interjections go out as plain requests; the controller does its reactions
+  const interject = options.interject === true && mode !== "finetune";
+
   // A reply to someone who spoke to the bot loses any reaction tag in every mode, so a bare tag
   // leaves nothing sendable and goes to the words-only retry
-  const held = (text: string): string =>
-    options.interject ? text : resolveReactTag(text, null).text;
+  const held = (text: string): string => (interject ? text : resolveReactTag(text, null).text);
 
   // Only an interjection may react: someone who spoke to the bot always gets words, so naming
   // the tag there would only teach it. Fixed per bot and guild, so it extends the cacheable
   // prefix; resolveReactTag acts on the tag.
-  if (options.interject) {
+  if (interject) {
     messages.push({
       role: "system",
       content: reactionPrompt(mediaRates, emoteNames, labels),
@@ -864,7 +870,7 @@ export async function generateReply(
   messages.push({
     role: "system",
     content: getDynamicSystemPrompt({
-      interject: options.interject === true,
+      interject,
       // Without this the model carried on whatever exchange ended the history at the new
       // sender: in the crosstalk audit a bare "FUCK YOU" from a new person borrowed the last
       // speaker's topic in about 9 of 12 replies, and 2 of 30 with it
