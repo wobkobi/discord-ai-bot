@@ -75,7 +75,7 @@ export function manageCooldown(guildId: string | null, userId: string): void {
   );
 }
 
-/** Non-bot messages a channel needs since a bot last spoke before an interjection can roll. */
+/** Human messages a channel needs since this bot last spoke before an interjection can roll. */
 export const INTERJECTION_MIN_MESSAGES = 5;
 
 /**
