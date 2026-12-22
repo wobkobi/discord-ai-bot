@@ -527,7 +527,7 @@ function refreshSpeakerLabels(conversation: ConversationContext, client: Client)
 
 const interjectionTimers = new Map<string, NodeJS.Timeout>();
 
-/** Tracks how many non-bot messages have occurred since the last bot message in each channel. */
+/** Human messages in each channel since this bot last spoke there; other bots neither count nor reset it. */
 const messagesSinceBot = new Map<string, number>();
 
 /** What the follow-up roll decided for a message, and the message of theirs left before it. */
@@ -1198,11 +1198,10 @@ export function handleNewMessage(
     const chanId = message.channel.id;
     notePeople(peopleSeenIn(message));
     if (message.author.id === cloneUserId) learnFromClone(message, client, ai);
-    // Bot messages (this bot's own replies included) reset the interjection counter, then
-    // stop here before any reply logic.
-    if (message.author.bot) {
-      messagesSinceBot.set(chanId, 0);
-    } else {
+    // Only this bot's own messages reset its interjection counter, so a busy bot beside it
+    // can't keep it from ever reaching the minimum; other bots' messages don't count either
+    if (message.author.id === client.user?.id) messagesSinceBot.set(chanId, 0);
+    else if (!message.author.bot) {
       messagesSinceBot.set(chanId, (messagesSinceBot.get(chanId) ?? 0) + 1);
     }
 
