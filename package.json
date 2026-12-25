@@ -33,7 +33,7 @@
     "uuid": "^11.1.1"
   },
   "dependencies": {
-    "@ai-sdk/amazon-bedrock": "^5.0.170",
+    "@ai-sdk/amazon-bedrock": "^5.0.171",
     "@ai-sdk/anthropic": "^4.0.127",
     "@ai-sdk/azure": "^4.0.151",
     "@ai-sdk/cerebras": "^3.0.112",
@@ -50,7 +50,7 @@
     "@ai-sdk/xai": "^5.0.69",
     "@giphy/js-fetch-api": "^5.8.0",
     "@openrouter/ai-sdk-provider": "^3.1.0",
-    "ai": "^7.1.17",
+    "ai": "^7.1.18",
     "discord.js": "^14.28.1",
     "dotenv": "^18.0.10",
     "logform": "^2.7.0",
@@ -70,7 +70,7 @@
     "@types/sanitize-html": "^2.16.2",
     "eslint": "^10.17.0",
     "eslint-config-prettier": "^10.2.0",
-    "eslint-plugin-jsdoc": "^65.9.1",
+    "eslint-plugin-jsdoc": "^65.9.2",
     "eslint-plugin-prettier": "^5.5.7",
     "globals": "^17.15.1",
     "lint-staged": "^17.7.1",
