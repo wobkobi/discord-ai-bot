@@ -81,7 +81,7 @@
     "tsc-alias": "^1.9.12",
     "tsx": "^4.23.16",
     "typescript": "^6.0.3",
-    "typescript-eslint": "^8.77.0"
+    "typescript-eslint": "^8.78.0"
   },
   "engines": {
     "node": "26.x",
